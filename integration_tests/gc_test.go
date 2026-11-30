@@ -82,6 +82,12 @@ type testGCWithTiKVSuite struct {
 }
 
 func (s *testGCWithTiKVSuite) SetupTest() {
+	// Testify reuses the suite, so reset per-test resources before any skip.
+	s.globalPDCli = nil
+	s.pdClis = nil
+	s.stores = nil
+	s.keyspaces = nil
+
 	if !*withTiKV {
 		s.T().Skip("Cannot run without real tikv cluster")
 	}
@@ -211,6 +217,10 @@ func (s *testGCWithTiKVSuite) prepareClients(storeKeyspaceTypes ...storeKeyspace
 }
 
 func (s *testGCWithTiKVSuite) TestLoadTxnSafePointFallback() {
+	if !config.NextGen {
+		s.T().Skip("release-nextgen-202603 is a NextGen-only branch, so Classic coverage is out of scope for this test")
+	}
+
 	re := s.Require()
 
 	re.NoError(failpoint.Enable("tikvclient/noBuiltInTxnSafePointUpdater", "return"))
