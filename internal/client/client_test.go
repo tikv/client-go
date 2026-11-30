@@ -373,7 +373,7 @@ func TestKeyspaceMetadata(t *testing.T) {
 						if codecCase.apiV2 {
 							var err error
 							codec, err = apicodec.NewCodecV2(apicodec.ModeTxn, &keyspacepb.KeyspaceMeta{
-								Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: codecCase.keyspaceID},
+								Id: codecCase.keyspaceID,
 							})
 							require.NoError(t, err)
 						}
