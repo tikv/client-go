@@ -85,6 +85,9 @@ func (s *testGCWithTiKVSuite) SetupTest() {
 	if !*withTiKV {
 		s.T().Skip("Cannot run without real tikv cluster")
 	}
+	s.pdClis = nil
+	s.stores = nil
+	s.keyspaces = nil
 	s.addrs = strings.Split(*pdAddrs, ",")
 	var err error
 	s.globalPDCli, err = pd.NewClient(caller.TestComponent, s.addrs, pd.SecurityOption{})
@@ -189,10 +192,6 @@ func genKeyspaceName() string {
 }
 
 func (s *testGCWithTiKVSuite) prepareClients(storeKeyspaceTypes ...storeKeyspaceType) {
-	s.pdClis = make([]*tikv.CodecPDClient, 0, len(storeKeyspaceTypes))
-	s.stores = make([]*tikv.StoreProbe, 0, len(storeKeyspaceTypes))
-	s.keyspaces = make([]*keyspacepb.KeyspaceMeta, 0, len(storeKeyspaceTypes))
-
 	for _, t := range storeKeyspaceTypes {
 		var keyspaceMeta *keyspacepb.KeyspaceMeta
 		switch t {
@@ -210,76 +209,84 @@ func (s *testGCWithTiKVSuite) prepareClients(storeKeyspaceTypes ...storeKeyspace
 	}
 }
 
-func (s *testGCWithTiKVSuite) TestLoadTxnSafePointFallback() {
+func (s *testGCWithTiKVSuite) prepareTxnSafePointFallbackClients(storeKeyspaceTypes ...storeKeyspaceType) []int {
+	s.T().Helper()
 	re := s.Require()
+	const disableUpdater = "tikvclient/noBuiltInTxnSafePointUpdater"
+	re.NoError(failpoint.Enable(disableUpdater, "return"))
+	s.T().Cleanup(func() {
+		re.NoError(failpoint.Disable(disableUpdater))
+	})
+	s.prepareClients(storeKeyspaceTypes...)
 
-	re.NoError(failpoint.Enable("tikvclient/noBuiltInTxnSafePointUpdater", "return"))
-	defer func() {
-		re.NoError(failpoint.Disable("tikvclient/noBuiltInTxnSafePointUpdater"))
-	}()
+	calls := make([]int, len(s.stores))
+	for i, store := range s.stores {
+		hookGCStatesClientForStore(store, func(pdgc.GCStatesClient, context.Context, ...pdgc.GCStatesAPIOption) (pdgc.GCState, error) {
+			calls[i]++
+			return pdgc.GCState{}, status.Error(codes.Unimplemented, "simulated unimplemented error")
+		})
+	}
+	return calls
+}
 
-	s.prepareClients(storeNullKeyspace, storeUnifiedGCKeyspace, storeKeyspaceLevelGCKeyspace)
+func (s *testGCWithTiKVSuite) requireTxnSafePoints(ctx context.Context, expected ...uint64) {
+	s.T().Helper()
+	re := s.Require()
+	re.Len(expected, len(s.stores))
+	for i, store := range s.stores {
+		safePoint, err := store.LoadTxnSafePoint(ctx)
+		re.NoError(err, "store %d", i)
+		re.Equal(expected[i], safePoint, "store %d", i)
+	}
+}
 
+func (s *testGCWithTiKVSuite) TestLoadTxnSafePointFallbackClassic() {
+	if config.NextGen {
+		s.T().Skip("requires a Classic cluster")
+	}
+	re := s.Require()
 	ctx := context.Background()
+	calls := s.prepareTxnSafePointFallbackClients(storeNullKeyspace, storeUnifiedGCKeyspace)
 
-	// The new keyspaces always have zero txn safe point, while the null keyspace may have larger txn safe point due
-	// to other tests that has been run on the cluster. The following test will use values from the null keyspace's
-	// txn safe point.
+	// The global txn safe point may already have advanced in other tests.
 	state, err := s.pdClis[0].GetGCStatesClient(constants.NullKeyspaceID).GetGCState(ctx)
 	re.NoError(err)
-	base := state.TxnSafePoint
+	target := state.TxnSafePoint + 1
+	res, err := s.pdClis[0].GetGCInternalController(constants.NullKeyspaceID).AdvanceTxnSafePoint(ctx, target)
+	re.NoError(err)
+	re.Equal(target, res.NewTxnSafePoint)
 
-	callCounter := 0
-	hook := func(inner pdgc.GCStatesClient, ctx context.Context, opts ...pdgc.GCStatesAPIOption) (pdgc.GCState, error) {
-		callCounter += 1
-		return pdgc.GCState{}, status.Errorf(codes.Unimplemented, "simulated unimplemented error")
+	for range 2 {
+		s.requireTxnSafePoints(ctx, target, target)
 	}
-	for _, store := range s.stores {
-		hookGCStatesClientForStore(store, hook)
-		_, err = store.GetGCStatesClient().GetGCState(ctx)
-		re.Error(err)
-		re.Equal(codes.Unimplemented, status.Code(err))
-	}
-	re.Equal(len(s.stores), callCounter)
-	callCounter = 0
+	re.Equal([]int{1, 1}, calls, "GetGCState calls per store")
+}
 
-	// Updating the null keyspace. The new value is visible by the null keyspace and keyspaces using unified GC,
-	// but not by keyspaces using keyspace-level GC.
-	res, err := s.pdClis[0].GetGCInternalController(constants.NullKeyspaceID).AdvanceTxnSafePoint(ctx, base+1)
+func (s *testGCWithTiKVSuite) TestLoadTxnSafePointFallbackNextGen() {
+	if !config.NextGen {
+		s.T().Skip("requires a NextGen cluster")
+	}
+	re := s.Require()
+	ctx := context.Background()
+	calls := s.prepareTxnSafePointFallbackClients(storeKeyspaceLevelGCKeyspace, storeKeyspaceLevelGCKeyspace)
+
+	firstID, secondID := s.keyspaces[0].GetId(), s.keyspaces[1].GetId()
+	firstState, err := s.pdClis[0].GetGCStatesClient(firstID).GetGCState(ctx)
+	re.NoError(err)
+	secondState, err := s.pdClis[1].GetGCStatesClient(secondID).GetGCState(ctx)
+	re.NoError(err)
+	base := max(firstState.TxnSafePoint, secondState.TxnSafePoint)
+
+	res, err := s.pdClis[0].GetGCInternalController(firstID).AdvanceTxnSafePoint(ctx, base+1)
 	re.NoError(err)
 	re.Equal(base+1, res.NewTxnSafePoint)
-	// Call LoadTxnSafePoint twice, so that by checking the callCounter, we chan ensure the new API is called at most
-	// once (for each KVStore) and won't be called again since the first falling back.
-	// For store[0] (null keyspace) and store[1] (unified GC)
-	for i := 0; i < 2; i++ {
-		for _, store := range s.stores[0:2] {
-			txnSafePoint, err := store.LoadTxnSafePoint(ctx)
-			re.NoError(err)
-			re.Equal(base+1, txnSafePoint)
-		}
-		// For store[2] (keyspace level GC): Invisible to the new txn safe point.
-		txnSafePoint, err := s.stores[2].LoadTxnSafePoint(ctx)
-		re.NoError(err)
-		re.Less(txnSafePoint, base+1)
-	}
+	s.requireTxnSafePoints(ctx, base+1, secondState.TxnSafePoint)
 
-	// Updating the keyspace with keyspace level GC. The effect is visible only in the same keyspace.
-	res, err = s.pdClis[2].GetGCInternalController(s.keyspaces[2].GetId()).AdvanceTxnSafePoint(ctx, base+2)
+	res, err = s.pdClis[1].GetGCInternalController(secondID).AdvanceTxnSafePoint(ctx, base+2)
 	re.NoError(err)
 	re.Equal(base+2, res.NewTxnSafePoint)
-	for i := 0; i < 2; i++ {
-		txnSafePoint, err := s.stores[2].LoadTxnSafePoint(ctx)
-		re.NoError(err)
-		re.Equal(base+2, txnSafePoint)
-		for _, store := range s.stores[0:2] {
-			txnSafePoint, err := store.LoadTxnSafePoint(ctx)
-			re.NoError(err)
-			re.Less(txnSafePoint, base+2)
-		}
-	}
-
-	// Each store tries `GetGCState` only once.
-	re.Equal(len(s.stores), callCounter)
+	s.requireTxnSafePoints(ctx, base+1, base+2)
+	re.Equal([]int{1, 1}, calls, "GetGCState calls per store")
 }
 
 func (s *testGCWithTiKVSuite) TestCompatibleTxnSafePointLoaderValueParsing() {
