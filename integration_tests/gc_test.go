@@ -82,6 +82,12 @@ type testGCWithTiKVSuite struct {
 }
 
 func (s *testGCWithTiKVSuite) SetupTest() {
+	// Testify reuses the suite, so reset per-test resources before any skip.
+	s.globalPDCli = nil
+	s.pdClis = nil
+	s.stores = nil
+	s.keyspaces = nil
+
 	if !*withTiKV {
 		s.T().Skip("Cannot run without real tikv cluster")
 	}
