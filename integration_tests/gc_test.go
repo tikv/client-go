@@ -212,7 +212,7 @@ func (s *testGCWithTiKVSuite) prepareClients(storeKeyspaceTypes ...storeKeyspace
 
 func (s *testGCWithTiKVSuite) TestLoadTxnSafePointFallback() {
 	if !config.NextGen {
-		s.T().Skip("Classic PD rejects keyspace-level GC (tikv/pd#11561)")
+		s.T().Skip("release-nextgen-202603 is a NextGen-only branch, so Classic coverage is out of scope for this test")
 	}
 
 	re := s.Require()
