@@ -29,6 +29,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 	tikverr "github.com/tikv/client-go/v2/error"
+	"github.com/tikv/client-go/v2/internal/locate"
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/txnkv/txnlock"
@@ -407,7 +408,7 @@ func TestLockWaitBudgetOnServerIsBusy(t *testing.T) {
 					if len(waits) > 8 {
 						return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{Errors: []*kvrpcpb.KeyError{{Abort: "too many requests"}}}}, nil
 					}
-					return tikvrpc.GenRegionErrorResp(req, &errorpb.Error{ServerIsBusy: &errorpb.ServerIsBusy{Reason: "lock wait queue full"}})
+					return tikvrpc.GenRegionErrorResp(req, &errorpb.Error{ServerIsBusy: &errorpb.ServerIsBusy{Reason: locate.SharedLockWaitQueueFullReason}})
 				}
 				start := time.Now()
 				lock := kv.NewLockCtx(txn.StartTS()+1, tc.wait, start)
@@ -428,24 +429,165 @@ func TestLockWaitBudgetOnServerIsBusy(t *testing.T) {
 	}
 }
 
-func TestLockWaitBudgetOnStaleCommand(t *testing.T) {
+func TestOrdinaryServerIsBusyAndStaleCommandDoNotFakeLockConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wait      int64
+		regionErr *errorpb.Error
+	}{
+		{"NOWAIT ordinary ServerIsBusy", kv.LockNoWait, &errorpb.Error{ServerIsBusy: &errorpb.ServerIsBusy{Reason: "scheduler is too busy"}}},
+		{"zero wait ordinary ServerIsBusy", 0, &errorpb.Error{ServerIsBusy: &errorpb.ServerIsBusy{Reason: "scheduler is too busy"}}},
+		{"NOWAIT StaleCommand", kv.LockNoWait, &errorpb.Error{StaleCommand: &errorpb.StaleCommand{}}},
+		{"short wait StaleCommand", 20, &errorpb.Error{StaleCommand: &errorpb.StaleCommand{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				txn, store := newSharedPrimaryTestTxn(t)
+				var attempts atomic.Int32
+				store.client.onSend = func(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+					if req.Type == tikvrpc.CmdPessimisticRollback {
+						return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticRollbackResponse{}}, nil
+					}
+					if attempts.Add(1) == 1 {
+						return tikvrpc.GenRegionErrorResp(req, tc.regionErr)
+					}
+					return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{}}, nil
+				}
+				lock := kv.NewLockCtx(txn.StartTS()+1, tc.wait, time.Now())
+				require.NoError(t, txn.LockKeys(context.Background(), lock, []byte("key")))
+				require.Equal(t, int32(2), attempts.Load())
+			})
+		})
+	}
+}
+
+func TestAsyncPessimisticRollbackSurvivesStatementContextCancel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		txn, store := newSharedPrimaryTestTxn(t)
-		var waits []int64
-		store.client.onSend = func(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
-			if req.Type == tikvrpc.CmdPessimisticRollback {
+		keyA, keyB := []byte("cancel-a"), []byte("cancel-b")
+		rollbackEntered := make(chan struct{})
+		releaseRollback := make(chan struct{})
+		var rollbackCtxErr atomic.Value
+		var lockCalls atomic.Int32
+
+		store.client.onSend = func(ctx context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+			switch req.Type {
+			case tikvrpc.CmdPessimisticLock:
+				if lockCalls.Add(1) == 1 {
+					return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{
+						Errors: []*kvrpcpb.KeyError{{
+							Conflict: &kvrpcpb.WriteConflict{
+								StartTs: txn.StartTS(), ConflictTs: txn.StartTS() + 1, Key: keyB,
+							},
+						}},
+					}}, nil
+				}
+				return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{}}, nil
+			case tikvrpc.CmdPessimisticRollback:
+				close(rollbackEntered)
+				<-releaseRollback
+				if err := ctx.Err(); err != nil {
+					rollbackCtxErr.Store(err)
+					return nil, err
+				}
 				return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticRollbackResponse{}}, nil
+			default:
+				return nil, errors.Errorf("unexpected RPC %s", req.Type)
 			}
-			waits = append(waits, req.PessimisticLock().WaitTimeout)
-			time.Sleep(35 * time.Millisecond)
-			return tikvrpc.GenRegionErrorResp(req, &errorpb.Error{StaleCommand: &errorpb.StaleCommand{}})
 		}
-		start := time.Now()
-		lock := kv.NewLockCtx(txn.StartTS()+1, 20, start)
-		err := txn.LockKeys(context.Background(), lock, []byte("key"))
-		require.ErrorIs(t, err, tikverr.ErrLockWaitTimeout)
-		require.Len(t, waits, 1)
+
+		// Simulate BatchPointGet canceling its statement timeout context immediately
+		// after LockKeys returns a retryable multi-key write conflict.
+		stmtCtx, cancelStmt := context.WithCancel(context.Background())
+		err := txn.LockKeys(stmtCtx, kv.NewLockCtx(txn.StartTS()+1, kv.LockAlwaysWait, time.Now()), keyA, keyB)
+		require.Error(t, err)
+		<-rollbackEntered
+		cancelStmt()
+		close(releaseRollback)
+		store.WaitGroup().Wait()
+
+		require.Nil(t, rollbackCtxErr.Load())
+		// Retrying with a fresh statement context must succeed without observing context.Canceled.
+		require.NoError(t, txn.LockKeys(context.Background(), kv.NewLockCtx(txn.StartTS()+2, kv.LockAlwaysWait, time.Now()), keyA, keyB))
+		require.Equal(t, int32(2), lockCalls.Load())
 	})
+}
+
+func TestAsyncPessimisticRollbackHonorsStoreCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		txn, store := newSharedPrimaryTestTxn(t)
+		storeCtx, cancelStore := context.WithCancel(context.Background())
+		store.ctx = storeCtx
+		defer cancelStore()
+
+		keyA, keyB := []byte("shutdown-a"), []byte("shutdown-b")
+		rollbackEntered := make(chan struct{})
+		var observedCancel atomic.Bool
+		store.client.onSend = func(ctx context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+			switch req.Type {
+			case tikvrpc.CmdPessimisticLock:
+				return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{
+					Errors: []*kvrpcpb.KeyError{{
+						Conflict: &kvrpcpb.WriteConflict{
+							StartTs: txn.StartTS(), ConflictTs: txn.StartTS() + 1, Key: keyB,
+						},
+					}},
+				}}, nil
+			case tikvrpc.CmdPessimisticRollback:
+				close(rollbackEntered)
+				<-ctx.Done()
+				observedCancel.Store(true)
+				return nil, ctx.Err()
+			default:
+				return nil, errors.Errorf("unexpected RPC %s", req.Type)
+			}
+		}
+
+		err := txn.LockKeys(context.Background(), kv.NewLockCtx(txn.StartTS()+1, kv.LockAlwaysWait, time.Now()), keyA, keyB)
+		require.Error(t, err)
+		<-rollbackEntered
+		cancelStore()
+		store.WaitGroup().Wait()
+		require.True(t, observedCancel.Load())
+	})
+}
+
+func TestAsyncPessimisticRollbackHonorsPreCanceledStore(t *testing.T) {
+	for range 10 {
+		synctest.Test(t, func(t *testing.T) {
+			txn, store := newSharedPrimaryTestTxn(t)
+			storeCtx, cancelStore := context.WithCancel(context.Background())
+			cancelStore()
+			store.ctx = storeCtx
+
+			keyA, keyB := []byte("precanceled-a"), []byte("precanceled-b")
+			var sawLiveCtx atomic.Bool
+			store.client.onSend = func(ctx context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+				switch req.Type {
+				case tikvrpc.CmdPessimisticLock:
+					return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{
+						Errors: []*kvrpcpb.KeyError{{
+							Conflict: &kvrpcpb.WriteConflict{
+								StartTs: txn.StartTS(), ConflictTs: txn.StartTS() + 1, Key: keyB,
+							},
+						}},
+					}}, nil
+				case tikvrpc.CmdPessimisticRollback:
+					if ctx.Err() == nil {
+						sawLiveCtx.Store(true)
+					}
+					return nil, ctx.Err()
+				default:
+					return nil, errors.Errorf("unexpected RPC %s", req.Type)
+				}
+			}
+
+			err := txn.LockKeys(context.Background(), kv.NewLockCtx(txn.StartTS()+1, kv.LockAlwaysWait, time.Now()), keyA, keyB)
+			require.Error(t, err)
+			store.WaitGroup().Wait()
+			require.False(t, sawLiveCtx.Load())
+		})
+	}
 }
 
 func TestNormalMultiKeyRollbackSerializedBeforeSharedLockAndHonorsDeadline(t *testing.T) {

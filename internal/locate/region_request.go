@@ -89,6 +89,10 @@ func LoadShuttingDown() uint32 {
 	return atomic.LoadUint32(&shuttingDown)
 }
 
+// SharedLockWaitQueueFullReason is the ServerIsBusy reason TiKV returns when a
+// key's shared-lock wait queue is full.
+const SharedLockWaitQueueFullReason = "shared lock wait queue is full"
+
 // RegionRequestSender sends KV/Cop requests to tikv server. It handles network
 // errors and some region errors internally.
 //
@@ -119,8 +123,10 @@ type RegionRequestSender struct {
 	failProxyStoreIDs map[uint64]struct{}
 	Stats             *RegionRequestRuntimeStats
 	AccessStats       *ReplicaAccessStats
-	// ReturnOnServerIsBusy lets a caller bound backoff by its own wait deadline.
-	ReturnOnServerIsBusy bool
+	// ReturnOnSharedLockWaitQueueFull returns ServerIsBusy directly when TiKV
+	// reports SharedLockWaitQueueFullReason so pessimistic lock callers can apply
+	// their own lock-wait budget.
+	ReturnOnSharedLockWaitQueueFull bool
 }
 
 func (s *RegionRequestSender) String() string {
@@ -2186,7 +2192,7 @@ func (s *RegionRequestSender) onRegionError(
 	}
 
 	if serverIsBusy := regionErr.GetServerIsBusy(); serverIsBusy != nil {
-		if s.ReturnOnServerIsBusy {
+		if s.ReturnOnSharedLockWaitQueueFull && serverIsBusy.GetReason() == SharedLockWaitQueueFullReason {
 			return false, nil
 		}
 		// A blamed tenant is excluded: its deadline went on a queue of its own
@@ -2221,9 +2227,6 @@ func (s *RegionRequestSender) onRegionError(
 	// We can't know whether the request is committed or not, so it's an undetermined error too,
 	// but we don't handle it now.
 	if regionErr.GetStaleCommand() != nil {
-		if s.ReturnOnServerIsBusy {
-			return false, nil
-		}
 		logutil.Logger(bo.GetCtx()).Debug("tikv reports `StaleCommand`", zap.Stringer("ctx", ctx))
 		if s.replicaSelector != nil {
 			// Needn't backoff because the new leader should be elected soon

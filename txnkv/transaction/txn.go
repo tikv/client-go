@@ -2251,9 +2251,29 @@ func (txn *KVTxn) asyncPessimisticRollback(ctx context.Context, keys [][]byte, s
 		}
 		txn.aggressiveRollbacks.Store(result, keySet)
 	}
+	// Detach from statement cancellation (for example BatchPointGet's deferred
+	// timeout cancel after LockKeys returns a retryable error) while retaining
+	// request metadata and bounding cleanup by store shutdown and backoff.
+	cleanupCtx := context.WithoutCancel(ctx)
+	var stopStoreCancel func() bool
+	var cancelCleanup context.CancelFunc
+	if storeCtx := txn.store.Ctx(); storeCtx != nil {
+		cleanupCtx, cancelCleanup = context.WithCancel(cleanupCtx)
+		stopStoreCancel = context.AfterFunc(storeCtx, cancelCleanup)
+		if storeCtx.Err() != nil {
+			stopStoreCancel()
+			cancelCleanup()
+		}
+	}
 	txn.store.WaitGroup().Add(1)
 	go func() {
 		defer txn.store.WaitGroup().Done()
+		if stopStoreCancel != nil {
+			defer func() {
+				stopStoreCancel()
+				cancelCleanup()
+			}()
+		}
 		defer func() {
 			if result.err == nil {
 				txn.aggressiveRollbacks.Delete(result)
@@ -2264,21 +2284,21 @@ func (txn *KVTxn) asyncPessimisticRollback(ctx context.Context, keys [][]byte, s
 			if s, ok := val.(string); ok {
 				switch s {
 				case "skip":
-					logutil.Logger(ctx).Info("[failpoint] injected skip async pessimistic rollback",
+					logutil.Logger(cleanupCtx).Info("[failpoint] injected skip async pessimistic rollback",
 						zap.Uint64("txnStartTS", txn.startTS))
 					return
 				case "delay":
 					duration := time.Duration(rand.Int63n(int64(time.Second) * 2))
-					logutil.Logger(ctx).Info("[failpoint] injected delay before async pessimistic rollback",
+					logutil.Logger(cleanupCtx).Info("[failpoint] injected delay before async pessimistic rollback",
 						zap.Uint64("txnStartTS", txn.startTS), zap.Duration("duration", duration))
 					time.Sleep(duration)
 				}
 			}
 		}
 
-		result.err = committer.pessimisticRollbackMutations(newCleanupBackoffer(ctx, pessimisticRollbackMaxBackoff, txn.vars), &PlainMutations{keys: keys})
+		result.err = committer.pessimisticRollbackMutations(newCleanupBackoffer(cleanupCtx, pessimisticRollbackMaxBackoff, txn.vars), &PlainMutations{keys: keys})
 		if result.err != nil {
-			logutil.Logger(ctx).Warn("[kv] pessimisticRollback failed.", zap.Error(result.err))
+			logutil.Logger(cleanupCtx).Warn("[kv] pessimisticRollback failed.", zap.Error(result.err))
 		}
 	}()
 	return result.done

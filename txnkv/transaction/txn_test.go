@@ -87,8 +87,16 @@ func (c *fnClient) SendRequest(ctx context.Context, addr string, req *tikvrpc.Re
 type mockStore struct {
 	unimplementedKVStore
 
+	ctx    context.Context
 	cache  *locate.RegionCache
 	client fnClient
+}
+
+func (m *mockStore) Ctx() context.Context {
+	if m.ctx != nil {
+		return m.ctx
+	}
+	return context.Background()
 }
 
 func (m *mockStore) GetRegionCache() *locate.RegionCache {
@@ -1342,7 +1350,6 @@ type sharedPrimaryCommitStore struct {
 func (s *sharedPrimaryCommitStore) GetLockResolver() *txnlock.LockResolver { return s.resolver }
 func (*sharedPrimaryCommitStore) TxnLatches() *latch.LatchesScheduler      { return nil }
 func (s *sharedPrimaryCommitStore) GetOracle() oracle.Oracle               { return s.oracle }
-func (*sharedPrimaryCommitStore) Ctx() context.Context                     { return context.Background() }
 func (*sharedPrimaryCommitStore) Go(f func()) error                        { go f(); return nil }
 func (*sharedPrimaryCommitStore) IsClose() bool                            { return false }
 

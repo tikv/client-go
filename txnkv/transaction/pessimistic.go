@@ -232,7 +232,7 @@ func (action actionPessimisticLock) handleSingleBatch(
 			return errors.WithStack(tikverr.NewErrWriteConflict(nil))
 		}
 		sender := locate.NewRegionRequestSender(c.store.GetRegionCache(), c.store.GetTiKVClient(), c.store.GetOracle())
-		sender.ReturnOnServerIsBusy = action.LockWaitTime() != kv.LockAlwaysWait || !action.MaxExecutionDeadline.IsZero()
+		sender.ReturnOnSharedLockWaitQueueFull = action.LockWaitTime() != kv.LockAlwaysWait || !action.MaxExecutionDeadline.IsZero()
 		startTime := time.Now()
 		resp, _, err := sender.SendReq(bo, req, batch.region, client.ReadTimeoutShort)
 		diagCtx.reqDuration = time.Since(startTime)
@@ -269,22 +269,12 @@ func (action actionPessimisticLock) handleSingleBatch(
 func (action actionPessimisticLock) handleRegionError(
 	c *twoPhaseCommitter, bo *retry.Backoffer, batch *batchMutations, regionErr *errorpb.Error,
 ) (finished bool, err error) {
-	if busy := regionErr.GetServerIsBusy(); busy != nil {
+	if busy := regionErr.GetServerIsBusy(); busy != nil && busy.GetReason() == locate.SharedLockWaitQueueFullReason {
 		if done, err := action.checkLockWaitBudget(); done {
 			return true, err
 		}
 		remaining := calculateEffectiveWaitTime(action.LockCtx, action.LockWaitTime(), action.WaitStartTime, time.Now())
 		if err := bo.BackoffWithCfgAndMaxSleep(retry.BoTiKVServerBusy, int(max(0, remaining)), errors.New(busy.String())); err != nil {
-			return true, err
-		}
-		return action.checkLockWaitBudget()
-	}
-	if staleCmd := regionErr.GetStaleCommand(); staleCmd != nil {
-		if done, err := action.checkLockWaitBudget(); done {
-			return true, err
-		}
-		remaining := calculateEffectiveWaitTime(action.LockCtx, action.LockWaitTime(), action.WaitStartTime, time.Now())
-		if err := bo.BackoffWithCfgAndMaxSleep(retry.BoStaleCmd, int(max(0, remaining)), errors.New(staleCmd.String())); err != nil {
 			return true, err
 		}
 		return action.checkLockWaitBudget()
