@@ -211,6 +211,10 @@ func (s *testGCWithTiKVSuite) prepareClients(storeKeyspaceTypes ...storeKeyspace
 }
 
 func (s *testGCWithTiKVSuite) TestLoadTxnSafePointFallback() {
+	if !config.NextGen {
+		s.T().Skip("Classic PD rejects keyspace-level GC (tikv/pd#11561)")
+	}
+
 	re := s.Require()
 
 	re.NoError(failpoint.Enable("tikvclient/noBuiltInTxnSafePointUpdater", "return"))
