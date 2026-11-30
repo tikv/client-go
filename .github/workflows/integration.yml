@@ -85,7 +85,16 @@ jobs:
         working-directory: integration_tests
 
       - name: Test
-        run: gotestsum --format short-verbose -- --with-tikv
+        env:
+          TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
+        run: |
+          test_args=(--with-tikv)
+          if [[ "$TARGET_BRANCH" == release-nextgen-202603 ]]; then
+            # Classic PD rejects keyspace-level GC since tikv/pd#11561.
+            # The NextGen Prow job covers this case with the 202603 PD and TiKV.
+            test_args+=(-skip '^TestGCWithTiKVSuite$/^TestLoadTxnSafePointFallback$')
+          fi
+          gotestsum --format short-verbose -- "${test_args[@]}"
         working-directory: integration_tests
 
   integration-raw-tikv:
