@@ -248,14 +248,17 @@ func (s *testGCWithTiKVSuite) TestLoadTxnSafePointFallbackClassic() {
 	ctx := context.Background()
 	calls := s.prepareTxnSafePointFallbackClients(storeNullKeyspace, storeUnifiedGCKeyspace)
 
-	// The global txn safe point may already have advanced in other tests.
+	// Use the null keyspace's current txn safe point as the baseline because other tests may have advanced it.
 	state, err := s.pdClis[0].GetGCStatesClient(constants.NullKeyspaceID).GetGCState(ctx)
 	re.NoError(err)
 	target := state.TxnSafePoint + 1
+
+	// The new value is visible to both the null keyspace and keyspaces using unified GC.
 	res, err := s.pdClis[0].GetGCInternalController(constants.NullKeyspaceID).AdvanceTxnSafePoint(ctx, target)
 	re.NoError(err)
 	re.Equal(target, res.NewTxnSafePoint)
 
+	// Read twice to verify that each store tries GetGCState once and uses etcd for subsequent reads.
 	for range 2 {
 		s.requireTxnSafePoints(ctx, target, target)
 	}
@@ -275,8 +278,10 @@ func (s *testGCWithTiKVSuite) TestLoadTxnSafePointFallbackNextGen() {
 	re.NoError(err)
 	secondState, err := s.pdClis[1].GetGCStatesClient(secondID).GetGCState(ctx)
 	re.NoError(err)
+	// Use distinct targets above both current txn safe points to check which keyspace each store reads.
 	base := max(firstState.TxnSafePoint, secondState.TxnSafePoint)
 
+	// Advance one keyspace at a time. Each new value is visible only to that keyspace.
 	res, err := s.pdClis[0].GetGCInternalController(firstID).AdvanceTxnSafePoint(ctx, base+1)
 	re.NoError(err)
 	re.Equal(base+1, res.NewTxnSafePoint)
@@ -286,6 +291,7 @@ func (s *testGCWithTiKVSuite) TestLoadTxnSafePointFallbackNextGen() {
 	re.NoError(err)
 	re.Equal(base+2, res.NewTxnSafePoint)
 	s.requireTxnSafePoints(ctx, base+1, base+2)
+	// Each store tries GetGCState once across the two reads.
 	re.Equal([]int{1, 1}, calls, "GetGCState calls per store")
 }
 
