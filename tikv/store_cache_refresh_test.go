@@ -266,6 +266,108 @@ func TestStoreCacheRefreshEmptyStoreID(t *testing.T) {
 	require.Equal(t, 0, res.Matched)
 }
 
+func TestStoreCacheRefreshStatusCountsRoutesAfterLocking(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		replaceTask bool
+	}{
+		{name: "round finished"},
+		{name: "replacement round running", replaceTask: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
+			require.NoError(t, err)
+			store, err := NewTestTiKVStore(client, pdClient, nil, nil, 0)
+			require.NoError(t, err)
+			defer store.Close()
+
+			storeIDs, peerIDs, _, _ := mocktikv.BootstrapWithMultiStores(cluster, 3)
+			storeID := storeIDs[0]
+			cache := store.GetRegionCache()
+			bo := NewBackofferWithVars(context.Background(), 5000, nil)
+			loc, err := cache.LocateKey(bo, []byte("a"))
+			require.NoError(t, err)
+			cache.UpdateLeader(loc.Region, &metapb.Peer{Id: peerIDs[1], StoreId: storeIDs[1]}, 0)
+			require.Zero(t, cache.CountWorkStoreMatches(storeID))
+
+			task := store.getRefreshTask(storeID)
+			task.running = true
+			status := store.getStoreCacheStatus(storeID, func() {
+				cache.UpdateLeader(loc.Region, &metapb.Peer{Id: peerIDs[0], StoreId: storeID}, 0)
+				task.mu.Lock()
+				task.running = false
+				task.mu.Unlock()
+				if tc.replaceTask {
+					require.NoError(t, store.ResetStoreCacheRefresh(storeID))
+					store.getRefreshTask(storeID).running = true
+				}
+			})
+			require.False(t, status.Ready)
+			require.Equal(t, 1, status.Matched)
+			require.Equal(t, tc.replaceTask, status.InProgress)
+		})
+	}
+}
+
+func TestStoreCacheRefreshStatusDuringRoundCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		moveBeforeFinish bool
+	}{
+		{name: "route returns before round finishes", moveBeforeFinish: true},
+		{name: "round starts and recycles during status scan"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
+			require.NoError(t, err)
+			store, err := NewTestTiKVStore(client, pdClient, nil, nil, 0)
+			require.NoError(t, err)
+			defer store.Close()
+
+			storeIDs, peerIDs, _, _ := mocktikv.BootstrapWithMultiStores(cluster, 3)
+			storeID := storeIDs[0]
+			cache := store.GetRegionCache()
+			ctx := context.Background()
+			bo := NewBackofferWithVars(ctx, 5000, nil)
+			loc, err := cache.LocateKey(bo, []byte("a"))
+			require.NoError(t, err)
+			cache.UpdateLeader(loc.Region, &metapb.Peer{Id: peerIDs[1], StoreId: storeIDs[1]}, 0)
+			require.Zero(t, cache.CountWorkStoreMatches(storeID))
+			moveRouteBack := func() {
+				cache.UpdateLeader(loc.Region, &metapb.Peer{Id: peerIDs[0], StoreId: storeID}, 0)
+			}
+
+			status := store.getStoreCacheStatus(storeID, func() {
+				require.Nil(t, store.getRefreshTaskIfAny(storeID))
+				if tc.moveBeforeFinish {
+					_, task, round, owner := store.acquireRefreshRound(ctx, storeID, nil)
+					require.True(t, owner)
+					stopAfter := round.stopAfter
+					round.stopAfter = func() bool {
+						// The probes have finished and the task is still running.
+						moveRouteBack()
+						return stopAfter()
+					}
+					res := store.executeRefreshRound(storeID, task, round)
+					require.Equal(t, 1, res.Remaining)
+					require.Zero(t, res.Failed)
+					require.False(t, res.Ready)
+					require.Same(t, task, store.getRefreshTaskIfAny(storeID))
+					return
+				}
+				res := store.RefreshStoreCache(ctx, storeID)
+				require.True(t, res.Ready)
+				require.Nil(t, store.getRefreshTaskIfAny(storeID))
+				moveRouteBack()
+			})
+			require.Equal(t, 1, status.Matched)
+			require.Zero(t, status.Failed)
+			require.False(t, status.InProgress)
+			require.False(t, status.Ready)
+		})
+	}
+}
+
 func TestStoreCacheStatusDoesNotCountOtherStore(t *testing.T) {
 	client, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
 	require.NoError(t, err)

@@ -152,7 +152,10 @@ func (s *KVStore) stopRefreshTasks() {
 		<-ch
 	}
 	s.refreshTasks.Range(func(k, v any) bool {
-		s.refreshTasks.CompareAndDelete(k, v)
+		task := v.(*storeCacheRefreshTask)
+		task.mu.Lock()
+		s.refreshTasks.CompareAndDelete(k, task)
+		task.mu.Unlock()
 		return true
 	})
 }
@@ -199,29 +202,45 @@ func closedStoreCacheResult(storeID uint64) StoreCacheRefreshResult {
 // GetStoreCacheStatus counts unexpired cache entries whose working TiKV is storeID,
 // plus unresolved failures from previous refreshes of this store.
 func (s *KVStore) GetStoreCacheStatus(storeID uint64) StoreCacheStatus {
-	n := s.regionCache.CountWorkStoreMatches(storeID)
-	task := s.getRefreshTaskIfAny(storeID)
-	if task == nil {
-		return StoreCacheStatus{
-			StoreID:    storeID,
-			Matched:    n,
-			Ready:      n == 0,
-			ObservedAt: time.Now().Unix(),
+	return s.getStoreCacheStatus(storeID, nil)
+}
+
+// beforeValidate is a test hook for changes between observing and validating
+// the task, including changes during a scan with no task.
+func (s *KVStore) getStoreCacheStatus(storeID uint64, beforeValidate func()) StoreCacheStatus {
+	for {
+		epoch := s.refreshCompletionEpoch.Load()
+		task := s.getRefreshTaskIfAny(storeID)
+		var matched int
+		if task == nil {
+			matched = s.regionCache.CountWorkStoreMatches(storeID)
 		}
-	}
-	task.mu.Lock()
-	s.dropMovedUnresolvedLocked(task, storeID)
-	failed := len(task.unresolved)
-	inProgress := task.running
-	s.recycleIfIdleReadyLocked(storeID, task, n, failed)
-	task.mu.Unlock()
-	return StoreCacheStatus{
-		StoreID:    storeID,
-		Matched:    n,
-		Failed:     failed,
-		Ready:      n == 0 && failed == 0 && !inProgress,
-		InProgress: inProgress,
-		ObservedAt: time.Now().Unix(),
+		if beforeValidate != nil {
+			beforeValidate()
+			beforeValidate = nil
+		}
+		if task == nil {
+			// A round may have started and recycled during the scan.
+			if s.getRefreshTaskIfAny(storeID) != nil || s.refreshCompletionEpoch.Load() != epoch {
+				continue
+			}
+			return StoreCacheStatus{
+				StoreID:    storeID,
+				Matched:    matched,
+				Ready:      matched == 0,
+				ObservedAt: time.Now().Unix(),
+			}
+		}
+		task.mu.Lock()
+		if !s.taskStillLive(storeID, task) {
+			task.mu.Unlock()
+			continue
+		}
+		s.dropMovedUnresolvedLocked(task, storeID)
+		status := s.storeCacheStatusLocked(storeID, task)
+		s.recycleIfIdleReadyLocked(storeID, task, status.Matched, status.Failed)
+		task.mu.Unlock()
+		return status
 	}
 }
 
@@ -346,18 +365,21 @@ func (s *KVStore) executeRefreshRound(storeID uint64, task *storeCacheRefreshTas
 	}
 	s.dropMovedUnresolvedLocked(task, storeID)
 	res.Failed = len(task.unresolved)
-	res.Ready = res.Remaining == 0 && res.Failed == 0
-	res.Errors = nil
 	for _, u := range task.unresolved {
 		if u.err != "" && len(res.Errors) < 8 {
 			res.Errors = append(res.Errors, u.err)
 		}
 	}
-	round.res = res
 	task.running = false
 	task.cancel = nil
-	close(round.done)
+	res.Remaining = s.regionCache.CountWorkStoreMatches(storeID)
+	res.Ready = res.Remaining == 0 && res.Failed == 0
+	res.ObservedAt = time.Now().Unix()
+	round.res = res
+	// Publish the completion before the task can disappear from the map.
+	s.refreshCompletionEpoch.Add(1)
 	s.recycleIfIdleReadyLocked(storeID, task, res.Remaining, res.Failed)
+	close(round.done)
 	task.mu.Unlock()
 	return res
 }
@@ -379,14 +401,11 @@ func (s *KVStore) runRefresh(ctx context.Context, storeID uint64) (StoreCacheRef
 	retryMatches, early := s.recoverGoneUnresolved(ctx, storeID, have)
 	matches = append(matches, retryMatches...)
 	res := StoreCacheRefreshResult{
-		StoreID:    storeID,
-		Scanned:    len(matches),
-		Matched:    len(matches),
-		ObservedAt: time.Now().Unix(),
+		StoreID: storeID,
+		Scanned: len(matches),
+		Matched: len(matches),
 	}
 	if len(matches) == 0 {
-		res.Remaining = s.regionCache.CountWorkStoreMatches(storeID)
-		res.ObservedAt = time.Now().Unix()
 		return res, early
 	}
 
@@ -425,13 +444,8 @@ func (s *KVStore) runRefresh(ctx context.Context, storeID uint64) (StoreCacheRef
 	evs := append([]probeEvent(nil), early...)
 	for ev := range events {
 		evs = append(evs, ev)
-		if ev.outcome == probeFailed && ev.err != "" && len(res.Errors) < 8 {
-			res.Errors = append(res.Errors, ev.err)
-		}
 	}
 	res.Updated = int(updated.Load())
-	res.Remaining = s.regionCache.CountWorkStoreMatches(storeID)
-	res.ObservedAt = time.Now().Unix()
 	return res, evs
 }
 
