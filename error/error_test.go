@@ -63,6 +63,62 @@ func TestExtractKeyErrSharedLockLost(t *testing.T) {
 	require.Equal(t, uint64(101), lost.StartTs)
 }
 
+func TestExtractKeyErrSharedLockInfosRedaction(t *testing.T) {
+	origRedact := errors.RedactLogEnabled.Load()
+	t.Cleanup(func() { errors.RedactLogEnabled.Store(origRedact) })
+
+	secrets := []string{
+		"wrapper-primary",
+		"wrapper-key",
+		"member1-primary",
+		"member1-key",
+		"member1-sec",
+		"member2-primary",
+		"member2-key",
+		"member2-sec",
+	}
+
+	newSharedLockedKeyErr := func() *kvrpcpb.KeyError {
+		return &kvrpcpb.KeyError{
+			Locked: &kvrpcpb.LockInfo{
+				PrimaryLock: []byte("wrapper-primary"),
+				Key:         []byte("wrapper-key"),
+				LockType:    kvrpcpb.Op_SharedLock,
+				SharedLockInfos: []*kvrpcpb.LockInfo{
+					{
+						PrimaryLock: []byte("member1-primary"),
+						LockVersion: 101,
+						Key:         []byte("member1-key"),
+						Secondaries: [][]byte{[]byte("member1-sec")},
+					},
+					{
+						PrimaryLock: []byte("member2-primary"),
+						LockVersion: 202,
+						Key:         []byte("member2-key"),
+						Secondaries: [][]byte{[]byte("member2-sec")},
+					},
+				},
+			},
+		}
+	}
+
+	errors.RedactLogEnabled.Store(errors.RedactLogDisable)
+	unredactedErr := ExtractKeyErr(newSharedLockedKeyErr())
+	require.Error(t, unredactedErr)
+	for _, secret := range secrets {
+		require.Contains(t, unredactedErr.Error(), secret)
+	}
+
+	for _, mode := range []string{errors.RedactLogEnable, errors.RedactLogMarker} {
+		errors.RedactLogEnabled.Store(mode)
+		redactedErr := ExtractKeyErr(newSharedLockedKeyErr())
+		require.Error(t, redactedErr)
+		for _, secret := range secrets {
+			require.NotContains(t, redactedErr.Error(), secret, "mode=%q leaked key %q via ExtractKeyErr", mode, secret)
+		}
+	}
+}
+
 func TestExtractDebugInfoStrFromKeyErr(t *testing.T) {
 	origRedact := errors.RedactLogEnabled.Load()
 	defer errors.RedactLogEnabled.Store(origRedact)
