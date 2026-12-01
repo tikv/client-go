@@ -9,12 +9,17 @@
 package locate
 
 import (
+	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/config/retry"
 	"github.com/tikv/client-go/v2/tikvrpc"
 )
 
@@ -214,27 +219,59 @@ func TestClassifyWorkStoreConcurrentInvalidate(t *testing.T) {
 	<-done
 }
 
-func TestSwitchWorkLeaderToPeerIfOnStoreUpdatesGlobalEpoch(t *testing.T) {
-	peers := []*metapb.Peer{{Id: 1, StoreId: 1}, {Id: 2, StoreId: 2}, {Id: 3, StoreId: 3}}
-	r := &Region{meta: &metapb.Region{Id: 1, Peers: peers}}
-	rs := &regionStore{
-		stores: []*Store{
-			{storeID: 1, epoch: 11, storeType: tikvrpc.TiKV},
-			{storeID: 2, epoch: 22, storeType: tikvrpc.TiFlash},
-			{storeID: 3, epoch: 33, storeType: tikvrpc.TiKV},
-		},
-		storeEpochs: []uint32{11, 22, 30},
-		workTiKVIdx: 0,
+func TestStoreCacheSwitchWorkLeaderUpdatesGlobalEpoch(t *testing.T) {
+	tests := []struct {
+		name        string
+		conditional bool
+	}{
+		{name: "switchWorkLeaderToPeer"},
+		{name: "switchWorkLeaderToPeerIfOnStore", conditional: true},
 	}
-	rs.accessIndex[tiKVOnly] = []int{0, 2}
-	rs.accessIndex[tiFlashOnly] = []int{1}
-	r.setStore(rs)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			peers := []*metapb.Peer{
+				{Id: 1, StoreId: 1},
+				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Learner},
+				{Id: 3, StoreId: 3},
+			}
+			r := &Region{
+				meta: &metapb.Region{Id: 1, Peers: peers},
+				ttl:  time.Now().Unix() + 3600,
+			}
+			rs := &regionStore{
+				stores: []*Store{
+					newStore(1, "store1", "", "", tikvrpc.TiKV, resolved, nil),
+					newStore(2, "store2", "", "", tikvrpc.TiFlash, resolved, nil),
+					newStore(3, "store3", "", "", tikvrpc.TiKV, resolved, nil),
+				},
+				storeEpochs: []uint32{0, 0, 0},
+			}
+			rs.accessIndex[tiKVOnly] = []int{0, 2}
+			rs.accessIndex[tiFlashOnly] = []int{1}
+			r.setStore(rs)
+			cache := &RegionCache{mu: *newRegionIndexMu([]*Region{r})}
 
-	applied, moved := r.switchWorkLeaderToPeerIfOnStore(peers[2], 1)
-	require.True(t, applied)
-	require.False(t, moved)
-	got := r.getStore()
-	require.Equal(t, AccessIndex(1), got.workTiKVIdx)
-	require.Equal(t, uint32(33), got.storeEpochs[2], "epochs=%v", got.storeEpochs)
-	require.Equal(t, uint32(22), got.storeEpochs[1])
+			atomic.AddUint32(&rs.stores[1].epoch, 1)
+			leaderEpoch := atomic.AddUint32(&rs.stores[2].epoch, 2)
+			if tt.conditional {
+				applied, moved := r.switchWorkLeaderToPeerIfOnStore(peers[2], 1)
+				require.True(t, applied)
+				require.False(t, moved)
+			} else {
+				require.True(t, r.switchWorkLeaderToPeer(peers[2]))
+			}
+			got := r.getStore()
+			require.Equal(t, AccessIndex(1), got.workTiKVIdx)
+			assert.Equal(t, []uint32{0, 0, leaderEpoch}, got.storeEpochs)
+
+			req := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: []byte("key")})
+			selector, err := newReplicaSelector(cache, r.VerID(), req)
+			require.NoError(t, err)
+			require.NotNil(t, selector)
+			rpcCtx, err := selector.next(retry.NewNoopBackoff(context.Background()), req)
+			require.NoError(t, err)
+			require.NotNil(t, rpcCtx)
+			require.Equal(t, peers[2], rpcCtx.Peer)
+		})
+	}
 }
