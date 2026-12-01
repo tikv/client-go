@@ -16,10 +16,11 @@ package tikv
 
 import (
 	"context"
+	"testing"
+
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/txnkv/txnlock"
-	"testing"
 )
 
 type pagedLockResolver struct {
