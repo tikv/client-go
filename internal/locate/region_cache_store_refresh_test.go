@@ -103,6 +103,7 @@ func TestWorkStoreRangeStatus(t *testing.T) {
 		start, end string
 		onStore    bool
 		expired    bool
+		tiFlash    bool
 	}
 	tests := []struct {
 		name                string
@@ -119,6 +120,8 @@ func TestWorkStoreRangeStatus(t *testing.T) {
 		{name: "interior hole", spans: []span{{start: "a", end: "m"}, {start: "n", end: "z"}}, start: "b", end: "y", covered: "m"},
 		{name: "expired first", spans: []span{{start: "a", end: "m", expired: true}, {start: "m", end: "z"}}, start: "b", end: "y", covered: "b"},
 		{name: "expired sibling", spans: []span{{start: "a", end: "m"}, {start: "m", end: "z", expired: true}}, start: "b", end: "y", covered: "m"},
+		{name: "TiFlash-only first", spans: []span{{start: "a", end: "m", tiFlash: true}, {start: "m", end: "z"}}, start: "b", end: "y", covered: "b"},
+		{name: "TiFlash-only sibling", spans: []span{{start: "a", end: "m"}, {start: "m", end: "s", tiFlash: true}, {start: "s", end: "z"}}, start: "b", end: "y", covered: "m"},
 		{name: "missing tail", spans: []span{{start: "a", end: "m"}}, start: "b", covered: "m"},
 		{name: "infinite tail", spans: []span{{start: "a", end: "m"}, {start: "m"}}, start: "b", complete: true, resolved: true},
 		{name: "whole keyspace", spans: []span{{end: "m"}, {start: "m"}}, complete: true, resolved: true},
@@ -142,8 +145,14 @@ func TestWorkStoreRangeStatus(t *testing.T) {
 					Id: uint64(i + 1), StartKey: []byte(sp.start), EndKey: []byte(sp.end),
 					Peers: []*metapb.Peer{{Id: uint64(i + 1), StoreId: storeID}},
 				}, ttl: ttl}
-				rs := &regionStore{stores: []*Store{{storeID: storeID}}}
-				rs.accessIndex[tiKVOnly] = []int{0}
+				store := &Store{storeID: storeID}
+				rs := &regionStore{stores: []*Store{store}}
+				if sp.tiFlash {
+					store.storeType = tikvrpc.TiFlash
+					rs.accessIndex[tiFlashOnly] = []int{0}
+				} else {
+					rs.accessIndex[tiKVOnly] = []int{0}
+				}
 				r.setStore(rs)
 				c.mu.sorted.ReplaceOrInsert(r)
 				regions = append(regions, r)

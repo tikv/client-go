@@ -700,6 +700,62 @@ func TestStoreCacheRefreshKeepsFailureIfRightHalfUncached(t *testing.T) {
 	require.True(t, result.Ready, "POST must walk past startKey and converge after both halves left: %+v", result)
 }
 
+func TestStoreCacheRefreshKeepsFailureWithTiFlashOnlyCoverage(t *testing.T) {
+	client, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	store, err := NewTestTiKVStore(client, pdClient, nil, nil, 0)
+	require.NoError(t, err)
+	defer store.Close()
+
+	ctx := context.Background()
+	cache := store.GetRegionCache()
+	key := []byte("a")
+	storeIDs, peerIDs, regionID, _ := mocktikv.BootstrapWithMultiStores(cluster, 2)
+	old, err := cache.LocateKey(NewBackofferWithVars(ctx, 5000, nil), key)
+	require.NoError(t, err)
+	first := store.RefreshStoreCache(ctx, storeIDs[0])
+	require.False(t, first.Ready)
+	require.Equal(t, 1, first.Failed)
+
+	tiFlashStore, tiFlashPeer := cluster.AllocID(), cluster.AllocID()
+	cluster.AddStore(tiFlashStore, "tiflash", &metapb.StoreLabel{
+		Key: tikvrpc.EngineLabelKey, Value: tikvrpc.EngineLabelTiFlash,
+	})
+	cluster.AddLearner(regionID, tiFlashStore, tiFlashPeer)
+	cluster.MarkPeerDown(peerIDs[0])
+	cluster.MarkPeerDown(peerIDs[1])
+	cluster.GiveUpLeader(regionID)
+	cache.InvalidateCachedRegion(old.Region)
+
+	recovery := store.RefreshStoreCache(ctx, storeIDs[0])
+	replacement := cache.TryLocateKey(key)
+	require.NotNil(t, replacement)
+	require.NotEqual(t, old.Region, replacement.Region)
+	cached := cache.GetCachedRegionWithRLock(replacement.Region)
+	require.NotNil(t, cached)
+	peers := cached.GetMeta().GetPeers()
+	require.Len(t, peers, 1)
+	require.Equal(t, tiFlashStore, peers[0].GetStoreId())
+
+	status := store.GetStoreCacheStatus(storeIDs[0])
+	require.False(t, status.Ready)
+	require.Equal(t, 1, status.Failed)
+	require.Zero(t, status.Matched)
+	require.False(t, recovery.Ready)
+	require.Equal(t, 1, recovery.Failed)
+
+	cluster.RemoveDownPeer(peerIDs[1])
+	cluster.ChangeLeader(regionID, peerIDs[1])
+	require.True(t, store.locateFailedRange(ctx, old.StartKey, old.EndKey))
+	cached = cache.GetCachedRegionWithRLock(replacement.Region)
+	require.NotNil(t, cached)
+	require.Equal(t, storeIDs[1], cached.GetLeaderStoreID())
+
+	status = store.GetStoreCacheStatus(storeIDs[0])
+	require.True(t, status.Ready)
+	require.Zero(t, status.Failed)
+}
+
 func TestStoreCacheRefreshKeepsFailureIfUncachedSplitSiblingStaysOnStore(t *testing.T) {
 	client, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
 	require.NoError(t, err)
