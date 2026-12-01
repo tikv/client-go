@@ -9,9 +9,11 @@
 package tikv
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
+	"runtime/pprof"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -32,10 +34,25 @@ import (
 	"go.uber.org/goleak"
 )
 
-// refreshStoreCacheForTest exposes the task-load hook needed to interleave
-// task recycle with a stale pointer in the concurrency regression test.
-func (s *KVStore) refreshStoreCacheForTest(ctx context.Context, storeID uint64, taskLoadedHook func()) StoreCacheRefreshResult {
-	return s.refreshStoreCacheInternal(ctx, storeID, taskLoadedHook)
+// The stack confirms that the caller reached the blocking operation.
+// synctest.Wait does not recognize a sync.Mutex wait as durably blocked.
+func waitForRefreshGoroutine(t *testing.T, state, method string) {
+	t.Helper()
+	headerSuffix := []byte("[" + state + "]:")
+	framePrefix := []byte("\ngithub.com/tikv/client-go/v2/tikv.(*KVStore)." + method + "(")
+	require.Eventually(t, func() bool {
+		var stacks bytes.Buffer
+		if err := pprof.Lookup("goroutine").WriteTo(&stacks, 2); err != nil {
+			return false
+		}
+		for stack := range bytes.SplitSeq(stacks.Bytes(), []byte("\n\n")) {
+			header, _, _ := bytes.Cut(stack, []byte("\n"))
+			if bytes.HasSuffix(header, headerSuffix) && bytes.Contains(stack, framePrefix) {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, time.Millisecond, "%s did not block in %s", method, state)
 }
 
 func TestStoreCacheRefreshUpdatesLeaderFromNotLeader(t *testing.T) {
@@ -201,6 +218,8 @@ func TestStoreCacheRefreshStaleTaskDoesNotStartAfterRecycle(t *testing.T) {
 	}, nil, 0)
 	require.NoError(t, err)
 	defer store.Close()
+	releaseProbe := sync.OnceFunc(func() { close(holdProbe) })
+	defer releaseProbe()
 
 	storeIDs, peerIDs, regionID, _ := mocktikv.BootstrapWithMultiStores(cluster, 3)
 	bo := NewBackofferWithVars(context.Background(), 5000, nil)
@@ -208,49 +227,49 @@ func TestStoreCacheRefreshStaleTaskDoesNotStartAfterRecycle(t *testing.T) {
 	require.NoError(t, err)
 	cluster.ChangeLeader(regionID, peerIDs[1])
 
-	loaded := make(chan struct{})
-	proceed := make(chan struct{})
+	storeID := storeIDs[0]
+	completed := store.RefreshStoreCache(context.Background(), storeID)
+	require.True(t, completed.Ready, "first completing refresh should recycle: %+v", completed)
+	require.Nil(t, store.getRefreshTaskIfAny(storeID))
+
+	oldTask := store.getRefreshTask(storeID)
 	firstCh := make(chan StoreCacheRefreshResult, 1)
-	go func() {
-		firstCh <- store.refreshStoreCacheForTest(context.Background(), storeIDs[0], func() {
-			close(loaded)
-			<-proceed
-		})
+	replacementCh := make(chan StoreCacheRefreshResult, 1)
+	func() {
+		oldTask.mu.Lock()
+		defer oldTask.mu.Unlock()
+		go func() {
+			firstCh <- store.RefreshStoreCache(context.Background(), storeID)
+		}()
+		waitForRefreshGoroutine(t, "sync.Mutex.Lock", "acquireRefreshRound")
+		cache := store.GetRegionCache()
+		store.recycleIfIdleReadyLocked(storeID, oldTask, cache.CountWorkStoreMatches(storeID), len(oldTask.unresolved))
+		require.Nil(t, store.getRefreshTaskIfAny(storeID))
+
+		childPeers := cluster.AllocIDs(3)
+		childID := cluster.AllocID()
+		cluster.Split(regionID, childID, []byte("m"), childPeers, childPeers[0])
+		cache.InvalidateCachedRegion(oldLoc.Region)
+		zloc, err := cache.LocateKey(bo, []byte("z"))
+		require.NoError(t, err)
+		require.Equal(t, storeID, cache.GetCachedRegionWithRLock(zloc.Region).GetLeaderStoreID())
+		require.Greater(t, store.GetStoreCacheStatus(storeID).Matched, 0)
+
+		blockProbe.Store(true)
+		go func() {
+			replacementCh <- store.RefreshStoreCache(context.Background(), storeID)
+		}()
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("new-round refresh did not enter a blocking probe")
+		}
 	}()
-	<-loaded
 
-	second := store.RefreshStoreCache(context.Background(), storeIDs[0])
-	require.True(t, second.Ready, "first completing refresh should recycle: %+v", second)
-
-	childPeers := cluster.AllocIDs(3)
-	childID := cluster.AllocID()
-	cluster.Split(regionID, childID, []byte("m"), childPeers, childPeers[0])
-	store.GetRegionCache().InvalidateCachedRegion(oldLoc.Region)
-	zloc, err := store.GetRegionCache().LocateKey(bo, []byte("z"))
-	require.NoError(t, err)
-	require.Equal(t, storeIDs[0], store.GetRegionCache().GetCachedRegionWithRLock(zloc.Region).GetLeaderStoreID())
-	require.Greater(t, store.GetStoreCacheStatus(storeIDs[0]).Matched, 0)
-
-	blockProbe.Store(true)
-	thirdCh := make(chan StoreCacheRefreshResult, 1)
-	go func() {
-		thirdCh <- store.RefreshStoreCache(context.Background(), storeIDs[0])
-	}()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("new-round refresh did not enter a blocking probe")
-	}
-
-	close(proceed)
-	deadline := time.Now().Add(300 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForRefreshGoroutine(t, "select", "RefreshStoreCache")
 	seen := maxInFlight.Load()
-	close(holdProbe)
-	<-firstCh
-	<-thirdCh
+	releaseProbe()
+	require.Equal(t, <-replacementCh, <-firstCh)
 	require.Equal(t, int64(1), seen, "stale recycled task started a second worker set")
 	require.Equal(t, int64(1), maxInFlight.Load())
 }
@@ -266,6 +285,27 @@ func TestStoreCacheRefreshEmptyStoreID(t *testing.T) {
 	require.Equal(t, 0, res.Matched)
 }
 
+func setupStoreCacheStatusTest(t *testing.T) (*KVStore, uint64, func()) {
+	t.Helper()
+	client, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	store, err := NewTestTiKVStore(client, pdClient, nil, nil, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { store.Close() })
+
+	storeIDs, peerIDs, _, _ := mocktikv.BootstrapWithMultiStores(cluster, 3)
+	storeID := storeIDs[0]
+	cache := store.GetRegionCache()
+	bo := NewBackofferWithVars(context.Background(), 5000, nil)
+	loc, err := cache.LocateKey(bo, []byte("a"))
+	require.NoError(t, err)
+	cache.UpdateLeader(loc.Region, &metapb.Peer{Id: peerIDs[1], StoreId: storeIDs[1]}, 0)
+	require.Zero(t, cache.CountWorkStoreMatches(storeID))
+	return store, storeID, func() {
+		cache.UpdateLeader(loc.Region, &metapb.Peer{Id: peerIDs[0], StoreId: storeID}, 0)
+	}
+}
+
 func TestStoreCacheRefreshStatusCountsRoutesAfterLocking(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -275,33 +315,26 @@ func TestStoreCacheRefreshStatusCountsRoutesAfterLocking(t *testing.T) {
 		{name: "replacement round running", replaceTask: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
-			require.NoError(t, err)
-			store, err := NewTestTiKVStore(client, pdClient, nil, nil, 0)
-			require.NoError(t, err)
-			defer store.Close()
-
-			storeIDs, peerIDs, _, _ := mocktikv.BootstrapWithMultiStores(cluster, 3)
-			storeID := storeIDs[0]
-			cache := store.GetRegionCache()
-			bo := NewBackofferWithVars(context.Background(), 5000, nil)
-			loc, err := cache.LocateKey(bo, []byte("a"))
-			require.NoError(t, err)
-			cache.UpdateLeader(loc.Region, &metapb.Peer{Id: peerIDs[1], StoreId: storeIDs[1]}, 0)
-			require.Zero(t, cache.CountWorkStoreMatches(storeID))
-
+			store, storeID, moveRouteBack := setupStoreCacheStatusTest(t)
 			task := store.getRefreshTask(storeID)
-			task.running = true
-			status := store.getStoreCacheStatus(storeID, func() {
-				cache.UpdateLeader(loc.Region, &metapb.Peer{Id: peerIDs[0], StoreId: storeID}, 0)
+			statusCh := make(chan StoreCacheStatus, 1)
+			func() {
 				task.mu.Lock()
+				defer task.mu.Unlock()
+				task.running = true
+				go func() { statusCh <- store.GetStoreCacheStatus(storeID) }()
+				waitForRefreshGoroutine(t, "sync.Mutex.Lock", "GetStoreCacheStatus")
+				moveRouteBack()
 				task.running = false
-				task.mu.Unlock()
 				if tc.replaceTask {
-					require.NoError(t, store.ResetStoreCacheRefresh(storeID))
-					store.getRefreshTask(storeID).running = true
+					require.True(t, store.refreshTasks.CompareAndDelete(storeID, task))
+					replacement := store.getRefreshTask(storeID)
+					replacement.mu.Lock()
+					replacement.running = true
+					replacement.mu.Unlock()
 				}
-			})
+			}()
+			status := <-statusCh
 			require.False(t, status.Ready)
 			require.Equal(t, 1, status.Matched)
 			require.Equal(t, tc.replaceTask, status.InProgress)
@@ -315,51 +348,69 @@ func TestStoreCacheRefreshStatusDuringRoundCompletion(t *testing.T) {
 		moveBeforeFinish bool
 	}{
 		{name: "route returns before round finishes", moveBeforeFinish: true},
-		{name: "round starts and recycles during status scan"},
+		{name: "route returns after round recycles"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
-			require.NoError(t, err)
-			store, err := NewTestTiKVStore(client, pdClient, nil, nil, 0)
-			require.NoError(t, err)
-			defer store.Close()
+			store, storeID, moveRouteBack := setupStoreCacheStatusTest(t)
+			require.Nil(t, store.getRefreshTaskIfAny(storeID))
+			epoch := store.refreshCompletionEpoch.Load()
 
-			storeIDs, peerIDs, _, _ := mocktikv.BootstrapWithMultiStores(cluster, 3)
-			storeID := storeIDs[0]
-			cache := store.GetRegionCache()
-			ctx := context.Background()
-			bo := NewBackofferWithVars(ctx, 5000, nil)
-			loc, err := cache.LocateKey(bo, []byte("a"))
-			require.NoError(t, err)
-			cache.UpdateLeader(loc.Region, &metapb.Peer{Id: peerIDs[1], StoreId: storeIDs[1]}, 0)
-			require.Zero(t, cache.CountWorkStoreMatches(storeID))
-			moveRouteBack := func() {
-				cache.UpdateLeader(loc.Region, &metapb.Peer{Id: peerIDs[0], StoreId: storeID}, 0)
+			var routeReturned atomic.Bool
+			returnRoute := func() {
+				moveRouteBack()
+				routeReturned.Store(true)
 			}
-
-			status := store.getStoreCacheStatus(storeID, func() {
-				require.Nil(t, store.getRefreshTaskIfAny(storeID))
-				if tc.moveBeforeFinish {
-					_, task, round, owner := store.acquireRefreshRound(ctx, storeID, nil)
-					require.True(t, owner)
-					stopAfter := round.stopAfter
-					round.stopAfter = func() bool {
-						// The probes have finished and the task is still running.
-						moveRouteBack()
-						return stopAfter()
+			firstStatus := make(chan StoreCacheStatus, 1)
+			polledAfterReturn := make(chan struct{})
+			signalPollAfterReturn := sync.OnceFunc(func() { close(polledAfterReturn) })
+			pollDone := make(chan struct{})
+			pollCtx, stopPolling := context.WithCancel(context.Background())
+			defer func() {
+				stopPolling()
+				<-pollDone
+			}()
+			go func() {
+				defer close(pollDone)
+				firstStatus <- store.GetStoreCacheStatus(storeID)
+				for pollCtx.Err() == nil {
+					// A poll that starts earlier can still report the prior route.
+					returned := routeReturned.Load()
+					status := store.GetStoreCacheStatus(storeID)
+					if returned {
+						signalPollAfterReturn()
+						if status.Ready {
+							t.Errorf("status reported ready after the route returned: %+v", status)
+							return
+						}
 					}
-					res := store.executeRefreshRound(storeID, task, round)
-					require.Equal(t, 1, res.Remaining)
-					require.Zero(t, res.Failed)
-					require.False(t, res.Ready)
-					require.Same(t, task, store.getRefreshTaskIfAny(storeID))
-					return
 				}
-				res := store.RefreshStoreCache(ctx, storeID)
+			}()
+			require.True(t, (<-firstStatus).Ready)
+
+			if tc.moveBeforeFinish {
+				_, task, round, owner := store.acquireRefreshRound(context.Background(), storeID)
+				require.True(t, owner)
+				stopAfter := round.stopAfter
+				round.stopAfter = func() bool {
+					// The probes have finished and the task is still running.
+					returnRoute()
+					<-polledAfterReturn
+					return stopAfter()
+				}
+				res := store.executeRefreshRound(storeID, task, round)
+				require.Equal(t, 1, res.Remaining)
+				require.Zero(t, res.Failed)
+				require.False(t, res.Ready)
+				require.Same(t, task, store.getRefreshTaskIfAny(storeID))
+			} else {
+				res := store.RefreshStoreCache(context.Background(), storeID)
 				require.True(t, res.Ready)
 				require.Nil(t, store.getRefreshTaskIfAny(storeID))
-				moveRouteBack()
-			})
+				returnRoute()
+				<-polledAfterReturn
+			}
+			require.Equal(t, epoch+1, store.refreshCompletionEpoch.Load())
+			status := store.GetStoreCacheStatus(storeID)
 			require.Equal(t, 1, status.Matched)
 			require.Zero(t, status.Failed)
 			require.False(t, status.InProgress)

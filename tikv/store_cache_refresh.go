@@ -202,24 +202,11 @@ func closedStoreCacheResult(storeID uint64) StoreCacheRefreshResult {
 // GetStoreCacheStatus counts unexpired cache entries whose working TiKV is storeID,
 // plus unresolved failures from previous refreshes of this store.
 func (s *KVStore) GetStoreCacheStatus(storeID uint64) StoreCacheStatus {
-	return s.getStoreCacheStatus(storeID, nil)
-}
-
-// beforeValidate is a test hook for changes between observing and validating
-// the task, including changes during a scan with no task.
-func (s *KVStore) getStoreCacheStatus(storeID uint64, beforeValidate func()) StoreCacheStatus {
 	for {
 		epoch := s.refreshCompletionEpoch.Load()
 		task := s.getRefreshTaskIfAny(storeID)
-		var matched int
 		if task == nil {
-			matched = s.regionCache.CountWorkStoreMatches(storeID)
-		}
-		if beforeValidate != nil {
-			beforeValidate()
-			beforeValidate = nil
-		}
-		if task == nil {
+			matched := s.regionCache.CountWorkStoreMatches(storeID)
 			// A round may have started and recycled during the scan.
 			if s.getRefreshTaskIfAny(storeID) != nil || s.refreshCompletionEpoch.Load() != epoch {
 				continue
@@ -260,7 +247,7 @@ func (s *KVStore) storeCacheStatusLocked(storeID uint64, task *storeCacheRefresh
 // StartRefreshStoreCache starts a background refresh and returns its initial status.
 // A second call for the same store reuses the in-flight refresh task.
 func (s *KVStore) StartRefreshStoreCache(storeID uint64) StoreCacheStatus {
-	status, task, round, owner := s.acquireRefreshRound(context.Background(), storeID, nil)
+	status, task, round, owner := s.acquireRefreshRound(context.Background(), storeID)
 	if owner {
 		go s.executeRefreshRound(storeID, task, round)
 	}
@@ -273,14 +260,10 @@ func (s *KVStore) StartRefreshStoreCache(storeID uint64) StoreCacheStatus {
 // It does not use RegionRequestSender.SendReq, so it will not retry on the new leader.
 // Concurrent calls for the same store wait for the in-flight job instead of stacking workers.
 func (s *KVStore) RefreshStoreCache(ctx context.Context, storeID uint64) StoreCacheRefreshResult {
-	return s.refreshStoreCacheInternal(ctx, storeID, nil)
-}
-
-func (s *KVStore) refreshStoreCacheInternal(ctx context.Context, storeID uint64, afterLoad func()) StoreCacheRefreshResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	status, task, round, owner := s.acquireRefreshRound(ctx, storeID, afterLoad)
+	status, task, round, owner := s.acquireRefreshRound(ctx, storeID)
 	if round == nil {
 		if storeID == 0 {
 			return StoreCacheRefreshResult{Ready: true, ObservedAt: status.ObservedAt}
@@ -300,8 +283,7 @@ func (s *KVStore) refreshStoreCacheInternal(ctx context.Context, storeID uint64,
 
 // acquireRefreshRound captures the startup status while holding the live task
 // lock. Only the owner executes a new round; other callers reuse its completion.
-// afterLoad is a test hook for racing task recycling with acquisition.
-func (s *KVStore) acquireRefreshRound(ctx context.Context, storeID uint64, afterLoad func()) (StoreCacheStatus, *storeCacheRefreshTask, *refreshRound, bool) {
+func (s *KVStore) acquireRefreshRound(ctx context.Context, storeID uint64) (StoreCacheStatus, *storeCacheRefreshTask, *refreshRound, bool) {
 	if storeID == 0 {
 		return StoreCacheStatus{Ready: true, ObservedAt: time.Now().Unix()}, nil, nil, false
 	}
@@ -310,10 +292,6 @@ func (s *KVStore) acquireRefreshRound(ctx context.Context, storeID uint64, after
 			return StoreCacheStatus{StoreID: storeID, ObservedAt: time.Now().Unix()}, nil, nil, false
 		}
 		task := s.getRefreshTask(storeID)
-		if afterLoad != nil {
-			afterLoad()
-			afterLoad = nil
-		}
 		task.mu.Lock()
 		if s.IsClose() || !s.taskStillLive(storeID, task) {
 			task.mu.Unlock()
