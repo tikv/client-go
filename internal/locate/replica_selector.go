@@ -73,6 +73,10 @@ func newReplicaSelector(
 		return nil, nil
 	}
 	replicas := buildTiKVReplicas(cachedRegion)
+	if len(replicas) == 0 {
+		cachedRegion.invalidate(StoreNotFound)
+		return nil, nil
+	}
 	option := storeSelectorOp{}
 	for _, op := range opts {
 		op(&option)
@@ -100,6 +104,9 @@ func newReplicaSelector(
 
 func buildTiKVReplicas(region *Region) []*replica {
 	regionStore := region.getStore()
+	if regionStore == nil {
+		return nil
+	}
 	replicas := make([]*replica, 0, regionStore.accessStoreNum(tiKVOnly))
 	for _, storeIdx := range regionStore.accessIndex[tiKVOnly] {
 		replicas = append(

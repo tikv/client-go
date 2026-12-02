@@ -20,6 +20,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/config/retry"
+	"github.com/tikv/client-go/v2/internal/apicodec"
+	"github.com/tikv/client-go/v2/kv"
+	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikvrpc"
 )
 
@@ -101,6 +104,176 @@ func TestClassifyWorkStoreNilStoreIsGone(t *testing.T) {
 	c.mu.regions[r.VerID()] = r
 	require.Equal(t, WorkStoreGone, c.ClassifyWorkStore(r.VerID(), 1))
 	require.NotPanics(t, func() { _ = r.GetLeaderStoreID() })
+}
+
+func newTestRegionCache(regions ...*Region) *RegionCache {
+	cache := &RegionCache{}
+	cache.mu.regions = make(map[RegionVerID]*Region, len(regions))
+	cache.mu.latestVersions = make(map[uint64]RegionVerID, len(regions))
+	cache.mu.sorted = NewSortedRegions(btreeDegree)
+	for _, r := range regions {
+		cache.mu.regions[r.VerID()] = r
+		cache.mu.latestVersions[r.GetID()] = r.VerID()
+		cache.mu.sorted.ReplaceOrInsert(r)
+	}
+	return cache
+}
+
+func TestTiFlashOnlyCachedRegionTiKVRouting(t *testing.T) {
+	newCache := func(t *testing.T) (*RegionCache, *Region) {
+		t.Helper()
+		r := &Region{
+			meta: &metapb.Region{
+				Id:    1,
+				Peers: []*metapb.Peer{{Id: 1, StoreId: 1, Role: metapb.PeerRole_Learner}},
+			},
+			ttl: time.Now().Add(time.Hour).Unix(),
+		}
+		rs := &regionStore{
+			stores:       []*Store{newStore(1, "tiflash", "", "", tikvrpc.TiFlash, resolved, nil)},
+			storeEpochs:  []uint32{0},
+			proxyTiKVIdx: -1,
+		}
+		rs.accessIndex[tiFlashOnly] = []int{0}
+		r.setStore(rs)
+		cache := newTestRegionCache(r)
+		cache.codec = apicodec.NewCodecV1(apicodec.ModeTxn)
+		require.True(t, r.isValid())
+		return cache, r
+	}
+
+	t.Run("leader IDs", func(t *testing.T) {
+		_, r := newCache(t)
+		require.Zero(t, r.GetLeaderPeerID())
+		require.Zero(t, r.GetLeaderStoreID())
+		require.True(t, r.isValid())
+	})
+
+	for _, tt := range []struct {
+		name string
+		mode kv.ReplicaReadType
+	}{
+		{"Leader", kv.ReplicaReadLeader},
+		{"Follower", kv.ReplicaReadFollower},
+		{"Mixed", kv.ReplicaReadMixed},
+		{"PreferLeader", kv.ReplicaReadPreferLeader},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cache, r := newCache(t)
+			rpcCtx, err := cache.GetTiKVRPCContext(retry.NewNoopBackoff(context.Background()), r.VerID(), tt.mode, 0)
+			require.NoError(t, err)
+			require.Nil(t, rpcCtx)
+			require.False(t, r.isValid())
+			require.Equal(t, StoreNotFound, r.invalidReason)
+		})
+	}
+
+	t.Run("replica selector", func(t *testing.T) {
+		cache, r := newCache(t)
+		req := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: []byte("key")})
+		selector, err := newReplicaSelector(cache, r.VerID(), req)
+		require.NoError(t, err)
+		require.Nil(t, selector)
+		require.False(t, r.isValid())
+		require.Equal(t, StoreNotFound, r.invalidReason)
+	})
+
+	t.Run("request sender", func(t *testing.T) {
+		cache, r := newCache(t)
+		sender := NewRegionRequestSender(cache, nil, oracle.NoopReadTSValidator{})
+		req := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: []byte("key")})
+		resp, rpcCtx, _, err := sender.SendReqCtx(retry.NewNoopBackoff(context.Background()), req, r.VerID(), time.Second, tikvrpc.TiKV)
+		require.NoError(t, err)
+		require.Nil(t, rpcCtx)
+		require.NotNil(t, resp)
+		regionErr, err := resp.GetRegionError()
+		require.NoError(t, err)
+		require.True(t, retry.IsFakeRegionError(regionErr))
+		require.False(t, r.isValid())
+		require.Equal(t, StoreNotFound, r.invalidReason)
+	})
+
+	t.Run("nil region store", func(t *testing.T) {
+		_, r := newCache(t)
+		for _, getPeer := range []func() (*Store, *metapb.Peer){
+			func() (*Store, *metapb.Peer) { s, p, _, _ := r.WorkStorePeer(nil); return s, p },
+			func() (*Store, *metapb.Peer) { s, p, _, _ := r.FollowerStorePeer(nil, 0, nil); return s, p },
+			func() (*Store, *metapb.Peer) { s, p, _, _ := r.AnyStorePeer(nil, 0, nil); return s, p },
+		} {
+			require.NotPanics(t, func() {
+				store, peer := getPeer()
+				require.Nil(t, store)
+				require.Nil(t, peer)
+			})
+		}
+
+		cache, r := newCache(t)
+		r.setStore(nil)
+		rpcCtx, err := cache.GetTiKVRPCContext(retry.NewNoopBackoff(context.Background()), r.VerID(), kv.ReplicaReadLeader, 0)
+		require.NoError(t, err)
+		require.Nil(t, rpcCtx)
+
+		cache, r = newCache(t)
+		r.setStore(nil)
+		rpcCtx, detail, err := cache.GetTiFlashRPCContext(retry.NewNoopBackoff(context.Background()), r.VerID(), false, nil)
+		require.NoError(t, err)
+		require.Nil(t, rpcCtx)
+		require.Equal(t, TiFlashRPCContextUnavailableNoTiFlashAccessStore, detail.Reason)
+
+		cache, r = newCache(t)
+		r.setStore(nil)
+		req := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: []byte("key")})
+		selector, err := newReplicaSelector(cache, r.VerID(), req)
+		require.NoError(t, err)
+		require.Nil(t, selector)
+	})
+
+	t.Run("tiflash-only replacement of no-leader region", func(t *testing.T) {
+		oldRegion := &Region{
+			meta: &metapb.Region{
+				Id:          1,
+				StartKey:    []byte("a"),
+				EndKey:      []byte("z"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+				Peers:       []*metapb.Peer{{Id: 1, StoreId: 1}},
+			},
+			ttl: time.Now().Add(time.Hour).Unix(),
+		}
+		oldRS := &regionStore{
+			stores:      []*Store{newStore(1, "tikv", "", "", tikvrpc.TiKV, resolved, nil)},
+			storeEpochs: []uint32{0},
+		}
+		oldRS.accessIndex[tiKVOnly] = []int{0}
+		oldRegion.setStore(oldRS)
+		oldRegion.invalidate(NoLeader)
+		cache := newTestRegionCache(oldRegion)
+
+		newRegion := &Region{
+			meta: &metapb.Region{
+				Id:          1,
+				StartKey:    []byte("a"),
+				EndKey:      []byte("z"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 2, Version: 2},
+				Peers:       []*metapb.Peer{{Id: 2, StoreId: 2, Role: metapb.PeerRole_Learner}},
+			},
+			ttl: time.Now().Add(time.Hour).Unix(),
+		}
+		newRS := &regionStore{
+			stores:       []*Store{newStore(2, "tiflash", "", "", tikvrpc.TiFlash, resolved, nil)},
+			storeEpochs:  []uint32{0},
+			proxyTiKVIdx: -1,
+		}
+		newRS.accessIndex[tiFlashOnly] = []int{0}
+		newRegion.setStore(newRS)
+
+		cache.mu.Lock()
+		inserted := cache.mu.insertRegionToCache(newRegion, true, false)
+		cache.mu.Unlock()
+		require.True(t, inserted)
+		require.Zero(t, newRS.workTiKVIdx)
+		require.NotPanics(t, func() { newRS.switchNextTiKVPeer(newRegion, 0) })
+		require.Zero(t, newRS.workTiKVIdx)
+	})
 }
 
 func TestWorkStoreRangeStatus(t *testing.T) {
@@ -249,7 +422,7 @@ func TestStoreCacheSwitchWorkLeaderUpdatesGlobalEpoch(t *testing.T) {
 			rs.accessIndex[tiKVOnly] = []int{0, 2}
 			rs.accessIndex[tiFlashOnly] = []int{1}
 			r.setStore(rs)
-			cache := &RegionCache{mu: *newRegionIndexMu([]*Region{r})}
+			cache := newTestRegionCache(r)
 
 			atomic.AddUint32(&rs.stores[1].epoch, 1)
 			leaderEpoch := atomic.AddUint32(&rs.stores[2].epoch, 2)
