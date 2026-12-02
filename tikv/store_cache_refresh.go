@@ -109,6 +109,14 @@ func (s *KVStore) taskStillLive(storeID uint64, task *storeCacheRefreshTask) boo
 	return ok && cur == task
 }
 
+func (s *KVStore) refreshCompletionEpoch(storeID uint64) uint64 {
+	epoch, ok := s.refreshCompletionEpochs.Load(storeID)
+	if !ok {
+		return 0
+	}
+	return epoch.(uint64)
+}
+
 func (s *KVStore) recycleIfIdleReadyLocked(storeID uint64, task *storeCacheRefreshTask, remaining, failed int) {
 	if remaining == 0 && failed == 0 && !task.running {
 		s.refreshTasks.CompareAndDelete(storeID, task)
@@ -158,6 +166,7 @@ func (s *KVStore) stopRefreshTasks() {
 		task.mu.Unlock()
 		return true
 	})
+	s.refreshCompletionEpochs.Clear()
 }
 
 // ResetStoreCacheRefresh drops unresolved failures and the idle task for storeID.
@@ -201,14 +210,20 @@ func closedStoreCacheResult(storeID uint64) StoreCacheRefreshResult {
 
 // GetStoreCacheStatus counts unexpired cache entries whose working TiKV is storeID,
 // plus unresolved failures from previous refreshes of this store.
+// It keeps the result consistent with refresh task lifecycle transitions for storeID.
+// The route count uses a point-in-time scan of RegionCache with lock-free reads of
+// each route. Concurrent foreground migrations back onto storeID can escape the
+// count, so callers should use this for drained or evicting stores.
 func (s *KVStore) GetStoreCacheStatus(storeID uint64) StoreCacheStatus {
 	for {
-		epoch := s.refreshCompletionEpoch.Load()
+		closed := s.IsClose()
+		epoch := s.refreshCompletionEpoch(storeID)
 		task := s.getRefreshTaskIfAny(storeID)
 		if task == nil {
 			matched := s.regionCache.CountWorkStoreMatches(storeID)
 			// A round may have started and recycled during the scan.
-			if s.getRefreshTaskIfAny(storeID) != nil || s.refreshCompletionEpoch.Load() != epoch {
+			// Shutdown clears the completion epochs after stopping refreshes.
+			if s.getRefreshTaskIfAny(storeID) != nil || s.refreshCompletionEpoch(storeID) != epoch || s.IsClose() != closed {
 				continue
 			}
 			return StoreCacheStatus{
@@ -354,8 +369,9 @@ func (s *KVStore) executeRefreshRound(storeID uint64, task *storeCacheRefreshTas
 	res.Ready = res.Remaining == 0 && res.Failed == 0
 	res.ObservedAt = time.Now().Unix()
 	round.res = res
-	// Publish the completion before the task can disappear from the map.
-	s.refreshCompletionEpoch.Add(1)
+	// The task lock serializes completions for this store. Publish the epoch
+	// before the task can disappear from the map.
+	s.refreshCompletionEpochs.Store(storeID, s.refreshCompletionEpoch(storeID)+1)
 	s.recycleIfIdleReadyLocked(storeID, task, res.Remaining, res.Failed)
 	close(round.done)
 	task.mu.Unlock()

@@ -353,7 +353,7 @@ func TestStoreCacheRefreshStatusDuringRoundCompletion(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store, storeID, moveRouteBack := setupStoreCacheStatusTest(t)
 			require.Nil(t, store.getRefreshTaskIfAny(storeID))
-			epoch := store.refreshCompletionEpoch.Load()
+			epoch := store.refreshCompletionEpoch(storeID)
 
 			var routeReturned atomic.Bool
 			returnRoute := func() {
@@ -409,7 +409,7 @@ func TestStoreCacheRefreshStatusDuringRoundCompletion(t *testing.T) {
 				returnRoute()
 				<-polledAfterReturn
 			}
-			require.Equal(t, epoch+1, store.refreshCompletionEpoch.Load())
+			require.Equal(t, epoch+1, store.refreshCompletionEpoch(storeID))
 			status := store.GetStoreCacheStatus(storeID)
 			require.Equal(t, 1, status.Matched)
 			require.Zero(t, status.Failed)
@@ -417,6 +417,26 @@ func TestStoreCacheRefreshStatusDuringRoundCompletion(t *testing.T) {
 			require.False(t, status.Ready)
 		})
 	}
+}
+
+func TestStoreCacheRefreshCompletionEpochIsPerStore(t *testing.T) {
+	client, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	store, err := NewTestTiKVStore(client, pdClient, nil, nil, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { store.Close() })
+	storeIDs, _, _, _ := mocktikv.BootstrapWithMultiStores(cluster, 2)
+	storeA, storeB := storeIDs[0], storeIDs[1]
+
+	ctx := context.Background()
+	require.True(t, store.RefreshStoreCache(ctx, storeA).Ready)
+	require.Nil(t, store.getRefreshTaskIfAny(storeA))
+	epochA, epochB := store.refreshCompletionEpoch(storeA), store.refreshCompletionEpoch(storeB)
+
+	require.True(t, store.RefreshStoreCache(ctx, storeB).Ready)
+	require.Nil(t, store.getRefreshTaskIfAny(storeB))
+	require.Equal(t, epochB+1, store.refreshCompletionEpoch(storeB))
+	require.Equal(t, epochA, store.refreshCompletionEpoch(storeA))
 }
 
 func TestStoreCacheStatusDoesNotCountOtherStore(t *testing.T) {
