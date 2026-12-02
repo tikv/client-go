@@ -10,6 +10,7 @@ package locate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/pd/client/clients/router"
 )
 
 func BenchmarkWorkStoreRangeStatus(b *testing.B) {
@@ -108,14 +110,7 @@ func TestClassifyWorkStoreNilStoreIsGone(t *testing.T) {
 
 func newTestRegionCache(regions ...*Region) *RegionCache {
 	cache := &RegionCache{}
-	cache.mu.regions = make(map[RegionVerID]*Region, len(regions))
-	cache.mu.latestVersions = make(map[uint64]RegionVerID, len(regions))
-	cache.mu.sorted = NewSortedRegions(btreeDegree)
-	for _, r := range regions {
-		cache.mu.regions[r.VerID()] = r
-		cache.mu.latestVersions[r.GetID()] = r.VerID()
-		cache.mu.sorted.ReplaceOrInsert(r)
-	}
+	cache.mu = *newRegionIndexMu(regions)
 	return cache
 }
 
@@ -193,41 +188,6 @@ func TestTiFlashOnlyCachedRegionTiKVRouting(t *testing.T) {
 		require.Equal(t, StoreNotFound, r.invalidReason)
 	})
 
-	t.Run("nil region store", func(t *testing.T) {
-		_, r := newCache(t)
-		for _, getPeer := range []func() (*Store, *metapb.Peer){
-			func() (*Store, *metapb.Peer) { s, p, _, _ := r.WorkStorePeer(nil); return s, p },
-			func() (*Store, *metapb.Peer) { s, p, _, _ := r.FollowerStorePeer(nil, 0, nil); return s, p },
-			func() (*Store, *metapb.Peer) { s, p, _, _ := r.AnyStorePeer(nil, 0, nil); return s, p },
-		} {
-			require.NotPanics(t, func() {
-				store, peer := getPeer()
-				require.Nil(t, store)
-				require.Nil(t, peer)
-			})
-		}
-
-		cache, r := newCache(t)
-		r.setStore(nil)
-		rpcCtx, err := cache.GetTiKVRPCContext(retry.NewNoopBackoff(context.Background()), r.VerID(), kv.ReplicaReadLeader, 0)
-		require.NoError(t, err)
-		require.Nil(t, rpcCtx)
-
-		cache, r = newCache(t)
-		r.setStore(nil)
-		rpcCtx, detail, err := cache.GetTiFlashRPCContext(retry.NewNoopBackoff(context.Background()), r.VerID(), false, nil)
-		require.NoError(t, err)
-		require.Nil(t, rpcCtx)
-		require.Equal(t, TiFlashRPCContextUnavailableNoTiFlashAccessStore, detail.Reason)
-
-		cache, r = newCache(t)
-		r.setStore(nil)
-		req := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: []byte("key")})
-		selector, err := newReplicaSelector(cache, r.VerID(), req)
-		require.NoError(t, err)
-		require.Nil(t, selector)
-	})
-
 	t.Run("tiflash-only replacement of no-leader region", func(t *testing.T) {
 		oldRegion := &Region{
 			meta: &metapb.Region{
@@ -274,6 +234,88 @@ func TestTiFlashOnlyCachedRegionTiKVRouting(t *testing.T) {
 		require.NotPanics(t, func() { newRS.switchNextTiKVPeer(newRegion, 0) })
 		require.Zero(t, newRS.workTiKVIdx)
 	})
+}
+
+func TestOnSendFailAfterSameVersionRegionReplacement(t *testing.T) {
+	failedPeer := &metapb.Peer{Id: 1, StoreId: 1, Role: metapb.PeerRole_Learner}
+	otherFlashPeer := &metapb.Peer{Id: 2, StoreId: 2, Role: metapb.PeerRole_Learner}
+	tikvPeer := &metapb.Peer{Id: 3, StoreId: 3}
+	for _, tt := range []struct {
+		name        string
+		oldPeers    []*metapb.Peer
+		newPeers    []*metapb.Peer
+		oldDownPeer *metapb.Peer
+		newDownPeer *metapb.Peer
+		wantReload  bool
+	}{
+		{
+			name:        "TiFlash replaced by TiKV",
+			oldPeers:    []*metapb.Peer{failedPeer, tikvPeer},
+			newPeers:    []*metapb.Peer{failedPeer, tikvPeer},
+			oldDownPeer: tikvPeer,
+			newDownPeer: failedPeer,
+		},
+		{
+			name:       "TiFlash peers reordered",
+			oldPeers:   []*metapb.Peer{failedPeer, otherFlashPeer},
+			newPeers:   []*metapb.Peer{otherFlashPeer, failedPeer},
+			wantReload: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bo := retry.NewNoopBackoff(context.Background())
+			cache := newTestRegionCache()
+			cache.stores = &storeCacheImpl{}
+			cache.stores.clear()
+			failedStore := newStore(1, "tiflash1", "", "", tikvrpc.TiFlash, resolved, nil)
+			otherFlashStore := newStore(2, "tiflash2", "", "", tikvrpc.TiFlash, resolved, nil)
+			tikvStore := newStore(3, "tikv", "", "", tikvrpc.TiKV, resolved, nil)
+			cache.stores.put(failedStore)
+			cache.stores.put(otherFlashStore)
+			cache.stores.put(tikvStore)
+			insertRegion := func(peers []*metapb.Peer, downPeer *metapb.Peer) *Region {
+				pdRegion := &router.Region{Meta: &metapb.Region{
+					Id:          1,
+					RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+					Peers:       append([]*metapb.Peer(nil), peers...),
+				}}
+				if downPeer != nil {
+					pdRegion.DownPeers = []*metapb.Peer{downPeer}
+				}
+				r, err := newRegion(bo, cache, pdRegion)
+				require.NoError(t, err)
+				require.True(t, cache.insertRegionToCache(r, true, false))
+				return r
+			}
+
+			oldRegion := insertRegion(tt.oldPeers, tt.oldDownPeer)
+			ctx, detail, err := cache.GetTiFlashRPCContext(bo, oldRegion.VerID(), false, LabelFilterAllNode)
+			require.NoError(t, err)
+			require.Equal(t, TiFlashRPCContextAvailable, detail.Reason)
+			require.NotNil(t, ctx)
+			require.Same(t, failedStore, ctx.Store)
+			require.Equal(t, tiFlashOnly, ctx.AccessMode)
+			require.Zero(t, ctx.AccessIdx)
+
+			current := insertRegion(tt.newPeers, tt.newDownPeer)
+			require.Equal(t, ctx.Region, current.VerID())
+			require.Len(t, current.meta.Peers, len(ctx.Meta.Peers))
+			require.NotPanics(t, func() {
+				cache.OnSendFail(bo, ctx, true, errors.New("send failed"))
+			})
+			require.Equal(t, tt.wantReload, current.checkSyncFlags(needReloadOnAccess))
+			require.Zero(t, atomic.LoadUint32(&otherFlashStore.epoch))
+			require.Zero(t, atomic.LoadUint32(&tikvStore.epoch))
+			if tt.wantReload {
+				require.Equal(t, uint32(1), atomic.LoadUint32(&failedStore.epoch))
+				rs := current.getStore()
+				_, nextStore := rs.accessStore(tiFlashOnly, AccessIndex(rs.workTiFlashIdx.Load()))
+				require.Same(t, otherFlashStore, nextStore)
+			} else {
+				require.Zero(t, atomic.LoadUint32(&failedStore.epoch))
+			}
+		})
+	}
 }
 
 func TestWorkStoreRangeStatus(t *testing.T) {

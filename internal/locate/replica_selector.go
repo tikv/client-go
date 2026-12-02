@@ -104,9 +104,6 @@ func newReplicaSelector(
 
 func buildTiKVReplicas(region *Region) []*replica {
 	regionStore := region.getStore()
-	if regionStore == nil {
-		return nil
-	}
 	replicas := make([]*replica, 0, regionStore.accessStoreNum(tiKVOnly))
 	for _, storeIdx := range regionStore.accessIndex[tiKVOnly] {
 		replicas = append(

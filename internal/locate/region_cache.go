@@ -1101,10 +1101,6 @@ func (c *RegionCache) GetTiFlashRPCContext(bo *retry.Backoffer, id RegionVerID, 
 	}
 
 	regionStore := cachedRegion.getStore()
-	if regionStore == nil {
-		cachedRegion.invalidate(Other)
-		return nil, TiFlashRPCContextUnavailableDetail{Reason: TiFlashRPCContextUnavailableNoTiFlashAccessStore}, nil
-	}
 	accessStoreNum := regionStore.accessStoreNum(tiFlashOnly)
 	if accessStoreNum == 0 {
 		cachedRegion.invalidate(Other)
@@ -1933,9 +1929,14 @@ func (c *RegionCache) OnSendFail(bo *retry.Backoffer, ctx *RPCContext, scheduleR
 	}
 
 	rs := r.getStore()
+	// A refresh can change the access list without changing the region version.
+	accessIdx := rs.getAccessIndex(ctx.AccessMode, ctx.Store)
+	if accessIdx == -1 {
+		return
+	}
 
 	if err != nil {
-		storeIdx, s := rs.accessStore(ctx.AccessMode, ctx.AccessIdx)
+		storeIdx, s := rs.accessStore(ctx.AccessMode, accessIdx)
 
 		// invalidate regions in store.
 		c.markRegionNeedBeRefill(s, storeIdx, rs)
@@ -1943,13 +1944,13 @@ func (c *RegionCache) OnSendFail(bo *retry.Backoffer, ctx *RPCContext, scheduleR
 
 	// try next peer to found new leader.
 	if ctx.AccessMode == tiKVOnly {
-		rs.switchNextTiKVPeer(r, ctx.AccessIdx)
+		rs.switchNextTiKVPeer(r, accessIdx)
 		logutil.Logger(bo.GetCtx()).Info("switch region peer to next due to send request fail",
 			zap.Stringer("current", ctx),
 			zap.Bool("needReload", scheduleReload),
 			zap.Error(err))
 	} else {
-		rs.switchNextFlashPeer(r, ctx.AccessIdx)
+		rs.switchNextFlashPeer(r, accessIdx)
 		logutil.Logger(bo.GetCtx()).Info("switch region tiflash peer to next due to send request fail",
 			zap.Stringer("current", ctx),
 			zap.Bool("needReload", scheduleReload),
@@ -3261,25 +3262,16 @@ func (r *Region) getKvStorePeer(rs *regionStore, aidx AccessIndex) (store *Store
 
 // WorkStorePeer returns current work store with work peer.
 func (r *Region) WorkStorePeer(rs *regionStore) (store *Store, peer *metapb.Peer, accessIdx AccessIndex, storeIdx int) {
-	if rs == nil {
-		return
-	}
 	return r.getKvStorePeer(rs, rs.workTiKVIdx)
 }
 
 // FollowerStorePeer returns a follower store with follower peer.
 func (r *Region) FollowerStorePeer(rs *regionStore, followerStoreSeed uint32, op *storeSelectorOp) (store *Store, peer *metapb.Peer, accessIdx AccessIndex, storeIdx int) {
-	if rs == nil {
-		return
-	}
 	return r.getKvStorePeer(rs, rs.follower(followerStoreSeed, op))
 }
 
 // AnyStorePeer returns a leader or follower store with the associated peer.
 func (r *Region) AnyStorePeer(rs *regionStore, followerStoreSeed uint32, op *storeSelectorOp) (store *Store, peer *metapb.Peer, accessIdx AccessIndex, storeIdx int) {
-	if rs == nil {
-		return
-	}
 	return r.getKvStorePeer(rs, rs.kvPeer(followerStoreSeed, op))
 }
 
@@ -3424,7 +3416,11 @@ func (r *Region) switchWorkLeaderToPeerIfOnStore(peer *metapb.Peer, oldStoreID u
 }
 
 func (r *regionStore) switchNextFlashPeer(rr *Region, currentPeerIdx AccessIndex) {
-	nextIdx := (currentPeerIdx + 1) % AccessIndex(r.accessStoreNum(tiFlashOnly))
+	flashNum := r.accessStoreNum(tiFlashOnly)
+	if flashNum == 0 {
+		return
+	}
+	nextIdx := (currentPeerIdx + 1) % AccessIndex(flashNum)
 	newRegionStore := r.clone()
 	newRegionStore.workTiFlashIdx.Store(int32(nextIdx))
 	rr.compareAndSwapStore(r, newRegionStore)
