@@ -49,6 +49,7 @@ import (
 	"github.com/tikv/client-go/v2/config/retry"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/client"
+	"github.com/tikv/client-go/v2/internal/hack"
 	"github.com/tikv/client-go/v2/internal/locate"
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/metrics"
@@ -152,14 +153,16 @@ func (c *twoPhaseCommitter) buildPrewriteRequest(batch batchMutations, txnSize u
 	if c.sessionID > 0 {
 		if _, err := util.EvalFailpoint("twoPCShortLockTTL"); err == nil {
 			ttl = 1
-			keys := make([]string, 0, len(mutations))
-			for _, m := range mutations {
-				keys = append(keys, redact.Key(m.Key))
-			}
-			logutil.BgLogger().Info(
-				"[failpoint] injected lock ttl = 1 on prewrite",
-				zap.Uint64("txnStartTS", c.startTS), zap.Strings("keys", keys),
-			)
+			hack.Cold(func() {
+				keys := make([]string, 0, len(mutations))
+				for _, m := range mutations {
+					keys = append(keys, redact.Key(m.Key))
+				}
+				logutil.BgLogger().Info(
+					"[failpoint] injected lock ttl = 1 on prewrite",
+					zap.Uint64("txnStartTS", c.startTS), zap.Strings("keys", keys),
+				)
+			})
 		}
 	}
 
@@ -235,11 +238,13 @@ func (action actionPrewrite) handleSingleBatch(
 	handler := action.newSingleBatchPrewriteReqHandler(c, batch, bo)
 
 	if trace.IsCategoryEnabled(trace.CategoryTxn2PC) {
-		trace.TraceEvent(bo.GetCtx(), trace.CategoryTxn2PC, "prewrite.batch.start",
-			zap.Uint64("startTS", c.startTS),
-			zap.Uint64("regionID", batch.region.GetID()),
-			zap.Bool("isPrimary", batch.isPrimary),
-			zap.Int("keyCount", batch.mutations.Len()))
+		hack.Cold(func() {
+			trace.TraceEvent(bo.GetCtx(), trace.CategoryTxn2PC, "prewrite.batch.start",
+				zap.Uint64("startTS", c.startTS),
+				zap.Uint64("regionID", batch.region.GetID()),
+				zap.Bool("isPrimary", batch.isPrimary),
+				zap.Int("keyCount", batch.mutations.Len()))
+		})
 	}
 
 	var retryable bool
@@ -249,9 +254,11 @@ func (action actionPrewrite) handleSingleBatch(
 		retryable, err = handler.sendReqAndCheck()
 		if !retryable {
 			if trace.IsCategoryEnabled(trace.CategoryTxn2PC) {
-				trace.TraceEvent(bo.GetCtx(), trace.CategoryTxn2PC, "prewrite.batch.result",
-					zap.Uint64("regionID", batch.region.GetID()),
-					zap.Bool("success", err == nil))
+				hack.Cold(func() {
+					trace.TraceEvent(bo.GetCtx(), trace.CategoryTxn2PC, "prewrite.batch.result",
+						zap.Uint64("regionID", batch.region.GetID()),
+						zap.Bool("success", err == nil))
+				})
 			}
 			handler.drop(err)
 			return err
@@ -260,6 +267,8 @@ func (action actionPrewrite) handleSingleBatch(
 }
 
 // handleSingleBatchFailpoint is used to inject errors for test.
+//
+//go:noinline
 func (action actionPrewrite) handleSingleBatchFailpoint(c *twoPhaseCommitter, bo *retry.Backoffer, batch batchMutations) error {
 	if c.sessionID <= 0 {
 		return nil
