@@ -35,6 +35,7 @@
 package latch
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -43,10 +44,15 @@ import (
 
 const lockChanSize = 100
 
+type latchEvent struct {
+	lock   *Lock
+	cancel bool
+}
+
 // LatchesScheduler is used to schedule latches for transactions.
 type LatchesScheduler struct {
 	latches         *Latches
-	unlockCh        chan *Lock
+	events          chan latchEvent
 	closed          bool
 	lastRecycleTime uint64
 	sync.RWMutex
@@ -55,11 +61,11 @@ type LatchesScheduler struct {
 // NewScheduler create the LatchesScheduler.
 func NewScheduler(size uint) *LatchesScheduler {
 	latches := NewLatches(size)
-	unlockCh := make(chan *Lock, lockChanSize)
+	events := make(chan latchEvent, lockChanSize)
 	scheduler := &LatchesScheduler{
-		latches:  latches,
-		unlockCh: unlockCh,
-		closed:   false,
+		latches: latches,
+		events:  events,
+		closed:  false,
 	}
 	go scheduler.run()
 	return scheduler
@@ -73,12 +79,27 @@ const latchListCount = 5
 func (scheduler *LatchesScheduler) run() {
 	var counter int
 	wakeupList := make([]*Lock, 0)
-	for lock := range scheduler.unlockCh {
+	for event := range scheduler.events {
+		lock := event.lock
+		if event.cancel {
+			select {
+			case <-lock.ready:
+				// The caller releases a lock that was granted before cancellation.
+				continue
+			default:
+			}
+			scheduler.latches.removeWaiter(lock)
+		}
 		wakeupList = scheduler.latches.release(lock, wakeupList)
 		if len(wakeupList) > 0 {
 			scheduler.wakeup(wakeupList)
 		}
 
+		if event.cancel {
+			lock.canceled = true
+			close(lock.ready)
+			continue
+		}
 		if lock.commitTS > lock.startTS {
 			currentTS := lock.commitTS
 			elapsed := tsoSub(currentTS, scheduler.lastRecycleTime)
@@ -95,7 +116,11 @@ func (scheduler *LatchesScheduler) run() {
 func (scheduler *LatchesScheduler) wakeup(wakeupList []*Lock) {
 	for _, lock := range wakeupList {
 		if scheduler.latches.acquire(lock) != acquireLocked {
-			lock.wg.Done()
+			if lock.ready != nil {
+				close(lock.ready)
+			} else {
+				lock.wg.Done()
+			}
 		}
 	}
 }
@@ -105,7 +130,7 @@ func (scheduler *LatchesScheduler) Close() {
 	scheduler.RWMutex.Lock()
 	defer scheduler.Unlock()
 	if !scheduler.closed {
-		close(scheduler.unlockCh)
+		close(scheduler.events)
 		scheduler.closed = true
 	}
 }
@@ -125,13 +150,45 @@ func (scheduler *LatchesScheduler) Lock(startTS uint64, keys [][]byte) *Lock {
 	return lock
 }
 
+// LockWithContext acquires the latches or withdraws the request on cancellation.
+func (scheduler *LatchesScheduler) LockWithContext(ctx context.Context, startTS uint64, keys [][]byte) (*Lock, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	lock := scheduler.latches.genLock(startTS, keys)
+	lock.ready = make(chan struct{})
+	if scheduler.latches.acquire(lock) == acquireLocked {
+		select {
+		case <-lock.ready:
+		case <-ctx.Done():
+			if !scheduler.submit(latchEvent{lock: lock, cancel: true}) {
+				return nil, ctx.Err()
+			}
+			<-lock.ready
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		if !lock.canceled {
+			scheduler.UnLock(lock)
+		}
+		return nil, err
+	}
+	return lock, nil
+}
+
 // UnLock unlocks a lock.
 func (scheduler *LatchesScheduler) UnLock(lock *Lock) {
+	scheduler.submit(latchEvent{lock: lock})
+}
+
+func (scheduler *LatchesScheduler) submit(event latchEvent) bool {
 	scheduler.RLock()
 	defer scheduler.RUnlock()
-	if !scheduler.closed {
-		scheduler.unlockCh <- lock
+	if scheduler.closed {
+		return false
 	}
+	scheduler.events <- event
+	return true
 }
 
 func tsoSub(ts1, ts2 uint64) time.Duration {

@@ -65,10 +65,13 @@ var (
 
 const (
 	PreSplitRegionChunks = 4
+	txnFileEntryOverhead = 2 + 1 + 4 // key length, operation, and value length
 )
 
 type txnFileCtx struct {
-	slice txnChunkSlice
+	// Frozen before precharge and shared by all batches of this accounting unit.
+	admittedGroup string
+	slice         txnChunkSlice
 }
 
 type chunkBatch struct {
@@ -348,9 +351,12 @@ func (a txnFilePrewriteAction) executeBatch(c *twoPhaseCommitter, bo *retry.Back
 		MaxExecutionDurationMs: uint64(client.ReadTimeoutMedium.Milliseconds()),
 		RequestSource:          c.txn.GetRequestSource(),
 		ResourceControlContext: &kvrpcpb.ResourceControlContext{
-			ResourceGroupName: c.resourceGroupName,
+			ResourceGroupName: c.txnFileGroup(),
 		},
 	})
+	if c.txn.resourceContext != nil {
+		_, req.ResourceControlContext.OverridePriority = c.txn.resourceContext()
+	}
 	c.applyTxnFilePrewriteResourceGroupTagger(req, batch.firstKey)
 	markTxnFileRetryRequest(req, bo)
 	sender := locate.NewRegionRequestSender(c.store.GetRegionCache(), c.store.GetTiKVClient(), c.store.GetOracle())
@@ -537,9 +543,12 @@ func (a txnFileCommitAction) executeBatch(c *twoPhaseCommitter, bo *retry.Backof
 		MaxExecutionDurationMs: uint64(client.ReadTimeoutMedium.Milliseconds()),
 		RequestSource:          c.txn.GetRequestSource(),
 		ResourceControlContext: &kvrpcpb.ResourceControlContext{
-			ResourceGroupName: c.resourceGroupName,
+			ResourceGroupName: c.txnFileGroup(),
 		},
 	})
+	if c.txn.resourceContext != nil {
+		_, req.ResourceControlContext.OverridePriority = c.txn.resourceContext()
+	}
 	c.applyTxnFileResourceGroupTagger(req)
 	markTxnFileRetryRequest(req, bo)
 	sender := locate.NewRegionRequestSender(c.store.GetRegionCache(), c.store.GetTiKVClient(), c.store.GetOracle())
@@ -652,7 +661,7 @@ func (a txnFileRollbackAction) executeBatch(c *twoPhaseCommitter, bo *retry.Back
 		MaxExecutionDurationMs: uint64(client.ReadTimeoutShort.Milliseconds()),
 		RequestSource:          c.txn.GetRequestSource(),
 		ResourceControlContext: &kvrpcpb.ResourceControlContext{
-			ResourceGroupName: c.resourceGroupName,
+			ResourceGroupName: c.txnFileGroup(),
 		},
 	})
 	c.applyTxnFileResourceGroupTagger(req)
@@ -718,6 +727,26 @@ func (c *twoPhaseCommitter) executeTxnFile(ctx context.Context) (err error) {
 		return err
 	}
 
+	buildBo := retry.NewBackofferWithVars(ctx, int(BuildTxnFileMaxBackoff.Load()), c.txn.vars)
+	writeBytes := c.txnFileWriteBytes()
+	var primaryRegion *locate.Region
+	if check := c.txn.commitAdmission; check != nil {
+		var cost CommitCost
+		if c.txn.estimateCommitCost {
+			cost, primaryRegion, err = c.estimateTxnFileCost(buildBo, writeBytes)
+			if err != nil {
+				return err
+			}
+		}
+		if err := check(cost); err != nil {
+			return err
+		}
+	}
+	c.commitValueSizes = nil
+	// TxnFile charges and settles the whole transaction in one group.
+	if c.txn.resourceContext != nil && c.resourceGroupName != "" {
+		c.txnFileCtx.admittedGroup = c.txn.resourceContext.Context(c.resourceGroupName).ResourceGroupName
+	}
 	start := time.Now()
 	steps := make([]step, 0)
 	stepDone := func(name string) {
@@ -757,12 +786,10 @@ func (c *twoPhaseCommitter) executeTxnFile(ctx context.Context) (err error) {
 
 	logutil.Logger(ctx).Debug("execute txn file", zap.Uint64("startTS", c.startTS))
 
-	buildBo := retry.NewBackofferWithVars(ctx, int(BuildTxnFileMaxBackoff.Load()), c.txn.vars)
-
 	rcReq := tikvrpc.NewRequest(tikvrpc.CmdPrewrite, &kvrpcpb.PrewriteRequest{}, kvrpcpb.Context{
 		RequestSource: c.txn.GetRequestSource(),
 		ResourceControlContext: &kvrpcpb.ResourceControlContext{
-			ResourceGroupName: c.resourceGroupName,
+			ResourceGroupName: c.txnFileGroup(),
 		},
 	})
 	_, rcInterceptor, _ := client.GetResourceControlInfo(buildBo.GetCtx(), rcReq)
@@ -770,7 +797,7 @@ func (c *twoPhaseCommitter) executeTxnFile(ctx context.Context) (err error) {
 	if detail := ctx.Value(util.RUDetailsCtxKey); detail != nil {
 		ruDetails = detail.(*util.RUDetails)
 	}
-	reqInfo, err := c.beforeExecuteTxnFile(buildBo, rcInterceptor, ruDetails)
+	reqInfo, err := c.beforeExecuteTxnFile(buildBo, rcInterceptor, ruDetails, primaryRegion, writeBytes)
 	if err != nil {
 		return
 	}
@@ -1088,7 +1115,7 @@ func (c *twoPhaseCommitter) buildTxnFiles(bo *retry.Backoffer, mutations Committ
 
 	cfg := config.GetGlobalConfig()
 	maxTxnChunkSize := int(cfg.TiKVClient.TxnChunkMaxSize)
-	capacity := c.txn.Size() + c.txn.Len()*7 + 4
+	capacity := c.txn.Size() + c.txn.Len()*txnFileEntryOverhead + crc32.Size
 	totalChunks := (capacity + maxTxnChunkSize - 1) / maxTxnChunkSize
 	if capacity > maxTxnChunkSize {
 		capacity = maxTxnChunkSize
@@ -1115,8 +1142,8 @@ func (c *twoPhaseCommitter) buildTxnFiles(bo *retry.Backoffer, mutations Committ
 		key := mutations.GetKey(i)
 		op := mutations.GetOp(i)
 		val := mutations.GetValue(i)
-		entrySize := 2 + len(key) + 1 + 4 + len(val)
-		if len(buf) > 0 && len(buf)+entrySize+4 > cap(buf) {
+		entrySize := txnFileEntryOverhead + len(key) + len(val)
+		if startsNewTxnFileChunk(len(buf), entrySize, maxTxnChunkSize) {
 			totalSize += len(buf)
 			inflightChunks += 1
 			ran := newTxnChunkRange(chunkSmallest, mutations.GetKey(i-1), chunkEntries)
@@ -1252,47 +1279,21 @@ func (c *twoPhaseCommitter) beforeExecuteTxnFile(
 	bo *retry.Backoffer,
 	rcInterceptor resourceControlClient.ResourceGroupKVInterceptor,
 	ruDetails *util.RUDetails,
+	region *locate.Region,
+	writeBytes int64,
 ) (*resourcecontrol.RequestInfo, error) {
 	if rcInterceptor == nil {
 		return nil, nil
 	}
-
-	ctx := bo.GetCtx()
-	regionCache := c.store.GetRegionCache()
-
-	var region *locate.Region
-	for {
-		loc, err := regionCache.LocateKey(bo, c.primary())
+	if region == nil {
+		var err error
+		_, region, err = locateCommitRegion(c.store.GetRegionCache(), bo, c.primary())
 		if err != nil {
 			return nil, errors.Wrap(err, "failed to locate primary")
 		}
-
-		region = regionCache.GetCachedRegionWithRLock(loc.Region)
-		if region != nil {
-			break
-		}
-
-		err = bo.Backoff(retry.BoRegionMiss, errors.New("cached region not found"))
-		if err != nil {
-			logutil.Logger(ctx).Error("txn file: cached region not found",
-				zap.String("key", redact.Key(c.primary())),
-				zap.Stringer("loc", loc))
-			return nil, errors.WithStack(err)
-		}
 	}
-
-	var replicaNumber int64 = 0
-	for _, peer := range region.GetMeta().GetPeers() {
-		if peer.GetRole() == metapb.PeerRole_Voter {
-			replicaNumber++
-		}
-	}
-
-	writeBytes := int64(c.txn.Size())
-	discountRatio := config.GetGlobalConfig().TiKVClient.TxnFileRUDiscountRatio
-	if discountRatio > 0.0 && discountRatio < 1.0 {
-		writeBytes = int64(float64(writeBytes) * discountRatio)
-	}
+	ctx := bo.GetCtx()
+	replicaNumber := txnFileReplicaCount(region.GetMeta())
 
 	reqInfo := resourcecontrol.NewRequestInfo(
 		writeBytes,
@@ -1301,7 +1302,7 @@ func (c *twoPhaseCommitter) beforeExecuteTxnFile(
 		false,
 	)
 
-	consumption, _ /* penalty */, waitDuration, _ /* priority */, err := rcInterceptor.OnRequestWait(ctx, c.resourceGroupName, reqInfo)
+	consumption, _ /* penalty */, waitDuration, _ /* priority */, err := rcInterceptor.OnRequestWait(ctx, c.txnFileGroup(), reqInfo)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -1319,7 +1320,7 @@ func (c *twoPhaseCommitter) afterExecuteTxnFile(rcInterceptor resourceControlCli
 	}
 
 	respInfo := &resourcecontrol.ResponseInfo{}
-	consumption, err := rcInterceptor.OnResponse(c.resourceGroupName, reqInfo, respInfo)
+	consumption, err := rcInterceptor.OnResponse(c.txnFileGroup(), reqInfo, respInfo)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -1500,4 +1501,91 @@ func (w *chunkWriterClient) asyncBuildChunk(bo *retry.Backoffer, buf []byte, chu
 		chunkId, err := w.buildChunk(bo.Clone(), buf)
 		resultCh <- buildChunkResult{chunkId, chunkRange, err}
 	}()
+}
+
+// An oversized entry occupies a chunk by itself.
+func startsNewTxnFileChunk(chunkBytes, entryBytes, maxChunkBytes int) bool {
+	return chunkBytes > 0 && chunkBytes+entryBytes+crc32.Size > maxChunkBytes
+}
+
+// estimateTxnFileCost includes the discounted file precharge and the ordinary
+// prewrite and commit RPCs. Walk the sorted keys before any chunk is uploaded.
+func (c *twoPhaseCommitter) estimateTxnFileCost(bo *retry.Backoffer, writeBytes int64) (CommitCost, *locate.Region, error) {
+	cache := c.store.GetRegionCache()
+	primary := c.primary()
+	loc, primaryRegion, err := locateCommitRegion(cache, bo, primary)
+	if err != nil {
+		return CommitCost{}, nil, err
+	}
+	voters := float64(max(1, txnFileReplicaCount(primaryRegion.GetMeta())))
+	cost := CommitCost{WeightedWriteBytes: float64(writeBytes) * voters, WeightedWriteRequests: voters}
+
+	maxChunkBytes := int(config.GetGlobalConfig().TiKVClient.TxnChunkMaxSize)
+	replicas := float64(max(1, locate.ResourceControlReplicaCount(primaryRegion.GetMeta())))
+	var chunkBytes, regionChunks int
+	var sampled bool
+	for i, valueBytes := range c.commitValueSizes {
+		key := c.mutations.GetKey(i)
+		entryBytes := txnFileEntryOverhead + len(key) + valueBytes
+		newChunk := startsNewTxnFileChunk(chunkBytes, entryBytes, maxChunkBytes)
+		if newChunk {
+			chunkBytes = 0
+		}
+		chunkBytes += entryBytes
+
+		if !loc.Contains(key) {
+			var region *locate.Region
+			loc, region, err = locateCommitRegion(cache, bo, key)
+			if err != nil {
+				return CommitCost{}, nil, err
+			}
+			replicas = float64(max(1, locate.ResourceControlReplicaCount(region.GetMeta())))
+			regionChunks = 0
+		}
+		if regionChunks == 0 || newChunk {
+			// preSplitTxnFileRegions makes a batch for each group of chunks.
+			if regionChunks%PreSplitRegionChunks == 0 {
+				cost.WeightedWriteRequests += 2 * replicas
+				cost.WeightedWriteBytes += float64(len(primary)) * replicas
+			}
+			regionChunks++
+			sampled = false
+		}
+		// Commit carries the first data key from each chunk/Region intersection.
+		if !sampled && isTxnFileDataOp(c.mutations.GetOp(i)) {
+			cost.WeightedWriteBytes += float64(len(key)) * replicas
+			sampled = true
+		}
+	}
+	return cost, primaryRegion, nil
+}
+
+func (c *twoPhaseCommitter) txnFileWriteBytes() int64 {
+	writeBytes := int64(c.txn.Size())
+	discountRatio := config.GetGlobalConfig().TiKVClient.TxnFileRUDiscountRatio
+	if discountRatio > 0.0 && discountRatio < 1.0 {
+		writeBytes = int64(float64(writeBytes) * discountRatio)
+	}
+	return writeBytes
+}
+
+func (c *twoPhaseCommitter) txnFileGroup() string {
+	if c.txnFileCtx.admittedGroup != "" {
+		return c.txnFileCtx.admittedGroup
+	}
+	return c.resourceGroupName
+}
+
+// TxnFile precharges the whole write against the primary Region's voters.
+func txnFileReplicaCount(region *metapb.Region) int64 {
+	if region == nil {
+		return 1
+	}
+	var count int64
+	for _, peer := range region.GetPeers() {
+		if peer.GetRole() == metapb.PeerRole_Voter {
+			count++
+		}
+	}
+	return count
 }

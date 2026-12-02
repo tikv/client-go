@@ -34,8 +34,10 @@ import (
 	"github.com/tikv/client-go/v2/internal/locate"
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/oracle"
+	"github.com/tikv/client-go/v2/oracle/oracles"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/txnkv/txnsnapshot"
+	"github.com/tikv/client-go/v2/util"
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/router"
 	"github.com/tikv/pd/client/opt"
@@ -43,6 +45,7 @@ import (
 )
 
 type mockPDClient struct {
+	extraPeers []*metapb.Peer
 	unimplementedPDClient
 }
 
@@ -53,7 +56,7 @@ func (c *mockPDClient) GetRegion(ctx context.Context, key []byte, opts ...opt.Ge
 			Id:       1,
 			StartKey: []byte{},
 			EndKey:   []byte{},
-			Peers:    []*metapb.Peer{peer},
+			Peers:    append([]*metapb.Peer{peer}, c.extraPeers...),
 		},
 		Leader: peer,
 	}, nil
@@ -83,13 +86,16 @@ func (c *fnClient) SendRequest(ctx context.Context, addr string, req *tikvrpc.Re
 type mockStore struct {
 	unimplementedKVStore
 
-	cache  *locate.RegionCache
-	client fnClient
+	cache      *locate.RegionCache
+	client     fnClient
+	readOracle oracle.Oracle
 }
 
 func (m *mockStore) GetRegionCache() *locate.RegionCache {
 	return m.cache
 }
+
+func (m *mockStore) CheckVisibility(uint64) error { return nil }
 
 func (m *mockStore) GetTiKVClient() client.Client {
 	return &m.client
@@ -114,7 +120,7 @@ func (m *recorderStore) WaitGroup() *sync.WaitGroup {
 }
 
 func (m *mockStore) GetOracle() oracle.Oracle {
-	return nil
+	return m.readOracle
 }
 
 type testTxn struct {
@@ -1228,4 +1234,98 @@ func TestPipelinedFlushChecksTransactionKillSignal(t *testing.T) {
 			require.ErrorIs(t, err, tc.wantErr)
 		})
 	}
+}
+
+// A rejected prewrite must not send rollback records for keys that were never written.
+func TestCommitAdmission(t *testing.T) {
+	txn := newTestTxn(t, 1)
+	require.NoError(t, txn.Set([]byte("k"), []byte("a")))
+	require.NoError(t, txn.Set([]byte("k"), []byte("bb")))
+	txn.SetCommitAdmission(true, func(cost CommitCost) error {
+		// Primary + consolidated key/value in prewrite, then the commit key.
+		require.Equal(t, float64(5), cost.WeightedWriteBytes)
+		require.Equal(t, float64(2), cost.WeightedWriteRequests)
+		return errors.New("rejected by admission")
+	})
+	c, err := newTwoPhaseCommitter(txn.KVTxn, 0)
+	require.NoError(t, err)
+	txn.committer = c
+	require.NoError(t, c.initKeysAndMutations(context.Background()))
+	require.ErrorContains(t, c.execute(context.Background()), "rejected by admission")
+	require.False(t, c.prewriteStarted)
+}
+
+func TestCommitAdmissionWithColdRegionCache(t *testing.T) {
+	txn := newTestTxn(t, 1)
+	txn.store.cache.SetPDClient(&mockPDClient{
+		extraPeers: []*metapb.Peer{{Id: 2, StoreId: 2}, {Id: 3, StoreId: 3}},
+	})
+	require.Nil(t, txn.store.cache.TryLocateKey([]byte("k")))
+	require.NoError(t, txn.Set([]byte("k"), []byte("bb")))
+	var actual CommitCost
+	txn.SetCommitAdmission(true, func(cost CommitCost) error {
+		actual = cost
+		return errors.New("rejected by admission")
+	})
+	c, err := newTwoPhaseCommitter(txn.KVTxn, 0)
+	require.NoError(t, err)
+	txn.committer = c
+	require.NoError(t, c.initKeysAndMutations(context.Background()))
+	require.ErrorContains(t, c.execute(context.Background()), "rejected by admission")
+	require.False(t, c.prewriteStarted)
+	require.Equal(t, CommitCost{WeightedWriteBytes: 15, WeightedWriteRequests: 6}, actual)
+}
+
+func TestPrewriteResourceContextPerBatch(t *testing.T) {
+	txn := newTestTxn(t, 1)
+	txn.SetResourceGroupName("source")
+	var group string
+	var priority uint64
+	provider := tikvrpc.ResourceControlContextProvider(func() (string, uint64) { return group, priority })
+	txn.SetResourceControlContextProvider(provider)
+	require.NoError(t, txn.Set([]byte("k"), []byte("v")))
+	c, err := newTwoPhaseCommitter(txn.KVTxn, 0)
+	require.NoError(t, err)
+	require.NoError(t, c.initKeysAndMutations(context.Background()))
+	batch := batchMutations{mutations: c.mutations, isPrimary: true}
+	first := c.buildPrewriteRequest(batch, 1)
+	group = "target"
+	second := c.buildPrewriteRequest(batch, 1)
+	group, priority = "", 1
+	third := c.buildPrewriteRequest(batch, 1)
+	require.Equal(t, "source", first.ResourceControlContext.ResourceGroupName)
+	require.Zero(t, first.ResourceControlContext.OverridePriority)
+	require.Equal(t, "target", second.ResourceControlContext.ResourceGroupName)
+	require.Zero(t, second.ResourceControlContext.OverridePriority)
+	require.Equal(t, "source", third.ResourceControlContext.ResourceGroupName)
+	require.EqualValues(t, 1, third.ResourceControlContext.OverridePriority)
+	require.Empty(t, provider.Context("").ResourceGroupName)
+	require.Zero(t, provider.Context("").OverridePriority)
+}
+
+func TestSnapshotScanCarriesStatementContext(t *testing.T) {
+	txn := newTestTxn(t, 1)
+	txn.store.readOracle = oracles.NewLocalOracle()
+	ru := util.NewRUDetails()
+	txn.snapshot.SetScanContext(context.WithValue(context.Background(), util.RUDetailsCtxKey, ru))
+	var scanRU *util.RUDetails
+	txn.store.client.onSend = func(ctx context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+		require.Equal(t, tikvrpc.CmdScan, req.Type)
+		scanRU, _ = ctx.Value(util.RUDetailsCtxKey).(*util.RUDetails)
+		return &tikvrpc.Response{Resp: &kvrpcpb.ScanResponse{}}, nil
+	}
+	iter, err := txn.snapshot.Iter([]byte("a"), []byte("b"))
+	require.NoError(t, err)
+	defer iter.Close()
+	require.Same(t, ru, scanRU)
+}
+
+func TestCommitRUReplicaFactor(t *testing.T) {
+	region := &metapb.Region{Peers: []*metapb.Peer{
+		{Role: metapb.PeerRole_Voter}, {Role: metapb.PeerRole_Learner},
+	}}
+	require.EqualValues(t, 2, locate.ResourceControlReplicaCount(region))
+	require.EqualValues(t, 1, txnFileReplicaCount(region))
+	require.EqualValues(t, 1, locate.ResourceControlReplicaCount(nil))
+	require.EqualValues(t, 1, txnFileReplicaCount(nil))
 }

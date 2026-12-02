@@ -58,6 +58,7 @@ import (
 	"github.com/tikv/client-go/v2/config"
 	"github.com/tikv/client-go/v2/config/retry"
 	tikverr "github.com/tikv/client-go/v2/error"
+	"github.com/tikv/client-go/v2/internal/latch"
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/internal/unionstore"
 	tikv "github.com/tikv/client-go/v2/kv"
@@ -197,7 +198,10 @@ type KVTxn struct {
 	assertionLevel kvrpcpb.AssertionLevel
 	*util.RequestSource
 	// resourceGroupName is the name of tenant resource group.
-	resourceGroupName string
+	resourceGroupName  string
+	resourceContext    tikvrpc.ResourceControlContextProvider
+	commitAdmission    func(CommitCost) error
+	estimateCommitCost bool
 
 	aggressiveLockingContext *aggressiveLockingContext
 	aggressiveLockingDirty   atomic.Bool
@@ -900,6 +904,9 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 		return err
 	}
 	if !txn.isPipelined && committer.mutations.Len() == 0 {
+		if check := txn.commitAdmission; check != nil {
+			return check(CommitCost{})
+		}
 		return nil
 	}
 
@@ -948,13 +955,23 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 	// latches enabled
 	// for transactions which need to acquire latches
 	start = time.Now()
-	lock := txn.store.TxnLatches().Lock(committer.startTS, committer.mutations.GetKeys())
+	latches := txn.store.TxnLatches()
+	keys := committer.mutations.GetKeys()
+	var lock *latch.Lock
+	if txn.commitAdmission != nil {
+		lock, err = latches.LockWithContext(ctx, committer.startTS, keys)
+		if err != nil {
+			return err
+		}
+	} else {
+		lock = latches.Lock(committer.startTS, keys)
+	}
 	commitDetail := committer.getDetail()
 	commitDetail.LocalLatchTime = time.Since(start)
 	if commitDetail.LocalLatchTime > 0 {
 		metrics.TiKVLocalLatchWaitTimeHistogram.Observe(commitDetail.LocalLatchTime.Seconds())
 	}
-	defer txn.store.TxnLatches().UnLock(lock)
+	defer latches.UnLock(lock)
 	if lock.IsStale() {
 		return &tikverr.ErrWriteConflictInLatch{StartTS: txn.startTS}
 	}
@@ -2397,4 +2414,16 @@ func (txn *KVTxn) fillCommitTSLagDetails(details *util.CommitTSLagDetails) {
 type LifecycleHooks struct {
 	Pre  func()
 	Post func()
+}
+
+// SetResourceControlContextProvider installs per-batch resource control for this transaction and its snapshot.
+func (txn *KVTxn) SetResourceControlContextProvider(p tikvrpc.ResourceControlContextProvider) {
+	txn.resourceContext = p
+	txn.GetSnapshot().SetResourceControlContextProvider(p)
+}
+
+// SetCommitAdmission installs the final admission decision for buffered transactions.
+// A rejected attempt never starts remote commit writes. Cost collection is optional.
+func (txn *KVTxn) SetCommitAdmission(estimate bool, check func(CommitCost) error) {
+	txn.estimateCommitCost, txn.commitAdmission = estimate, check
 }

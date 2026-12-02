@@ -160,6 +160,8 @@ type KVSnapshot struct {
 		interceptor interceptor.RPCInterceptor
 		// resourceGroupName is used to bind the request to specified resource group.
 		resourceGroupName string
+		resourceContext   tikvrpc.ResourceControlContextProvider
+		scanContext       context.Context
 	}
 	sampleStep uint32
 	*util.RequestSource
@@ -559,15 +561,13 @@ func (s *KVSnapshot) batchGetKeysByRegions(bo *retry.Backoffer, keys [][]byte, r
 
 func (s *KVSnapshot) buildBatchGetRequest(keys [][]byte, busyThresholdMs int64, readTier int, opt kv.BatchGetOptions) (*tikvrpc.Request, error) {
 	ctx := kvrpcpb.Context{
-		Priority:         s.priority.ToPB(),
-		NotFillCache:     s.notFillCache,
-		TaskId:           s.mu.taskID,
-		ResourceGroupTag: s.mu.resourceGroupTag,
-		IsolationLevel:   s.isolationLevel.ToPB(),
-		ResourceControlContext: &kvrpcpb.ResourceControlContext{
-			ResourceGroupName: s.mu.resourceGroupName,
-		},
-		BusyThresholdMs: uint32(busyThresholdMs),
+		Priority:               s.priority.ToPB(),
+		NotFillCache:           s.notFillCache,
+		TaskId:                 s.mu.taskID,
+		ResourceGroupTag:       s.mu.resourceGroupTag,
+		IsolationLevel:         s.isolationLevel.ToPB(),
+		ResourceControlContext: s.mu.resourceContext.Context(s.mu.resourceGroupName),
+		BusyThresholdMs:        uint32(busyThresholdMs),
 	}
 	switch readTier {
 	case BatchGetSnapshotTier:
@@ -833,15 +833,13 @@ func (s *KVSnapshot) get(ctx context.Context, bo *retry.Backoffer, k []byte, opt
 			Version:      s.version,
 			NeedCommitTs: opt.ReturnCommitTS(),
 		}, s.mu.replicaRead, &s.replicaReadSeed, kvrpcpb.Context{
-			Priority:         s.priority.ToPB(),
-			NotFillCache:     s.notFillCache,
-			TaskId:           s.mu.taskID,
-			ResourceGroupTag: s.mu.resourceGroupTag,
-			IsolationLevel:   s.isolationLevel.ToPB(),
-			ResourceControlContext: &kvrpcpb.ResourceControlContext{
-				ResourceGroupName: s.mu.resourceGroupName,
-			},
-			BusyThresholdMs: uint32(s.mu.busyThreshold.Milliseconds()),
+			Priority:               s.priority.ToPB(),
+			NotFillCache:           s.notFillCache,
+			TaskId:                 s.mu.taskID,
+			ResourceGroupTag:       s.mu.resourceGroupTag,
+			IsolationLevel:         s.isolationLevel.ToPB(),
+			ResourceControlContext: s.mu.resourceContext.Context(s.mu.resourceGroupName),
+			BusyThresholdMs:        uint32(s.mu.busyThreshold.Milliseconds()),
 		})
 	req.InputRequestSource = s.GetRequestSource()
 	if s.mu.resourceGroupTag == nil && s.mu.resourceGroupTagger != nil {
@@ -1551,4 +1549,19 @@ func (rs *SnapshotRuntimeStats) GetCmdRPCCount(cmd tikvrpc.CmdType) int64 {
 	}
 
 	return int64(rs.rpcStats.GetCmdRPCCount(cmd))
+}
+
+// SetResourceControlContextProvider installs a provider consulted before read batch admission.
+func (s *KVSnapshot) SetResourceControlContextProvider(p tikvrpc.ResourceControlContextProvider) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.resourceContext = p
+}
+
+// SetScanContext binds statement cancellation and accounting to foreground iterators.
+// It is optional. When unset, standalone iterators use a background context.
+func (s *KVSnapshot) SetScanContext(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.scanContext = ctx
 }

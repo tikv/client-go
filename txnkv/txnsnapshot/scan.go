@@ -116,18 +116,22 @@ const scannerNextMaxBackoff = 20000
 
 // Next return next element.
 func (s *Scanner) Next() error {
-	bo := retry.NewBackofferWithVars(context.WithValue(context.Background(), retry.TxnStartKey, s.snapshot.version), scannerNextMaxBackoff, s.snapshot.vars)
 	if !s.valid {
 		return errors.New("scanner iterator is invalid")
 	}
 	s.snapshot.mu.RLock()
-	if s.snapshot.mu.interceptor != nil {
+	ctx, rpcInterceptor := s.snapshot.mu.scanContext, s.snapshot.mu.interceptor
+	s.snapshot.mu.RUnlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	bo := retry.NewBackofferWithVars(context.WithValue(ctx, retry.TxnStartKey, s.snapshot.version), scannerNextMaxBackoff, s.snapshot.vars)
+	if rpcInterceptor != nil {
 		// User has called snapshot.SetRPCInterceptor() to explicitly set an interceptor, we
 		// need to bind it to ctx so that the internal client can perceive and execute
 		// it before initiating an RPC request.
-		bo.SetCtx(interceptor.WithRPCInterceptor(bo.GetCtx(), s.snapshot.mu.interceptor))
+		bo.SetCtx(interceptor.WithRPCInterceptor(bo.GetCtx(), rpcInterceptor))
 	}
-	s.snapshot.mu.RUnlock()
 	var err error
 	for {
 		s.idx++
@@ -243,15 +247,13 @@ func (s *Scanner) getData(bo *retry.Backoffer) error {
 		}
 		s.snapshot.mu.RLock()
 		req := tikvrpc.NewReplicaReadRequest(tikvrpc.CmdScan, sreq, s.snapshot.mu.replicaRead, &s.snapshot.replicaReadSeed, kvrpcpb.Context{
-			Priority:         s.snapshot.priority.ToPB(),
-			NotFillCache:     s.snapshot.notFillCache,
-			TaskId:           s.snapshot.mu.taskID,
-			ResourceGroupTag: s.snapshot.mu.resourceGroupTag,
-			IsolationLevel:   s.snapshot.isolationLevel.ToPB(),
-			ResourceControlContext: &kvrpcpb.ResourceControlContext{
-				ResourceGroupName: s.snapshot.mu.resourceGroupName,
-			},
-			BusyThresholdMs: uint32(s.snapshot.mu.busyThreshold.Milliseconds()),
+			Priority:               s.snapshot.priority.ToPB(),
+			NotFillCache:           s.snapshot.notFillCache,
+			TaskId:                 s.snapshot.mu.taskID,
+			ResourceGroupTag:       s.snapshot.mu.resourceGroupTag,
+			IsolationLevel:         s.snapshot.isolationLevel.ToPB(),
+			ResourceControlContext: s.snapshot.mu.resourceContext.Context(s.snapshot.mu.resourceGroupName),
+			BusyThresholdMs:        uint32(s.snapshot.mu.busyThreshold.Milliseconds()),
 		})
 		if readType != "" {
 			req.ReadType = readType
