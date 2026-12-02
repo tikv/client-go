@@ -1508,56 +1508,18 @@ func startsNewTxnFileChunk(chunkBytes, entryBytes, maxChunkBytes int) bool {
 	return chunkBytes > 0 && chunkBytes+entryBytes+crc32.Size > maxChunkBytes
 }
 
-// estimateTxnFileCost includes the discounted file precharge and the ordinary
-// prewrite and commit RPCs. Walk the sorted keys before any chunk is uploaded.
+// estimateTxnFileCost models the single transaction-wide precharge used by
+// beforeExecuteTxnFile. writeBytes is the discounted size of the buffered KV pairs.
 func (c *twoPhaseCommitter) estimateTxnFileCost(bo *retry.Backoffer, writeBytes int64) (CommitCost, *locate.Region, error) {
-	cache := c.store.GetRegionCache()
-	primary := c.primary()
-	loc, primaryRegion, err := locateCommitRegion(cache, bo, primary)
+	_, region, err := locateCommitRegion(c.store.GetRegionCache(), bo, c.primary())
 	if err != nil {
 		return CommitCost{}, nil, err
 	}
-	voters := float64(max(1, txnFileReplicaCount(primaryRegion.GetMeta())))
-	cost := CommitCost{WeightedWriteBytes: float64(writeBytes) * voters, WeightedWriteRequests: voters}
-
-	maxChunkBytes := int(config.GetGlobalConfig().TiKVClient.TxnChunkMaxSize)
-	replicas := float64(max(1, locate.ResourceControlReplicaCount(primaryRegion.GetMeta())))
-	var chunkBytes, regionChunks int
-	var sampled bool
-	for i, valueBytes := range c.commitValueSizes {
-		key := c.mutations.GetKey(i)
-		entryBytes := txnFileEntryOverhead + len(key) + valueBytes
-		newChunk := startsNewTxnFileChunk(chunkBytes, entryBytes, maxChunkBytes)
-		if newChunk {
-			chunkBytes = 0
-		}
-		chunkBytes += entryBytes
-
-		if !loc.Contains(key) {
-			var region *locate.Region
-			loc, region, err = locateCommitRegion(cache, bo, key)
-			if err != nil {
-				return CommitCost{}, nil, err
-			}
-			replicas = float64(max(1, locate.ResourceControlReplicaCount(region.GetMeta())))
-			regionChunks = 0
-		}
-		if regionChunks == 0 || newChunk {
-			// preSplitTxnFileRegions makes a batch for each group of chunks.
-			if regionChunks%PreSplitRegionChunks == 0 {
-				cost.WeightedWriteRequests += 2 * replicas
-				cost.WeightedWriteBytes += float64(len(primary)) * replicas
-			}
-			regionChunks++
-			sampled = false
-		}
-		// Commit carries the first data key from each chunk/Region intersection.
-		if !sampled && isTxnFileDataOp(c.mutations.GetOp(i)) {
-			cost.WeightedWriteBytes += float64(len(key)) * replicas
-			sampled = true
-		}
-	}
-	return cost, primaryRegion, nil
+	voters := float64(max(1, txnFileReplicaCount(region.GetMeta())))
+	return CommitCost{
+		WeightedWriteBytes:    float64(writeBytes) * voters,
+		WeightedWriteRequests: voters,
+	}, region, nil
 }
 
 func (c *twoPhaseCommitter) txnFileWriteBytes() int64 {

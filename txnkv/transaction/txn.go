@@ -58,7 +58,6 @@ import (
 	"github.com/tikv/client-go/v2/config"
 	"github.com/tikv/client-go/v2/config/retry"
 	tikverr "github.com/tikv/client-go/v2/error"
-	"github.com/tikv/client-go/v2/internal/latch"
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/internal/unionstore"
 	tikv "github.com/tikv/client-go/v2/kv"
@@ -904,9 +903,6 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 		return err
 	}
 	if !txn.isPipelined && committer.mutations.Len() == 0 {
-		if check := txn.commitAdmission; check != nil {
-			return check(CommitCost{})
-		}
 		return nil
 	}
 
@@ -956,16 +952,7 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 	// for transactions which need to acquire latches
 	start = time.Now()
 	latches := txn.store.TxnLatches()
-	keys := committer.mutations.GetKeys()
-	var lock *latch.Lock
-	if txn.commitAdmission != nil {
-		lock, err = latches.LockWithContext(ctx, committer.startTS, keys)
-		if err != nil {
-			return err
-		}
-	} else {
-		lock = latches.Lock(committer.startTS, keys)
-	}
+	lock := latches.Lock(committer.startTS, committer.mutations.GetKeys())
 	commitDetail := committer.getDetail()
 	commitDetail.LocalLatchTime = time.Since(start)
 	if commitDetail.LocalLatchTime > 0 {

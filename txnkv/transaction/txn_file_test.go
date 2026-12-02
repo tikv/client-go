@@ -1137,7 +1137,7 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 	require.NoError(t, err)
 	// Discounted file payload, prewrite primary key, and commit sample key.
 	require.Equal(t, []float64{2, 2, 2}, interceptor.charges)
-	require.Equal(t, interceptor.charges[0]+interceptor.charges[1]+interceptor.charges[2], estimate)
+	require.Equal(t, interceptor.charges[0], estimate, "admission estimates the file precharge")
 	expectedChunk := binary.LittleEndian.AppendUint16(nil, uint16(len("k")))
 	expectedChunk = append(expectedChunk, "k"...)
 	expectedChunk = append(expectedChunk, byte(kvrpcpb.Op_Put))
@@ -1157,7 +1157,7 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 
 func TestTxnFileAdmissionAcrossRegionsAndChunks(t *testing.T) {
 	restore := config.UpdateGlobal(func(cfg *config.Config) {
-		cfg.TiKVClient.TxnChunkMaxSize = 20 // two 8-byte entries and a CRC
+		cfg.TiKVClient.TxnChunkMaxSize = 24 // two 10-byte entries and a CRC
 		cfg.TiKVClient.TxnFileRUDiscountRatio = 0.5
 	})
 	defer restore()
@@ -1170,19 +1170,14 @@ func TestTxnFileAdmissionAcrossRegionsAndChunks(t *testing.T) {
 	storeID := cluster.AllocID()
 	cluster.AddStore(storeID, "learner")
 	cluster.AddLearner(regions[1], storeID, cluster.AllocID())
+	voter := cluster.AllocID()
+	cluster.AddStore(voter, "second-voter")
+	cluster.AddPeer(regions[1], voter, cluster.AllocID())
 	txn := newTestTxn(t, 1)
 	defer txn.store.cache.Close()
 	txn.store.cache.SetPDClient(locate.NewCodecPDClient(apicodec.ModeTxn, pd))
 	for _, key := range []byte("abcdefghijk") {
-		k := []byte{key}
-		switch key {
-		case 'c', 'e':
-			txn.GetMemBuffer().UpdateFlags(k, tikv.SetKeyLocked)
-		case 'd':
-			require.NoError(t, txn.GetMemBuffer().DeleteWithFlags(k, tikv.SetPresumeKeyNotExists))
-		default:
-			require.NoError(t, txn.Delete(k))
-		}
+		require.NoError(t, txn.Set([]byte{key}, []byte("vv")))
 	}
 	var cost CommitCost
 	rejected := errors.New("admission rejected")
@@ -1195,13 +1190,9 @@ func TestTxnFileAdmissionAcrossRegionsAndChunks(t *testing.T) {
 	c.primaryKey = []byte("b")
 	require.NoError(t, c.initKeysAndMutations(context.Background()))
 	require.ErrorIs(t, c.executeTxnFile(context.Background()), rejected)
-	// One voter precharges 5 bytes (11 discounted by half). The left Region sends one RPC pair
-	// with primary b and sample a. The right Region pre-splits into two
-	// batches, charges both replicas, and samples b, f, g, i, and k.
-	require.Equal(t, CommitCost{
-		WeightedWriteRequests: 1 + 2 + 2*4,
-		WeightedWriteBytes:    5 + 2 + 2*(2+5),
-	}, cost)
+	// The 33 KV bytes discount to 16. Each of the primary Region's two voters
+	// accounts for one request and 16 bytes, independent of file layout.
+	require.Equal(t, CommitCost{WeightedWriteRequests: 2, WeightedWriteBytes: 32}, cost)
 }
 
 func TestChunkSliceSortAndDedup(t *testing.T) {
