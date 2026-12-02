@@ -59,6 +59,7 @@ import (
 	"github.com/tikv/client-go/v2/config/retry"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/client"
+	"github.com/tikv/client-go/v2/internal/hack"
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/metrics"
@@ -1201,10 +1202,12 @@ func (s *sendReqState) send() (canceled bool) {
 		}
 
 		if inject {
-			logutil.Logger(ctx).Info(
-				"[failpoint] injected RPC error on send", zap.Stringer("type", req.Type),
-				zap.Stringer("req", req.Req.(fmt.Stringer)), zap.Stringer("ctx", &req.Context),
-			)
+			hack.Cold(func() {
+				logutil.Logger(ctx).Info(
+					"[failpoint] injected RPC error on send", zap.Stringer("type", req.Type),
+					zap.Stringer("req", req.Req.(fmt.Stringer)), zap.Stringer("ctx", &req.Context),
+				)
+			})
 			injectFailOnSend = true
 			s.vars.err = errors.New("injected RPC error on send")
 		}
@@ -1213,28 +1216,30 @@ func (s *sendReqState) send() (canceled bool) {
 	if !injectFailOnSend {
 		// Emit kv.request.send trace event before sending
 		if trace.IsCategoryEnabled(trace.CategoryKVRequest) {
-			var storeID uint64
-			var storeAddr string
-			if rpcCtx.Store != nil {
-				storeID = rpcCtx.Store.StoreID()
-				storeAddr = rpcCtx.Store.GetAddr()
-			}
-			fields := []zap.Field{
-				zap.Stringer("cmd", req.Type),
-				zap.Uint64("region_id", rpcCtx.Region.id),
-				zap.Uint64("region_ver", rpcCtx.Region.ver),
-				zap.Uint64("region_confVer", rpcCtx.Region.confVer),
-				zap.Uint64("store_id", storeID),
-				zap.String("store_addr", storeAddr),
-				zap.Duration("timeout", s.args.timeout),
-			}
-			if rpcCtx.Meta != nil {
-				fields = append(fields,
-					zap.String("region_start_key", redact.Key(rpcCtx.Meta.GetStartKey())),
-					zap.String("region_end_key", redact.Key(rpcCtx.Meta.GetEndKey())),
-				)
-			}
-			trace.TraceEvent(ctx, trace.CategoryKVRequest, "kv.request.send", fields...)
+			hack.Cold(func() {
+				var storeID uint64
+				var storeAddr string
+				if rpcCtx.Store != nil {
+					storeID = rpcCtx.Store.StoreID()
+					storeAddr = rpcCtx.Store.GetAddr()
+				}
+				fields := []zap.Field{
+					zap.Stringer("cmd", req.Type),
+					zap.Uint64("region_id", rpcCtx.Region.id),
+					zap.Uint64("region_ver", rpcCtx.Region.ver),
+					zap.Uint64("region_confVer", rpcCtx.Region.confVer),
+					zap.Uint64("store_id", storeID),
+					zap.String("store_addr", storeAddr),
+					zap.Duration("timeout", s.args.timeout),
+				}
+				if rpcCtx.Meta != nil {
+					fields = append(fields,
+						zap.String("region_start_key", redact.Key(rpcCtx.Meta.GetStartKey())),
+						zap.String("region_end_key", redact.Key(rpcCtx.Meta.GetEndKey())),
+					)
+				}
+				trace.TraceEvent(ctx, trace.CategoryKVRequest, "kv.request.send", fields...)
+			})
 		}
 
 		s.vars.blamedAtSend = storeBlamesRequestGroup(rpcCtx.Store, req)
@@ -1244,38 +1249,42 @@ func (s *sendReqState) send() (canceled bool) {
 
 		// Emit kv.request.result trace event after receiving response
 		if trace.IsCategoryEnabled(trace.CategoryKVRequest) {
-			fields := []zap.Field{
-				zap.Stringer("cmd", req.Type),
-				zap.Duration("latency", rpcDuration),
-				zap.Bool("success", s.vars.err == nil && s.vars.resp != nil),
-			}
-			if s.vars.err != nil {
-				fields = append(fields, zap.Error(s.vars.err))
-			}
-			if s.vars.resp != nil && s.vars.resp.Resp != nil {
-				if regionErr, _ := s.vars.resp.GetRegionError(); regionErr != nil {
-					fields = append(fields, zap.String("region_error", regionErr.String()))
+			hack.Cold(func() {
+				fields := []zap.Field{
+					zap.Stringer("cmd", req.Type),
+					zap.Duration("latency", rpcDuration),
+					zap.Bool("success", s.vars.err == nil && s.vars.resp != nil),
 				}
-			}
-			trace.TraceEvent(ctx, trace.CategoryKVRequest, "kv.request.result", fields...)
+				if s.vars.err != nil {
+					fields = append(fields, zap.Error(s.vars.err))
+				}
+				if s.vars.resp != nil && s.vars.resp.Resp != nil {
+					if regionErr, _ := s.vars.resp.GetRegionError(); regionErr != nil {
+						fields = append(fields, zap.String("region_error", regionErr.String()))
+					}
+				}
+				trace.TraceEvent(ctx, trace.CategoryKVRequest, "kv.request.result", fields...)
+			})
 		}
 
 		if trace.IsCategoryEnabled(trace.CategoryKVRequest) && s.vars.resp != nil && s.vars.resp.Resp != nil {
 			if copResp, ok := s.vars.resp.Resp.(*coprocessor.Response); ok && copResp.OtherError != "" {
-				var storeID uint64
-				var storeAddr string
-				if rpcCtx.Store != nil {
-					storeID = rpcCtx.Store.StoreID()
-					storeAddr = rpcCtx.Store.GetAddr()
-				}
-				trace.TraceEvent(ctx, trace.CategoryKVRequest, "cop.other_error",
-					zap.String("other_error", copResp.OtherError),
-					zap.Uint64("region_id", rpcCtx.Region.id),
-					zap.Uint64("region_ver", rpcCtx.Region.ver),
-					zap.Uint64("region_confVer", rpcCtx.Region.confVer),
-					zap.Uint64("store_id", storeID),
-					zap.String("store_addr", storeAddr),
-				)
+				hack.Cold(func() {
+					var storeID uint64
+					var storeAddr string
+					if rpcCtx.Store != nil {
+						storeID = rpcCtx.Store.StoreID()
+						storeAddr = rpcCtx.Store.GetAddr()
+					}
+					trace.TraceEvent(ctx, trace.CategoryKVRequest, "cop.other_error",
+						zap.String("other_error", copResp.OtherError),
+						zap.Uint64("region_id", rpcCtx.Region.id),
+						zap.Uint64("region_ver", rpcCtx.Region.ver),
+						zap.Uint64("region_confVer", rpcCtx.Region.confVer),
+						zap.Uint64("store_id", storeID),
+						zap.String("store_addr", storeAddr),
+					)
+				})
 			}
 		}
 
@@ -1333,11 +1342,13 @@ func (s *sendReqState) send() (canceled bool) {
 			}
 
 			if inject {
-				logutil.Logger(ctx).Info(
-					"[failpoint] injected RPC error on recv", zap.Stringer("type", req.Type),
-					zap.Stringer("req", req.Req.(fmt.Stringer)), zap.Stringer("ctx", &req.Context),
-					zap.Error(s.vars.err), zap.String("extra response info", fetchRespInfo(s.vars.resp)),
-				)
+				hack.Cold(func() {
+					logutil.Logger(ctx).Info(
+						"[failpoint] injected RPC error on recv", zap.Stringer("type", req.Type),
+						zap.Stringer("req", req.Req.(fmt.Stringer)), zap.Stringer("ctx", &req.Context),
+						zap.Error(s.vars.err), zap.String("extra response info", fetchRespInfo(s.vars.resp)),
+					)
+				})
 				s.vars.resp, s.vars.err = nil, errors.New("injected RPC error on recv")
 			}
 		}
