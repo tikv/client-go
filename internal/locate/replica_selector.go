@@ -73,6 +73,10 @@ func newReplicaSelector(
 		return nil, nil
 	}
 	replicas := buildTiKVReplicas(cachedRegion)
+	if len(replicas) == 0 {
+		cachedRegion.invalidate(StoreNotFound)
+		return nil, nil
+	}
 	option := storeSelectorOp{}
 	for _, op := range opts {
 		op(&option)

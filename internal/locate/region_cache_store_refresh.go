@@ -159,7 +159,8 @@ func (c *RegionCache) ClassifyWorkStore(id RegionVerID, storeID uint64) WorkStor
 	return WorkStoreOnStore
 }
 
-// WorkStoreRangeStatus checks contiguous, unexpired coverage of [startKey, endKey).
+// WorkStoreRangeStatus checks contiguous coverage of [startKey, endKey) by
+// unexpired cached regions with usable TiKV routes.
 // coveredTo is the end of the cached prefix and may exceed endKey on completion.
 // An empty coveredTo with complete=true means coverage reaches infinity.
 // complete reports full coverage; resolved additionally requires every covering
@@ -187,11 +188,15 @@ func (c *RegionCache) WorkStoreRangeStatus(startKey, endKey []byte, storeID uint
 			return false
 		}
 		rs := r.getStore()
-		if rs != nil && int(rs.workTiKVIdx) < rs.accessStoreNum(tiKVOnly) {
-			store, peer, _, _ := r.WorkStorePeer(rs)
-			if store != nil && peer != nil && store.StoreID() == storeID {
-				allMoved = false
-			}
+		if rs == nil || int(rs.workTiKVIdx) >= rs.accessStoreNum(tiKVOnly) {
+			return false
+		}
+		store, peer, _, _ := r.WorkStorePeer(rs)
+		if store == nil || peer == nil {
+			return false
+		}
+		if store.StoreID() == storeID {
+			allMoved = false
 		}
 		coveredTo = r.EndKey()
 		if len(coveredTo) == 0 || len(endKey) > 0 && bytes.Compare(coveredTo, endKey) >= 0 {
@@ -203,8 +208,8 @@ func (c *RegionCache) WorkStoreRangeStatus(startKey, endKey []byte, storeID uint
 	return append([]byte(nil), coveredTo...), complete, complete && allMoved
 }
 
-// IsWorkStoreRangeResolved reports whether the entire range is cached and no
-// covering region still works on storeID. Missing or expired coverage is unresolved.
+// IsWorkStoreRangeResolved reports whether the entire range has unexpired cached
+// TiKV routes on stores other than storeID.
 func (c *RegionCache) IsWorkStoreRangeResolved(startKey, endKey []byte, storeID uint64) bool {
 	_, _, resolved := c.WorkStoreRangeStatus(startKey, endKey, storeID)
 	return resolved
