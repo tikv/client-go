@@ -1559,6 +1559,56 @@ func (s *sendReqState) toResponseExt() (*tikvrpc.ResponseExt, error) {
 	return resp, nil
 }
 
+//go:noinline
+func (s *RegionRequestSender) sendReqAsyncFailpoint(
+	bo *retry.Backoffer,
+	req *tikvrpc.Request,
+	regionID RegionVerID,
+	timeout time.Duration,
+	opts ...StoreSelectorOption,
+) (*tikvrpc.Response, error) {
+	var resp *tikvrpc.Response
+	var err error
+	complete := false
+	rl := async.NewRunLoop()
+	cb := async.NewCallback(rl, func(r *tikvrpc.ResponseExt, e error) {
+		if r != nil {
+			resp = &r.Response
+		}
+		err = e
+		complete = true
+	})
+	s.SendReqAsync(bo, req, regionID, timeout, cb, opts...)
+	for !complete {
+		if _, e := rl.Exec(bo.GetCtx()); e != nil {
+			return nil, e
+		}
+	}
+	return resp, err
+}
+
+//go:noinline
+func startSendReqSpan(ctx context.Context, span opentracing.Span) (context.Context, opentracing.Span) {
+	span1 := span.Tracer().StartSpan("regionRequest.SendReqCtx", opentracing.ChildOf(span.Context()))
+	return opentracing.ContextWithSpan(ctx, span1), span1
+}
+
+//go:noinline
+func logValidateReadTSError(ctx context.Context, req *tikvrpc.Request, err error) {
+	logutil.Logger(ctx).Error("validate read ts failed for request", zap.Stringer("reqType", req.Type), zap.Stringer("req", redact.Stringer(req.Req.(fmt.Stringer))), zap.Stringer("context", &req.Context), zap.Stack("stack"), zap.Error(err))
+}
+
+//go:noinline
+func (s *RegionRequestSender) finishSendReqLogging(bo *retry.Backoffer, state *sendReqState, regionID RegionVerID, retryTimes int, req *tikvrpc.Request, startTime time.Time, startBackOff int, timeout time.Duration, err error) {
+	if cost := time.Since(startTime); cost > slowLogSendReqTime || cost > timeout || bo.GetTotalSleep() > 1000 {
+		msg := state.vars.msg
+		if len(msg) == 0 {
+			msg = fmt.Sprintf("send request failed: %v", err)
+		}
+		s.logSendReqError(bo, msg, regionID, retryTimes, req, cost, bo.GetTotalSleep()-startBackOff, timeout)
+	}
+}
+
 // SendReqCtx sends a request to tikv server and return response and RPCCtx of this RPC.
 func (s *RegionRequestSender) SendReqCtx(
 	bo *retry.Backoffer,
@@ -1574,30 +1624,16 @@ func (s *RegionRequestSender) SendReqCtx(
 	err error,
 ) {
 	if et == tikvrpc.TiKV {
-		if _, err := util.EvalFailpoint("useSendReqAsync"); err == nil {
-			complete := false
-			rl := async.NewRunLoop()
-			cb := async.NewCallback(rl, func(r *tikvrpc.ResponseExt, e error) {
-				if r != nil {
-					resp = &r.Response
-				}
-				err = e
-				complete = true
-			})
-			s.SendReqAsync(bo, req, regionID, timeout, cb, opts...)
-			for !complete {
-				if _, e := rl.Exec(bo.GetCtx()); e != nil {
-					return nil, nil, 0, e
-				}
-			}
+		if _, fpErr := util.EvalFailpoint("useSendReqAsync"); fpErr == nil {
+			resp, err = s.sendReqAsyncFailpoint(bo, req, regionID, timeout, opts...)
 			return resp, nil, 0, err
 		}
 	}
 
 	if span := opentracing.SpanFromContext(bo.GetCtx()); span != nil && span.Tracer() != nil {
-		span1 := span.Tracer().StartSpan("regionRequest.SendReqCtx", opentracing.ChildOf(span.Context()))
+		ctx1, span1 := startSendReqSpan(bo.GetCtx(), span)
 		defer span1.Finish()
-		bo.SetCtx(opentracing.ContextWithSpan(bo.GetCtx(), span1))
+		bo.SetCtx(ctx1)
 	}
 
 	if resp, err = failpointSendReqResult(req, et); err != nil || resp != nil {
@@ -1606,7 +1642,7 @@ func (s *RegionRequestSender) SendReqCtx(
 
 	disableReadFeaturesForNextGen(req)
 	if err = s.validateReadTS(bo.GetCtx(), req); err != nil {
-		logutil.Logger(bo.GetCtx()).Error("validate read ts failed for request", zap.Stringer("reqType", req.Type), zap.Stringer("req", redact.Stringer(req.Req.(fmt.Stringer))), zap.Stringer("context", &req.Context), zap.Stack("stack"), zap.Error(err))
+		logValidateReadTSError(bo.GetCtx(), req, err)
 		return nil, nil, 0, err
 	}
 
@@ -1651,7 +1687,9 @@ func (s *RegionRequestSender) SendReqCtx(
 
 	for !state.next() {
 		if retryTimes := state.vars.sendTimes - 1; retryTimes > 0 && retryTimes%100 == 0 {
-			logutil.Logger(bo.GetCtx()).Warn("retry", zap.Uint64("region", regionID.GetID()), zap.Int("times", retryTimes))
+			hack.Cold(func() {
+				logutil.Logger(bo.GetCtx()).Warn("retry", zap.Uint64("region", regionID.GetID()), zap.Int("times", retryTimes))
+			})
 		}
 	}
 
@@ -1665,18 +1703,13 @@ func (s *RegionRequestSender) SendReqCtx(
 	}
 
 	if len(state.vars.msg) > 0 || err != nil {
-		if cost := time.Since(startTime); cost > slowLogSendReqTime || cost > timeout || bo.GetTotalSleep() > 1000 {
-			msg := state.vars.msg
-			if len(msg) == 0 {
-				msg = fmt.Sprintf("send request failed: %v", err)
-			}
-			s.logSendReqError(bo, msg, regionID, retryTimes, req, cost, bo.GetTotalSleep()-startBackOff, timeout)
-		}
+		s.finishSendReqLogging(bo, state, regionID, retryTimes, req, startTime, startBackOff, timeout, err)
 	}
 
 	return
 }
 
+//go:noinline
 func (s *RegionRequestSender) logSendReqError(bo *retry.Backoffer, msg string, regionID RegionVerID, retryTimes int, req *tikvrpc.Request, cost time.Duration, currentBackoffMs int, timeout time.Duration) {
 	var builder strings.Builder
 	// build the total round stats string.

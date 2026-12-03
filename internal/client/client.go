@@ -336,14 +336,32 @@ func (c *RPCClient) recycleIdleConnArray() {
 	metrics.TiKVBatchClientRecycle.Observe(time.Since(start).Seconds())
 }
 
+//go:noinline
+func startRPCClientSpan(ctx context.Context, req *tikvrpc.Request, span opentracing.Span) (context.Context, opentracing.Span) {
+	spanRPC := span.Tracer().StartSpan(fmt.Sprintf("rpcClient.SendRequest, region ID: %d, type: %s", req.RegionId, req.Type), opentracing.ChildOf(span.Context()))
+	return opentracing.ContextWithSpan(ctx, spanRPC), spanRPC
+}
+
+//go:noinline
+func finishRPCClientSpan(ctx context.Context, spanRPC opentracing.Span, resp *tikvrpc.Response, start time.Time) {
+	if util.TraceExecDetailsEnabled(ctx) {
+		if si := buildSpanInfoFromResp(resp); si != nil {
+			si.addTo(spanRPC, start)
+		}
+	}
+	spanRPC.Finish()
+}
+
 func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (resp *tikvrpc.Response, err error) {
 	tikvrpc.AttachContext(req, req.Context)
 
+	start := time.Now()
 	var spanRPC opentracing.Span
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
-		spanRPC = span.Tracer().StartSpan(fmt.Sprintf("rpcClient.SendRequest, region ID: %d, type: %s", req.RegionId, req.Type), opentracing.ChildOf(span.Context()))
-		defer spanRPC.Finish()
-		ctx = opentracing.ContextWithSpan(ctx, spanRPC)
+		ctx, spanRPC = startRPCClientSpan(ctx, req, span)
+		defer func() {
+			finishRPCClientSpan(ctx, spanRPC, resp, start)
+		}()
 	}
 
 	if atomic.CompareAndSwapUint32(&c.idleNotify, 1, 0) {
@@ -358,11 +376,7 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 		return nil, err
 	}
 
-	wrapErrConn := func(resp *tikvrpc.Response, err error) (*tikvrpc.Response, error) {
-		return resp, WrapErrConn(err, connPool)
-	}
-
-	start := time.Now()
+	start = time.Now()
 	bypass := resourcecontrol.MakeRequestInfo(req).Bypass()
 	storeMetrics := connPool.getStoreMetrics(req.Context.GetPeer().GetStoreId())
 	defer func() {
@@ -376,12 +390,6 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 				collectRUV2FromExecDetails(ctx, resp.GetExecDetailsV2())
 			}
 		}
-
-		if spanRPC != nil && util.TraceExecDetailsEnabled(ctx) {
-			if si := buildSpanInfoFromResp(resp); si != nil {
-				si.addTo(spanRPC, start)
-			}
-		}
 	}()
 
 	// TiDB RPC server supports batch RPC, but batch connection will send heart beat, It's not necessary since
@@ -390,10 +398,17 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	if config.GetGlobalConfig().TiKVClient.MaxBatchSize > 0 && enableBatch {
 		if batchReq := req.ToBatchCommandsRequest(); batchReq != nil {
 			defer trace.StartRegion(ctx, req.Type.String()).End()
-			return wrapErrConn(sendBatchRequest(ctx, addr, req.ForwardedHost, connPool.batchConn, storeMetrics.batchReqStage, batchReq, timeout, pri))
+			resp, err = sendBatchRequest(ctx, addr, req.ForwardedHost, connPool.batchConn, storeMetrics.batchReqStage, batchReq, timeout, pri)
+			return resp, WrapErrConn(err, connPool)
 		}
 	}
 
+	resp, err = c.sendRequestNonBatch(ctx, addr, req, timeout, connPool)
+	return resp, WrapErrConn(err, connPool)
+}
+
+//go:noinline
+func (c *RPCClient) sendRequestNonBatch(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration, connPool *connPool) (*tikvrpc.Response, error) {
 	clientConn := connPool.Get()
 	if state := clientConn.GetState(); state == connectivity.TransientFailure {
 		storeID := strconv.FormatUint(req.Context.GetPeer().GetStoreId(), 10)
@@ -404,7 +419,7 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 		client := debugpb.NewDebugClient(clientConn)
 		ctx1, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		return wrapErrConn(tikvrpc.CallDebugRPC(ctx1, client, req))
+		return tikvrpc.CallDebugRPC(ctx1, client, req)
 	}
 
 	client := tikvpb.NewTikvClient(clientConn)
@@ -428,16 +443,16 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 
 	switch req.Type {
 	case tikvrpc.CmdBatchCop:
-		return wrapErrConn(c.getBatchCopStreamResponse(ctx, client, req, timeout, connPool))
+		return c.getBatchCopStreamResponse(ctx, client, req, timeout, connPool)
 	case tikvrpc.CmdCopStream:
-		return wrapErrConn(c.getCopStreamResponse(ctx, client, req, timeout, connPool))
+		return c.getCopStreamResponse(ctx, client, req, timeout, connPool)
 	case tikvrpc.CmdMPPConn:
-		return wrapErrConn(c.getMPPStreamResponse(ctx, client, req, timeout, connPool))
+		return c.getMPPStreamResponse(ctx, client, req, timeout, connPool)
 	}
 	// Or else it's a unary call.
 	ctx1, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return wrapErrConn(tikvrpc.CallRPC(ctx1, client, req))
+	return tikvrpc.CallRPC(ctx1, client, req)
 }
 
 func collectRUV2FromExecDetails(ctx context.Context, details *kvrpcpb.ExecDetailsV2) {
