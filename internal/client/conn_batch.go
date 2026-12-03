@@ -190,17 +190,22 @@ var BatchSendLoopPanicCounter int64 = 0
 
 var initBatchPolicyWarn sync.Once
 
+//go:noinline
+func (a *batchConn) handleBatchSendLoopPanic(cfg config.TiKVClient, r any) {
+	if r != nil {
+		metrics.TiKVPanicCounter.WithLabelValues(metrics.LabelBatchSendLoop).Inc()
+		logutil.BgLogger().Error("batchSendLoop",
+			zap.Any("r", r),
+			zap.Stack("stack"))
+		atomic.AddInt64(&BatchSendLoopPanicCounter, 1)
+		logutil.BgLogger().Info("restart batchSendLoop", zap.Int64("count", atomic.LoadInt64(&BatchSendLoopPanicCounter)))
+		go a.batchSendLoop(cfg)
+	}
+}
+
 func (a *batchConn) batchSendLoop(cfg config.TiKVClient) {
 	defer func() {
-		if r := recover(); r != nil {
-			metrics.TiKVPanicCounter.WithLabelValues(metrics.LabelBatchSendLoop).Inc()
-			logutil.BgLogger().Error("batchSendLoop",
-				zap.Any("r", r),
-				zap.Stack("stack"))
-			atomic.AddInt64(&BatchSendLoopPanicCounter, 1)
-			logutil.BgLogger().Info("restart batchSendLoop", zap.Int64("count", atomic.LoadInt64(&BatchSendLoopPanicCounter)))
-			go a.batchSendLoop(cfg)
-		}
+		a.handleBatchSendLoopPanic(cfg, recover())
 	}()
 
 	trigger, ok := newTurboBatchTriggerFromPolicy(cfg.BatchPolicy)
@@ -269,6 +274,28 @@ const (
 	SendFailedReasonTryLockForSendFail = "tryLockForSend fail"
 )
 
+//go:noinline
+func (a *batchConn) handleNoAvailableConn(hasHighPriorityTask bool) {
+	var target string
+	reasons := make([]string, 0, len(a.batchCommandsClients))
+	for _, c := range a.batchCommandsClients {
+		target = c.target
+		if hasHighPriorityTask || c.available() > 0 {
+			reasons = append(reasons, SendFailedReasonTryLockForSendFail)
+		} else {
+			reasons = append(reasons, SendFailedReasonNoAvailableLimit)
+		}
+	}
+	logutil.BgLogger().Info("no available connections", zap.String("target", target), zap.Any("reasons", reasons))
+	metrics.TiKVNoAvailableConnectionCounter.Inc()
+	if config.GetGlobalConfig().TiKVClient.MaxConcurrencyRequestLimit == config.DefMaxConcurrencyRequestLimit {
+		// Only cancel requests when MaxConcurrencyRequestLimit feature is not enabled, to be compatible with the behavior of older versions.
+		// TODO: But when MaxConcurrencyRequestLimit feature is enabled, the requests won't be canceled and will wait until timeout.
+		// This behavior may not be reasonable, as the timeout is usually 40s or 60s, which is too long to retry in time.
+		a.reqBuilder.cancel(errors.New("no available connections"))
+	}
+}
+
 func (a *batchConn) getClientAndSend() {
 	if val, err := util.EvalFailpoint("mockBatchClientSendDelay"); err == nil {
 		if timeout, ok := val.(int); ok && timeout > 0 {
@@ -277,37 +304,21 @@ func (a *batchConn) getClientAndSend() {
 	}
 
 	// Choose a connection by round-robbin.
-	var (
-		cli    *batchCommandsClient
-		target string
-	)
-	reasons := make([]string, 0)
+	var cli *batchCommandsClient
 	hasHighPriorityTask := a.reqBuilder.hasHighPriorityTask()
 	for i := 0; i < len(a.batchCommandsClients); i++ {
 		a.index = (a.index + 1) % uint32(len(a.batchCommandsClients))
-		target = a.batchCommandsClients[a.index].target
 		// The lock protects the batchCommandsClient from been closed while it's in use.
 		c := a.batchCommandsClients[a.index]
 		if hasHighPriorityTask || c.available() > 0 {
 			if c.tryLockForSend() {
 				cli = c
 				break
-			} else {
-				reasons = append(reasons, SendFailedReasonTryLockForSendFail)
 			}
-		} else {
-			reasons = append(reasons, SendFailedReasonNoAvailableLimit)
 		}
 	}
 	if cli == nil {
-		logutil.BgLogger().Info("no available connections", zap.String("target", target), zap.Any("reasons", reasons))
-		metrics.TiKVNoAvailableConnectionCounter.Inc()
-		if config.GetGlobalConfig().TiKVClient.MaxConcurrencyRequestLimit == config.DefMaxConcurrencyRequestLimit {
-			// Only cancel requests when MaxConcurrencyRequestLimit feature is not enabled, to be compatible with the behavior of older versions.
-			// TODO: But when MaxConcurrencyRequestLimit feature is enabled, the requests won't be canceled and will wait until timeout.
-			// This behavior may not be reasonable, as the timeout is usually 40s or 60s, which is too long to retry in time.
-			a.reqBuilder.cancel(errors.New("no available connections"))
-		}
+		a.handleNoAvailableConn(hasHighPriorityTask)
 		return
 	}
 	defer cli.unlockForSend()

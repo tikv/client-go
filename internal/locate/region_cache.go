@@ -60,6 +60,7 @@ import (
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/apicodec"
 	"github.com/tikv/client-go/v2/internal/client"
+	"github.com/tikv/client-go/v2/internal/hack"
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/metrics"
@@ -1416,9 +1417,11 @@ func (c *RegionCache) BatchLocateKeyRanges(bo *retry.Backoffer, keyRanges []kv.K
 	ctx := bo.GetCtx()
 	traceEnabled := trace.IsCategoryEnabled(trace.CategoryRegionCache)
 	if traceEnabled {
-		trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.start",
-			zap.Int("rangeCount", len(keyRanges)),
-			formatKVKeyRangesField("ranges", keyRanges))
+		hack.Cold(func() {
+			trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.start",
+				zap.Int("rangeCount", len(keyRanges)),
+				formatKVKeyRangesField("ranges", keyRanges))
+		})
 	}
 	uncachedRanges := make([]router.KeyRange, 0, len(keyRanges))
 	cachedRegions := make([]*Region, 0, len(keyRanges))
@@ -1477,16 +1480,43 @@ func (c *RegionCache) BatchLocateKeyRanges(bo *retry.Backoffer, keyRanges []kv.K
 	}
 
 	if traceEnabled {
-		trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.cache_summary",
-			zap.Int("cachedRegionCount", len(cachedRegions)),
-			zap.Int("uncachedRangeCount", len(uncachedRanges)),
-			formatRegionSliceField("cachedRegions", cachedRegions),
-			formatRouterKeyRangesField("uncachedRanges", uncachedRanges))
+		hack.Cold(func() {
+			trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.cache_summary",
+				zap.Int("cachedRegionCount", len(cachedRegions)),
+				zap.Int("uncachedRangeCount", len(uncachedRanges)),
+				formatRegionSliceField("cachedRegions", cachedRegions),
+				formatRouterKeyRangesField("uncachedRanges", uncachedRanges))
+		})
 	}
 
 	merger := newBatchLocateRegionMerger(cachedRegions, len(cachedRegions)+len(uncachedRanges))
 
 	// 2. load remaining regions from pd client
+	if len(uncachedRanges) > 0 {
+		if err := c.batchLoadUncachedRanges(ctx, bo, uncachedRanges, merger, traceEnabled, opts...); err != nil {
+			return nil, err
+		}
+	}
+	result := merger.build()
+	if traceEnabled {
+		hack.Cold(func() {
+			trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.merged",
+				zap.Int("locationCount", len(result)),
+				formatKeyLocationsField("locations", result))
+		})
+	}
+	return result, nil
+}
+
+//go:noinline
+func (c *RegionCache) batchLoadUncachedRanges(
+	ctx context.Context,
+	bo *retry.Backoffer,
+	uncachedRanges []router.KeyRange,
+	merger *batchLocateRangesMerger,
+	traceEnabled bool,
+	opts ...BatchLocateKeyRangesOpt,
+) error {
 	for len(uncachedRanges) > 0 {
 		// If we send too many ranges to PD, it may exceed the size of grpc limitation or cause a timeout error.
 		// So we limit the number of ranges per batch to avoid this issue.
@@ -1498,22 +1528,26 @@ func (c *RegionCache) BatchLocateKeyRanges(bo *retry.Backoffer, keyRanges []kv.K
 			toBeSentRanges = uncachedRanges
 		}
 		if traceEnabled {
-			trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.pd_request",
-				zap.Int("rangeCount", len(toBeSentRanges)),
-				zap.Int("limit", defaultRegionsPerBatch),
-				formatRouterKeyRangesField("ranges", toBeSentRanges))
+			hack.Cold(func() {
+				trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.pd_request",
+					zap.Int("rangeCount", len(toBeSentRanges)),
+					zap.Int("limit", defaultRegionsPerBatch),
+					formatRouterKeyRangesField("ranges", toBeSentRanges))
+			})
 		}
 		regions, err := c.BatchLoadRegionsWithKeyRanges(bo, toBeSentRanges, defaultRegionsPerBatch, opts...)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if len(regions) == 0 {
-			return nil, errors.Errorf("BatchLoadRegionsWithKeyRanges return empty batchedRegions without err")
+			return errors.Errorf("BatchLoadRegionsWithKeyRanges return empty batchedRegions without err")
 		}
 		if traceEnabled {
-			trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.pd_response",
-				zap.Int("regionCount", len(regions)),
-				formatRegionSliceField("regions", regions))
+			hack.Cold(func() {
+				trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.pd_response",
+					zap.Int("regionCount", len(regions)),
+					formatRegionSliceField("regions", regions))
+			})
 		}
 
 		for _, r := range regions {
@@ -1522,13 +1556,7 @@ func (c *RegionCache) BatchLocateKeyRanges(bo *retry.Backoffer, keyRanges []kv.K
 		// if the regions are not loaded completely, split uncachedRanges and load the rest.
 		uncachedRanges = rangesAfterKey(uncachedRanges, regions[len(regions)-1].EndKey())
 	}
-	result := merger.build()
-	if traceEnabled {
-		trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.merged",
-			zap.Int("locationCount", len(result)),
-			formatKeyLocationsField("locations", result))
-	}
-	return result, nil
+	return nil
 }
 
 type batchLocateRangesMerger struct {
