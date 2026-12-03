@@ -2968,11 +2968,14 @@ func (c *RegionCache) GetTiFlashStores(labelFilter LabelFilter) []*Store {
 	})
 }
 
-// GetTiFlashComputeStores returns all stores with label <engine, tiflash_compute>
-// that can serve the keyspace bound to this cache. A store whose <keyspace> label
-// is bound to a different keyspace is filtered out, while stores without the
-// label are shared by all keyspaces. When the client is not keyspace-aware
-// (API V1), every tiflash_compute store is returned.
+// GetTiFlashComputeStores returns all Up stores with label <engine, tiflash_compute>
+// that can serve the keyspace bound to this cache. Stores without the <keyspace>
+// label are shared by all keyspaces, while a store bound to another keyspace is
+// always filtered out. When at least one store is bound to this keyspace, only those
+// dedicated stores are used and the shared ones are excluded, even if none of the
+// dedicated stores is Up. The shared stores are used only when no store is dedicated
+// to this keyspace. When the client is not keyspace-aware (API V1), only the shared
+// stores are returned.
 func (c *RegionCache) GetTiFlashComputeStores(bo *retry.Backoffer) (res []*Store, err error) {
 	stores, needReload := c.stores.listTiflashComputeStores()
 
@@ -2991,41 +2994,52 @@ func reloadTiFlashComputeStores(ctx context.Context, registry storeRegistry, key
 	if err != nil {
 		return nil, err
 	}
+	// A store bound to the requested keyspace is preferred. Stores without the
+	// keyspace label (or with an empty value) are shared and used as a fallback
+	// only when no store is bound to the requested keyspace. For an empty
+	// keyspace, i.e. an API V1 client, only the shared stores are usable.
+	var matched, shared []*metapb.Store
 	for _, s := range stores {
-		if s.GetState() == metapb.StoreState_Up &&
-			isStoreContainLabel(s.GetLabels(), tikvrpc.EngineLabelKey, tikvrpc.EngineLabelTiFlashCompute) &&
-			storeServesKeyspace(s.GetLabels(), keyspace) {
-			res = append(res, newStore(
-				s.GetId(),
-				s.GetAddress(),
-				s.GetPeerAddress(),
-				s.GetStatusAddress(),
-				tikvrpc.GetStoreTypeByMeta(s),
-				resolved,
-				s.GetLabels(),
-			))
+		if !isStoreContainLabel(s.GetLabels(), tikvrpc.EngineLabelKey, tikvrpc.EngineLabelTiFlashCompute) {
+			continue
 		}
+		value := storeKeyspace(s.GetLabels())
+		if keyspace != "" && value == keyspace {
+			matched = append(matched, s)
+		} else if value == "" {
+			shared = append(shared, s)
+		}
+	}
+	selected := matched
+	if keyspace == "" || len(matched) == 0 {
+		selected = shared
+	}
+	for _, s := range selected {
+		if s.GetState() != metapb.StoreState_Up {
+			continue
+		}
+		res = append(res, newStore(
+			s.GetId(),
+			s.GetAddress(),
+			s.GetPeerAddress(),
+			s.GetStatusAddress(),
+			tikvrpc.GetStoreTypeByMeta(s),
+			resolved,
+			s.GetLabels(),
+		))
 	}
 	return res, nil
 }
 
-// storeServesKeyspace reports whether a tiflash_compute store is allowed to serve the
-// given keyspace. An empty keyspace means the caller has no keyspace concept (API V1),
-// so nothing is filtered out. A store that doesn't declare the keyspace label, or
-// declares it with an empty value, is shared by all keyspaces, which keeps clusters
-// that don't use the label working unchanged.
-func storeServesKeyspace(labels []*metapb.StoreLabel, keyspace string) bool {
-	if keyspace == "" {
-		return true
-	}
+// storeKeyspace returns the keyspace label value of the store. An absent label or an
+// empty value means the store is shared by all keyspaces.
+func storeKeyspace(labels []*metapb.StoreLabel) string {
 	for _, label := range labels {
 		if label.GetKey() == tikvrpc.KeyspaceLabelKey {
-			// An empty label value carries no binding, so treat it the same as
-			// if the label were not set at all.
-			return label.GetValue() == "" || label.GetValue() == keyspace
+			return label.GetValue()
 		}
 	}
-	return true
+	return ""
 }
 
 // InvalidateTiFlashComputeStoresIfGRPCError will invalid cache if is GRPC error.
