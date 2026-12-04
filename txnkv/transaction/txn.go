@@ -952,11 +952,14 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 	// for transactions which need to acquire latches
 	start = time.Now()
 	latches := txn.store.TxnLatches()
-	lock := latches.Lock(committer.startTS, committer.mutations.GetKeys())
+	lock, err := latches.LockWithContext(ctx, committer.startTS, committer.mutations.GetKeys())
 	commitDetail := committer.getDetail()
 	commitDetail.LocalLatchTime = time.Since(start)
 	if commitDetail.LocalLatchTime > 0 {
 		metrics.TiKVLocalLatchWaitTimeHistogram.Observe(commitDetail.LocalLatchTime.Seconds())
+	}
+	if err != nil {
+		return err
 	}
 	defer latches.UnLock(lock)
 	if lock.IsStale() {

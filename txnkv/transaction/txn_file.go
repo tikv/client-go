@@ -1516,6 +1516,8 @@ func (c *twoPhaseCommitter) estimateTxnFileCost(bo *retry.Backoffer, writeBytes 
 		return CommitCost{}, nil, err
 	}
 	voters := float64(max(1, txnFileReplicaCount(region.GetMeta())))
+	// NOTE: we only count for major RU cost from the txn size itself and ignore the
+	// mimor RU from other part(prewrite/commit requests) for simplicity.
 	return CommitCost{
 		WeightedWriteBytes:    float64(writeBytes) * voters,
 		WeightedWriteRequests: voters,
