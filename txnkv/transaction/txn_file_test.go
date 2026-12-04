@@ -1005,13 +1005,18 @@ func TestTxnFileCommitPrimaryRPCErrorIsNormalized(t *testing.T) {
 }
 
 type txnFileResponseErrorInterceptor struct {
+	calculator    resourceControlClient.KVCalculator
+	charges       []float64
 	responseCalls int
 }
 
 func (i *txnFileResponseErrorInterceptor) OnRequestWait(
-	context.Context, string, resourceControlClient.RequestInfo,
+	_ context.Context, _ string, info resourceControlClient.RequestInfo,
 ) (*rmpb.Consumption, *rmpb.Consumption, time.Duration, uint32, error) {
-	return &rmpb.Consumption{}, &rmpb.Consumption{}, 0, 0, nil
+	var charge rmpb.Consumption
+	i.calculator.BeforeKVRequest(&charge, info)
+	i.charges = append(i.charges, charge.WRU)
+	return &charge, &rmpb.Consumption{}, 0, 0, nil
 }
 
 func (i *txnFileResponseErrorInterceptor) OnResponse(
@@ -1058,6 +1063,7 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 	newCfg := *origCfg
 	newCfg.TiKVClient.TxnChunkWriterAddr = chunkWriter.Listener.Addr().String()
 	newCfg.TiKVClient.TxnFileMinMutationSize = 1
+	newCfg.TiKVClient.TxnFileRUDiscountRatio = 0.5
 	config.StoreGlobalConfig(&newCfg)
 	defer func() {
 		config.StoreGlobalConfig(origCfg)
@@ -1072,7 +1078,8 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 	errCli = nil
 	scheme = ""
 
-	interceptor := &txnFileResponseErrorInterceptor{}
+	prices := &resourceControlClient.RUConfig{WriteBaseCost: 1, WriteBytesCost: 1}
+	interceptor := &txnFileResponseErrorInterceptor{calculator: resourceControlClient.KVCalculator{RUConfig: prices}}
 	var rcInterceptor resourceControlClient.ResourceGroupKVInterceptor = interceptor
 	client.ResourceControlSwitch.Store(true)
 	client.ResourceControlInterceptor.Store(&rcInterceptor)
@@ -1119,9 +1126,18 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 	require.NoError(t, err)
 	txn.committer = committer
 
+	store.client = client.NewInterceptedClient(store.client)
+	var estimate float64
+	txn.SetCommitAdmission(true, func(cost CommitCost) error {
+		estimate = cost.EstimatedWRU(prices)
+		return nil
+	})
 	err = txn.Commit(context.Background())
 
 	require.NoError(t, err)
+	// Discounted file payload, prewrite primary key, and commit sample key.
+	require.Equal(t, []float64{2, 2, 2}, interceptor.charges)
+	require.Equal(t, interceptor.charges[0], estimate, "admission estimates the file precharge")
 	expectedChunk := binary.LittleEndian.AppendUint16(nil, uint16(len("k")))
 	expectedChunk = append(expectedChunk, "k"...)
 	expectedChunk = append(expectedChunk, byte(kvrpcpb.Op_Put))
@@ -1137,6 +1153,46 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 	require.Panics(t, func() {
 		_, _ = memDB.Get(context.Background(), []byte("k"))
 	})
+}
+
+func TestTxnFileAdmissionAcrossRegionsAndChunks(t *testing.T) {
+	restore := config.UpdateGlobal(func(cfg *config.Config) {
+		cfg.TiKVClient.TxnChunkMaxSize = 24 // two 10-byte entries and a CRC
+		cfg.TiKVClient.TxnFileRUDiscountRatio = 0.5
+	})
+	defer restore()
+
+	rpc, cluster, pd, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	defer rpc.Close()
+	defer pd.Close()
+	_, regions, _ := testutils.BootstrapWithMultiRegions(cluster, []byte("b"))
+	storeID := cluster.AllocID()
+	cluster.AddStore(storeID, "learner")
+	cluster.AddLearner(regions[1], storeID, cluster.AllocID())
+	voter := cluster.AllocID()
+	cluster.AddStore(voter, "second-voter")
+	cluster.AddPeer(regions[1], voter, cluster.AllocID())
+	txn := newTestTxn(t, 1)
+	defer txn.store.cache.Close()
+	txn.store.cache.SetPDClient(locate.NewCodecPDClient(apicodec.ModeTxn, pd))
+	for _, key := range []byte("abcdefghijk") {
+		require.NoError(t, txn.Set([]byte{key}, []byte("vv")))
+	}
+	var cost CommitCost
+	rejected := errors.New("admission rejected")
+	txn.SetCommitAdmission(true, func(estimate CommitCost) error {
+		cost = estimate
+		return rejected
+	})
+	c, err := newTwoPhaseCommitter(txn.KVTxn, 1)
+	require.NoError(t, err)
+	c.primaryKey = []byte("b")
+	require.NoError(t, c.initKeysAndMutations(context.Background()))
+	require.ErrorIs(t, c.executeTxnFile(context.Background()), rejected)
+	// The 33 KV bytes discount to 16. Each of the primary Region's two voters
+	// accounts for one request and 16 bytes, independent of file layout.
+	require.Equal(t, CommitCost{WeightedWriteRequests: 2, WeightedWriteBytes: 32}, cost)
 }
 
 func TestChunkSliceSortAndDedup(t *testing.T) {
@@ -1427,7 +1483,7 @@ func TestBuildTxnFilesEntryCounting(t *testing.T) {
 	defer srv.Close()
 
 	// Wire size per entry: 2 (key-len) + 3 (key "kXX") + 1 (op) + 4 (val-len) + 3 (val "vXX") = 13 bytes.
-	// Flush condition: len(buf)+entrySize+4 > cap(buf), where +4 is the CRC trailer reserved space.
+	// Flush condition: len(buf)+entrySize+4 > maxChunkSize, where +4 is the CRC trailer reserved space.
 	// maxChunkSize=50: after 3 entries (39 bytes), 39+13+4=56 > 50 → flush; 2 entries: 26+13+4=43 ≤ 50 → fits.
 	const maxChunkSize = 50
 
@@ -1526,6 +1582,15 @@ func TestBuildTxnFilesEntryCounting(t *testing.T) {
 	require.True(opsSeen[kvrpcpb.Op_Insert])
 	require.True(opsSeen[kvrpcpb.Op_Lock])
 	require.True(opsSeen[kvrpcpb.Op_CheckNotExists])
+
+	// Allocation slack after an oversized entry must not absorb the next key.
+	oversized := NewPlainMutations(2)
+	oversized.Push(kvrpcpb.Op_Put, []byte("a"), make([]byte, 1024), false, false, false, false)
+	oversized.Push(kvrpcpb.Op_Del, []byte("b"), nil, false, false, false, false)
+	c.txnFileCtx.slice = txnChunkSlice{}
+	require.NoError(c.buildTxnFiles(bo, &oversized))
+	require.Len(c.txnFileCtx.slice.chunkRanges, 2)
+	require.Equal(uint64(1), c.txnFileCtx.slice.chunkRanges[0].entries)
 }
 
 // Ensure stubKVStore satisfies the kvstore interface at compile time.

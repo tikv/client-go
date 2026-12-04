@@ -197,7 +197,10 @@ type KVTxn struct {
 	assertionLevel kvrpcpb.AssertionLevel
 	*util.RequestSource
 	// resourceGroupName is the name of tenant resource group.
-	resourceGroupName string
+	resourceGroupName  string
+	resourceContext    tikvrpc.ResourceControlContextProvider
+	commitAdmission    func(CommitCost) error
+	estimateCommitCost bool
 
 	aggressiveLockingContext *aggressiveLockingContext
 	aggressiveLockingDirty   atomic.Bool
@@ -948,13 +951,17 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 	// latches enabled
 	// for transactions which need to acquire latches
 	start = time.Now()
-	lock := txn.store.TxnLatches().Lock(committer.startTS, committer.mutations.GetKeys())
+	latches := txn.store.TxnLatches()
+	lock, err := latches.LockWithContext(ctx, committer.startTS, committer.mutations.GetKeys())
 	commitDetail := committer.getDetail()
 	commitDetail.LocalLatchTime = time.Since(start)
 	if commitDetail.LocalLatchTime > 0 {
 		metrics.TiKVLocalLatchWaitTimeHistogram.Observe(commitDetail.LocalLatchTime.Seconds())
 	}
-	defer txn.store.TxnLatches().UnLock(lock)
+	if err != nil {
+		return err
+	}
+	defer latches.UnLock(lock)
 	if lock.IsStale() {
 		return &tikverr.ErrWriteConflictInLatch{StartTS: txn.startTS}
 	}
@@ -2397,4 +2404,16 @@ func (txn *KVTxn) fillCommitTSLagDetails(details *util.CommitTSLagDetails) {
 type LifecycleHooks struct {
 	Pre  func()
 	Post func()
+}
+
+// SetResourceControlContextProvider installs per-batch resource control for this transaction and its snapshot.
+func (txn *KVTxn) SetResourceControlContextProvider(p tikvrpc.ResourceControlContextProvider) {
+	txn.resourceContext = p
+	txn.GetSnapshot().SetResourceControlContextProvider(p)
+}
+
+// SetCommitAdmission installs the final admission decision for buffered transactions.
+// A rejected attempt never starts remote commit writes. Cost collection is optional.
+func (txn *KVTxn) SetCommitAdmission(estimate bool, check func(CommitCost) error) {
+	txn.estimateCommitCost, txn.commitAdmission = estimate, check
 }

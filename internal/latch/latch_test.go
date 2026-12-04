@@ -35,10 +35,12 @@
 package latch
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
 	"go.uber.org/atomic"
 )
@@ -160,4 +162,43 @@ func TestRecycle(t *testing.T) {
 		latch := &latches.slots[i]
 		assert.Nil(t, latch.queue)
 	}
+}
+
+func TestCancelLatchWaitReleasesAcquiredKeys(t *testing.T) {
+	scheduler := NewScheduler(16)
+	defer scheduler.Close()
+	heldKey := []byte("b")
+	held := scheduler.Lock(1, [][]byte{heldKey})
+	defer scheduler.UnLock(held)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		lock, err := scheduler.LockWithContext(ctx, 2, [][]byte{[]byte("a"), heldKey})
+		if lock != nil {
+			scheduler.UnLock(lock)
+		}
+		result <- err
+	}()
+
+	slot := &scheduler.latches.slots[scheduler.latches.slotID(heldKey)]
+	require.Eventually(t, func() bool {
+		slot.Lock()
+		defer slot.Unlock()
+		return len(slot.waiting) == 1
+	}, time.Second, time.Millisecond)
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("cancellation waited for the blocking latch")
+	}
+
+	afterCtx, stop := context.WithTimeout(context.Background(), time.Second)
+	defer stop()
+	next, err := scheduler.LockWithContext(afterCtx, 3, [][]byte{[]byte("a")})
+	require.NoError(t, err)
+	scheduler.UnLock(next)
 }
