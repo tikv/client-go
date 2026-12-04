@@ -2913,10 +2913,28 @@ func (c *RegionCache) OnRegionEpochNotMatch(bo *retry.Backoffer, ctx *RPCContext
 	}
 
 	var buckets *metapb.Buckets
+	// TiKV attaches neighbours of the requested region to the error as a guess at its split products. The guess
+	// is sized by the version gap, so after a merge it includes regions that did not change at all. The error
+	// carries no leader, and the leader set below is only a guess (the store that replied), so for a neighbour
+	// that the cache already holds, valid, at the same epoch, keep the cached entry and the leader it has learned.
+	var unchanged map[uint64]struct{}
+	now := time.Now().Unix()
 	c.mu.Lock()
 	cachedRegion, ok := c.mu.regions[ctx.Region]
 	if ok {
 		buckets = cachedRegion.getStore().buckets
+	}
+	for _, meta := range currentRegions {
+		if meta.GetId() == ctx.Region.id {
+			continue
+		}
+		verID := NewRegionVerID(meta.GetId(), meta.GetRegionEpoch().GetConfVer(), meta.GetRegionEpoch().GetVersion())
+		if r, ok := c.mu.regions[verID]; ok && !r.checkSyncFlags(needReloadOnAccess) && !r.isCacheTTLExpired(now) {
+			if unchanged == nil {
+				unchanged = make(map[uint64]struct{})
+			}
+			unchanged[meta.GetId()] = struct{}{}
+		}
 	}
 	c.mu.Unlock()
 
@@ -2924,6 +2942,9 @@ func (c *RegionCache) OnRegionEpochNotMatch(bo *retry.Backoffer, ctx *RPCContext
 	newRegions := make([]*Region, 0, len(currentRegions))
 	// If the region epoch is not ahead of TiKV's, replace region meta in region cache.
 	for _, meta := range currentRegions {
+		if _, ok := unchanged[meta.GetId()]; ok {
+			continue
+		}
 		// TODO(youjiali1995): new regions inherit old region's buckets now. Maybe we should make EpochNotMatch error
 		// carry buckets information. Can it bring much overhead?
 		region, err := newRegion(bo, c, &router.Region{Meta: meta, Buckets: buckets})

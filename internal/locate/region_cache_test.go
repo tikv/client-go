@@ -1327,6 +1327,111 @@ func (s *testRegionCacheSuite) TestReconnect() {
 	s.checkCache(1)
 }
 
+// epochNotMatchFixture splits the bootstrap region at "m" into A (left, led by store1) and B (right, led by
+// store2), and caches both.
+func (s *testRegionCacheSuite) epochNotMatchFixture() (regionA, regionB *Region) {
+	regionBID := s.cluster.AllocID()
+	newPeers := s.cluster.AllocIDs(2)
+	s.cluster.Split(s.region1, regionBID, []byte("m"), newPeers, newPeers[1])
+	regionA = s.getRegion([]byte("a"))
+	regionB = s.getRegion([]byte("x"))
+	s.Equal(s.region1, regionA.GetID())
+	s.Equal(regionBID, regionB.GetID())
+	s.Equal(s.store1, regionA.GetLeaderStoreID())
+	s.Equal(s.store2, regionB.GetLeaderStoreID())
+	return regionA, regionB
+}
+
+func (s *testRegionCacheSuite) cachedRegionByKey(key []byte) *Region {
+	r, expired := s.cache.searchCachedRegionByKey(key, false)
+	s.NotNil(r)
+	s.False(expired)
+	return r
+}
+
+// A neighbour that TiKV attaches to EpochNotMatch at the epoch the cache already holds must keep its cached leader.
+func (s *testRegionCacheSuite) TestEpochNotMatchKeepsUnchangedSiblingLeader() {
+	regionA, regionB := s.epochNotMatchFixture()
+
+	// B's version moved by a merge on its other side; store2 replies and attaches A, which did not change.
+	newB := proto.Clone(regionB.meta).(*metapb.Region)
+	newB.RegionEpoch.Version += 2
+	sameA := proto.Clone(regionA.meta).(*metapb.Region)
+	rpcCtx := &RPCContext{Region: regionB.VerID(), Store: s.cache.stores.getOrInsertDefault(s.store2)}
+	needRetry, err := s.cache.OnRegionEpochNotMatch(s.bo, rpcCtx, []*metapb.Region{newB, sameA})
+	s.Nil(err)
+	s.False(needRetry)
+
+	// A is the same cached entry, with the leader it had.
+	cachedA := s.cachedRegionByKey([]byte("a"))
+	s.True(cachedA == regionA)
+	s.Equal(s.store1, cachedA.GetLeaderStoreID())
+	// B is replaced, with the replying store as leader.
+	cachedB := s.cachedRegionByKey([]byte("x"))
+	s.Equal(newB.RegionEpoch.Version, cachedB.VerID().ver)
+	s.Equal(s.store2, cachedB.GetLeaderStoreID())
+	s.checkCache(2)
+}
+
+// Regions produced by a split are still inserted from the error, without asking PD.
+func (s *testRegionCacheSuite) TestEpochNotMatchStillInsertsSplitRegions() {
+	regionA, regionB := s.epochNotMatchFixture()
+
+	// B splits at "t" into C (left, new id) and B (right, same id).
+	newB := proto.Clone(regionB.meta).(*metapb.Region)
+	newB.RegionEpoch.Version++
+	newB.StartKey = []byte("t")
+	newC := proto.Clone(regionB.meta).(*metapb.Region)
+	newC.Id = s.cluster.AllocID()
+	newC.RegionEpoch.Version++
+	newC.EndKey = []byte("t")
+	rpcCtx := &RPCContext{Region: regionB.VerID(), Store: s.cache.stores.getOrInsertDefault(s.store2)}
+	_, err := s.cache.OnRegionEpochNotMatch(s.bo, rpcCtx, []*metapb.Region{newB, newC})
+	s.Nil(err)
+
+	cachedC := s.cachedRegionByKey([]byte("n"))
+	s.Equal(newC.Id, cachedC.GetID())
+	s.Equal(s.store2, cachedC.GetLeaderStoreID())
+	cachedB := s.cachedRegionByKey([]byte("x"))
+	s.Equal(regionB.GetID(), cachedB.GetID())
+	s.Equal(newB.RegionEpoch.Version, cachedB.VerID().ver)
+	s.Equal(s.store2, cachedB.GetLeaderStoreID())
+	s.True(s.cachedRegionByKey([]byte("a")) == regionA)
+	s.checkCache(3)
+}
+
+// A neighbour whose cached entry is unusable or older is still replaced from the error.
+func (s *testRegionCacheSuite) TestEpochNotMatchReplacesStaleSibling() {
+	for _, tc := range []string{"invalidated", "needReload", "olderEpoch"} {
+		s.Run(tc, func() {
+			s.TearDownTest()
+			s.SetupTest()
+			regionA, regionB := s.epochNotMatchFixture()
+
+			newB := proto.Clone(regionB.meta).(*metapb.Region)
+			newB.RegionEpoch.Version += 2
+			errA := proto.Clone(regionA.meta).(*metapb.Region)
+			switch tc {
+			case "invalidated":
+				regionA.invalidate(Other)
+			case "needReload":
+				regionA.setSyncFlags(needReloadOnAccess)
+			case "olderEpoch":
+				errA.RegionEpoch.Version++
+			}
+			rpcCtx := &RPCContext{Region: regionB.VerID(), Store: s.cache.stores.getOrInsertDefault(s.store2)}
+			_, err := s.cache.OnRegionEpochNotMatch(s.bo, rpcCtx, []*metapb.Region{newB, errA})
+			s.Nil(err)
+
+			cachedA := s.cachedRegionByKey([]byte("a"))
+			s.False(cachedA == regionA)
+			s.Equal(errA.RegionEpoch.Version, cachedA.VerID().ver)
+			s.Equal(s.store2, cachedA.GetLeaderStoreID())
+			s.checkCache(2)
+		})
+	}
+}
+
 func (s *testRegionCacheSuite) TestRegionEpochAheadOfTiKV() {
 	// Create a separated region cache to do this test.
 	pdCli := &CodecPDClient{mocktikv.NewPDClient(s.cluster), apicodec.NewCodecV1(apicodec.ModeTxn)}
