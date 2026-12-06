@@ -17,6 +17,7 @@ package art
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"sync/atomic"
@@ -64,6 +65,87 @@ type ART struct {
 	// It's used to invalidate snapshot iterators.
 	// invariant: no concurrent write/write or read/write access to it
 	SnapshotSeqNo int
+
+	// Inline conservative filter of written TiDB table prefixes ('t' + 8-byte big-endian encoded tableID).
+	// Updated on every value write (Set/Delete); cleared on Reset.
+	// writtenTableCount == 255 indicates overflow (> len(writtenTablePrefixes) distinct table IDs).
+	// hadRevert is set if any RevertToCheckpoint/Cleanup reverted writes since the last Reset.
+	writtenTablePrefixes [16]uint64
+	writtenTableCount    uint8
+	hadRevert            bool
+}
+
+const (
+	artWrittenTableOverflow = 255
+	artTableSignMask        = uint64(0x8000000000000000)
+)
+
+func (t *ART) recordWrittenTablePrefix(key []byte) {
+	if t.writtenTableCount == artWrittenTableOverflow || len(key) < 9 || key[0] != 't' {
+		return
+	}
+	encID := binary.BigEndian.Uint64(key[1:9])
+	n := int(t.writtenTableCount)
+	for i := 0; i < n; i++ {
+		if t.writtenTablePrefixes[i] == encID {
+			return
+		}
+	}
+	if n < len(t.writtenTablePrefixes) {
+		t.writtenTablePrefixes[n] = encID
+		t.writtenTableCount = uint8(n + 1)
+	} else {
+		t.writtenTableCount = artWrittenTableOverflow
+	}
+}
+
+// HasDirtyTablePrefix reports whether any table-prefixed ('t' + 8B) value has been written.
+// May return true conservatively after a staging rollback; never returns false if a table value exists.
+func (t *ART) HasDirtyTablePrefix() bool {
+	return t.len > 0 && t.writtenTableCount > 0
+}
+
+// MaybeHasTableID reports whether any value with prefix ('t' + codec.EncodeInt(tableID)) may exist.
+// May return true conservatively after a staging rollback; never returns false if such a value exists.
+func (t *ART) MaybeHasTableID(tableID int64) bool {
+	if t.len == 0 || t.writtenTableCount == 0 {
+		return false
+	}
+	if t.writtenTableCount == artWrittenTableOverflow {
+		return true
+	}
+	encID := uint64(tableID) ^ artTableSignMask
+	n := int(t.writtenTableCount)
+	for i := 0; i < n; i++ {
+		if t.writtenTablePrefixes[i] == encID {
+			return true
+		}
+	}
+	return false
+}
+
+// DirtyTableIDs appends the tracked written table IDs into dst and returns (dst, true).
+// If more than len(writtenTablePrefixes) distinct table IDs were written (overflow), it returns (nil, false).
+func (t *ART) DirtyTableIDs(dst []int64) ([]int64, bool) {
+	ids, ok, _ := t.DirtyTableIDsExact(dst)
+	return ids, ok
+}
+
+// DirtyTableIDsExact appends the tracked written table IDs into dst and returns (dst, complete, exact).
+// When exact is true, no staging rollback/revert has occurred since Reset, so every returned table ID
+// is guaranteed to still have live value/tombstone entries in the buffer.
+func (t *ART) DirtyTableIDsExact(dst []int64) ([]int64, bool, bool) {
+	if t.len == 0 || t.writtenTableCount == 0 {
+		return dst, true, true
+	}
+	if t.writtenTableCount == artWrittenTableOverflow {
+		return nil, false, false
+	}
+	n := int(t.writtenTableCount)
+	for i := 0; i < n; i++ {
+		dst = append(dst, int64(t.writtenTablePrefixes[i]^artTableSignMask))
+	}
+	return dst, true, !t.hadRevert && !t.vlogInvalid
 }
 
 func New() *ART {
@@ -138,6 +220,9 @@ func (t *ART) Set(key artKey, value []byte, ops ...kv.FlagsOp) error {
 	addr, leaf := t.traverse(key, true)
 	// 2. set the value and flags.
 	t.setValue(addr, leaf, value, ops)
+	if value != nil {
+		t.recordWrittenTablePrefix(key)
+	}
 	if uint64(t.Size()) > t.bufferSizeLimit {
 		return &tikverr.ErrTxnTooLarge{Size: t.Size()}
 	}
@@ -387,7 +472,10 @@ func (t *ART) setValue(addr arena.MemdbArenaAddr, l *artLeaf, value []byte, ops 
 		t.size += int(l.keyLen)
 	}
 	if value != nil {
-		flags = kv.ApplyFlagsOps(flags, append([]kv.FlagsOp{kv.DelNeedConstraintCheckInPrewrite}, ops...)...)
+		flags = kv.ApplyFlagsOps(flags, kv.DelNeedConstraintCheckInPrewrite)
+		if len(ops) > 0 {
+			flags = kv.ApplyFlagsOps(flags, ops...)
+		}
 	} else {
 		// an UpdateFlag operation, do not delete the NeedConstraintCheckInPrewrite flag.
 		flags = kv.ApplyFlagsOps(flags, ops...)
@@ -495,6 +583,7 @@ func (t *ART) RevertToCheckpoint(cp *arena.MemDBCheckpoint) {
 	t.allocator.vlogAllocator.RevertToCheckpoint(t, cp)
 	t.allocator.vlogAllocator.Truncate(cp)
 	t.allocator.vlogAllocator.OnMemChange()
+	t.hadRevert = true
 	t.WriteSeqNo++
 	if len(t.stages) == 0 || t.stages[0].LessThan(cp) {
 		t.SnapshotSeqNo++
@@ -552,6 +641,7 @@ func (t *ART) Cleanup(h int) {
 		if !curr.IsSamePosition(cp) {
 			t.allocator.vlogAllocator.RevertToCheckpoint(t, cp)
 			t.allocator.vlogAllocator.Truncate(cp)
+			t.hadRevert = true
 		}
 	}
 	t.stages = t.stages[:h-1]
@@ -566,9 +656,45 @@ func (t *ART) Reset() {
 	t.vlogInvalid = false
 	t.size = 0
 	t.len = 0
-	t.allocator.nodeAllocator.Reset()
+	const maxReusableFreeListCap = 1 << 10
+	na := &t.allocator.nodeAllocator
+	na.Reset()
+	na.blockedSnapshotCnt.Store(0)
+	na.isUnusedNodeFreeing.Store(false)
+	if cap(na.freeNode4) > maxReusableFreeListCap {
+		na.freeNode4 = make([]arena.MemdbArenaAddr, 0, 1<<4)
+	} else {
+		na.freeNode4 = na.freeNode4[:0]
+	}
+	if cap(na.freeNode16) > maxReusableFreeListCap {
+		na.freeNode16 = make([]arena.MemdbArenaAddr, 0, 1<<3)
+	} else {
+		na.freeNode16 = na.freeNode16[:0]
+	}
+	if cap(na.freeNode48) > maxReusableFreeListCap {
+		na.freeNode48 = make([]arena.MemdbArenaAddr, 0, 1<<2)
+	} else {
+		na.freeNode48 = na.freeNode48[:0]
+	}
+	if cap(na.unusedNode4) > maxReusableFreeListCap {
+		na.unusedNode4 = nil
+	} else {
+		na.unusedNode4 = na.unusedNode4[:0]
+	}
+	if cap(na.unusedNode16) > maxReusableFreeListCap {
+		na.unusedNode16 = nil
+	} else {
+		na.unusedNode16 = na.unusedNode16[:0]
+	}
+	if cap(na.unusedNode48) > maxReusableFreeListCap {
+		na.unusedNode48 = nil
+	} else {
+		na.unusedNode48 = na.unusedNode48[:0]
+	}
 	t.allocator.vlogAllocator.Reset()
 	t.lastTraversedNode.Store(arena.NullU64Addr)
+	t.writtenTableCount = 0
+	t.hadRevert = false
 	t.SnapshotSeqNo++
 	t.WriteSeqNo++
 }
