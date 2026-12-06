@@ -316,16 +316,23 @@ func fillDefaultRequestOrigin(ctx *kvrpcpb.Context) {
 	}
 }
 
+// InitRequest initializes a caller-allocated Request with default context
+// fields matching NewRequest.
+func InitRequest(dst *Request, typ CmdType, pointer interface{}, ctx kvrpcpb.Context) {
+	fillDefaultRequestOrigin(&ctx)
+	*dst = Request{
+		Type:    typ,
+		Req:     pointer,
+		Context: ctx,
+	}
+}
+
 // NewRequest returns new kv rpc request.
 func NewRequest(typ CmdType, pointer interface{}, ctxs ...kvrpcpb.Context) *Request {
 	if len(ctxs) > 0 {
-		ctx := ctxs[0]
-		fillDefaultRequestOrigin(&ctx)
-		return &Request{
-			Type:    typ,
-			Req:     pointer,
-			Context: ctx,
-		}
+		req := &Request{}
+		InitRequest(req, typ, pointer, ctxs[0])
+		return req
 	}
 	return &Request{
 		Type: typ,

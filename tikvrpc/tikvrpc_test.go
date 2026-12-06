@@ -48,6 +48,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/tikvpb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/util"
 	"google.golang.org/grpc/metadata"
 )
@@ -380,4 +381,54 @@ func TestCopStreamResponseRecvBypass(t *testing.T) {
 		require.Equal(t, uint64(3), resp.Response.GetExecDetailsV2().GetRuV2().GetStorageProcessedKeysBatchGet())
 		require.Nil(t, ruDetails.DrainRUV2())
 	})
+}
+
+func TestInitRequest(t *testing.T) {
+	previousOrigin := GetDefaultRequestOrigin()
+	SetDefaultRequestOrigin(kvrpcpb.RequestOrigin_RequestOriginTiDB)
+	t.Cleanup(func() {
+		SetDefaultRequestOrigin(previousOrigin)
+	})
+
+	req := &Request{
+		Type:             CmdGet,
+		Req:              &kvrpcpb.GetRequest{},
+		StoreTp:          TiFlash,
+		ReplicaReadType:  kv.ReplicaReadFollower,
+		ReadReplicaScope: "zone-a",
+		rev:              42,
+		Context: kvrpcpb.Context{
+			RegionId:               99,
+			ReplicaRead:            true,
+			MaxExecutionDurationMs: 1234,
+			RequestOrigin:          kvrpcpb.RequestOrigin_RequestOriginBR,
+		},
+	}
+
+	// Initializing with unknown origin must replace prior fields (including metadata and rev)
+	// and apply the process-wide default request origin.
+	pessReq := &kvrpcpb.PessimisticLockRequest{}
+	InitRequest(req, CmdPessimisticLock, pessReq, kvrpcpb.Context{RegionId: 7})
+	require.Equal(t, CmdPessimisticLock, req.Type)
+	require.Same(t, pessReq, req.Req)
+	require.Equal(t, EndpointType(0), req.StoreTp)
+	require.False(t, req.ReplicaRead)
+	require.Equal(t, kv.ReplicaReadType(0), req.ReplicaReadType)
+	require.Zero(t, req.MaxExecutionDurationMs)
+	require.Empty(t, req.ReadReplicaScope)
+	require.Zero(t, req.rev)
+	require.Equal(t, uint64(7), req.Context.RegionId)
+	require.Equal(t, kvrpcpb.RequestOrigin_RequestOriginTiDB, req.GetRequestOrigin())
+
+	// Explicit origin must be preserved while prior fields are still cleared.
+	req.StoreTp = TiKV
+	req.rev = 9
+	InitRequest(req, CmdPessimisticLock, pessReq, kvrpcpb.Context{
+		RegionId:      8,
+		RequestOrigin: kvrpcpb.RequestOrigin_RequestOriginBR,
+	})
+	require.Equal(t, EndpointType(0), req.StoreTp)
+	require.Zero(t, req.rev)
+	require.Equal(t, uint64(8), req.Context.RegionId)
+	require.Equal(t, kvrpcpb.RequestOrigin_RequestOriginBR, req.GetRequestOrigin())
 }

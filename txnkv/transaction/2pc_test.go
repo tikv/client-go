@@ -37,6 +37,7 @@ package transaction
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,8 +45,11 @@ import (
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/config"
 	"github.com/tikv/client-go/v2/config/retry"
+	"github.com/tikv/client-go/v2/internal/locate"
 	"github.com/tikv/client-go/v2/kv"
+	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikvrpc"
 )
 
@@ -279,4 +283,113 @@ func TestMutationsHasDataInRange(t *testing.T) {
 			assert.Equal(iToKey(c.firstDataKey), firstDataKey)
 		}
 	}
+}
+
+type tsoTestStore struct {
+	kvstore
+	tsoCalls atomic.Int32
+	nowTS    func() uint64
+}
+
+func (s *tsoTestStore) GetTimestampWithRetry(_ *retry.Backoffer, _ string) (uint64, error) {
+	s.tsoCalls.Add(1)
+	return s.nowTS(), nil
+}
+
+func (s *tsoTestStore) SendReq(_ *retry.Backoffer, _ *tikvrpc.Request, _ locate.RegionVerID, _ time.Duration) (*tikvrpc.Response, error) {
+	return &tikvrpc.Response{Resp: &kvrpcpb.TxnHeartBeatResponse{LockTtl: 100}}, nil
+}
+
+func TestTTLManagerKeepAliveAfterLockCtxReset(t *testing.T) {
+	origManagedTTL := atomic.SwapUint64(&ManagedLockTTL, 20)
+	t.Cleanup(func() {
+		atomic.StoreUint64(&ManagedLockTTL, origManagedTTL)
+	})
+
+	t.Run("kill delivery uses original Killed pointer after LockCtx.Reset", func(t *testing.T) {
+		now := time.Now().UnixMilli()
+		txn := newTestTxn(t, oracle.ComposeTS(now, 0))
+		store := &tsoTestStore{
+			kvstore: txn.KVTxn.store,
+			nowTS:   func() uint64 { return oracle.ComposeTS(now, 1) },
+		}
+		txn.KVTxn.store = store
+		txn.SetPessimistic(true)
+		require.NoError(t, txn.Set([]byte("k1"), []byte("v1")))
+		committer, err := newTwoPhaseCommitter(txn.KVTxn, 0)
+		require.NoError(t, err)
+		require.NoError(t, committer.initKeysAndMutations(context.Background()))
+
+		var origKilled, origLockExpired, newKilled, newLockExpired uint32
+		lockCtx := kv.NewLockCtx(10, 100, time.Now())
+		lockCtx.Killed = &origKilled
+		lockCtx.LockExpired = &origLockExpired
+
+		var tm ttlManager
+		tm.run(committer, lockCtx, false)
+		t.Cleanup(tm.close)
+
+		// Reset and rebind LockCtx to a new killed flag already set to 1.
+		// keepAlive must not race on LockCtx and must not be stopped by newKilled.
+		atomic.StoreUint32(&newKilled, 1)
+		lockCtx.Reset(20, 200, time.Now())
+		lockCtx.Killed = &newKilled
+		lockCtx.LockExpired = &newLockExpired
+
+		// Verify keepAlive still ticks despite newKilled == 1.
+		require.Eventually(t, func() bool {
+			return store.tsoCalls.Load() >= 2
+		}, 2*time.Second, 5*time.Millisecond)
+
+		// Signaling origKilled stops keepAlive.
+		atomic.StoreUint32(&origKilled, 1)
+		time.Sleep(40 * time.Millisecond)
+		callsAfterKill := store.tsoCalls.Load()
+		time.Sleep(40 * time.Millisecond)
+		require.Equal(t, callsAfterKill, store.tsoCalls.Load())
+		require.Zero(t, atomic.LoadUint32(&origLockExpired))
+		require.Zero(t, atomic.LoadUint32(&newLockExpired))
+	})
+
+	t.Run("pessimistic lock expiry updates original LockExpired pointer after LockCtx.Reset", func(t *testing.T) {
+		origCfg := config.GetGlobalConfig()
+		newCfg := *origCfg
+		newCfg.MaxTxnTTL = 1
+		config.StoreGlobalConfig(&newCfg)
+		t.Cleanup(func() {
+			config.StoreGlobalConfig(origCfg)
+		})
+
+		// Use an old startTS so uptime > MaxTxnTTL on the first keepAlive tick.
+		txn := newTestTxn(t, oracle.ComposeTS(1, 0))
+		store := &tsoTestStore{
+			kvstore: txn.KVTxn.store,
+			nowTS:   func() uint64 { return oracle.ComposeTS(1000, 0) },
+		}
+		txn.KVTxn.store = store
+		txn.SetPessimistic(true)
+		require.NoError(t, txn.Set([]byte("k1"), []byte("v1")))
+		committer, err := newTwoPhaseCommitter(txn.KVTxn, 0)
+		require.NoError(t, err)
+		require.NoError(t, committer.initKeysAndMutations(context.Background()))
+
+		var origKilled, origLockExpired, newKilled, newLockExpired uint32
+		lockCtx := kv.NewLockCtx(10, 100, time.Now())
+		lockCtx.Killed = &origKilled
+		lockCtx.LockExpired = &origLockExpired
+
+		var tm ttlManager
+		tm.run(committer, lockCtx, false)
+		t.Cleanup(tm.close)
+
+		// Reset and rebind LockCtx immediately after run().
+		lockCtx.Reset(20, 200, time.Now())
+		lockCtx.Killed = &newKilled
+		lockCtx.LockExpired = &newLockExpired
+
+		require.Eventually(t, func() bool {
+			return atomic.LoadUint32(&origLockExpired) == 1
+		}, 2*time.Second, 5*time.Millisecond)
+		require.Zero(t, atomic.LoadUint32(&newLockExpired))
+	})
 }
