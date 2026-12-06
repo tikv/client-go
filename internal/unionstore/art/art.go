@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"runtime"
 	"sync/atomic"
 
 	tikverr "github.com/tikv/client-go/v2/error"
@@ -659,8 +660,12 @@ func (t *ART) Reset() {
 	const maxReusableFreeListCap = 1 << 10
 	na := &t.allocator.nodeAllocator
 	na.Reset()
-	na.blockedSnapshotCnt.Store(0)
-	na.isUnusedNodeFreeing.Store(false)
+	// Preserve blockedSnapshotCnt so iterators opened before Reset keep balanced
+	// accounting when they later close, while synchronizing free/unused slice
+	// clearing against any concurrent snapshotDec().
+	for !na.isUnusedNodeFreeing.CompareAndSwap(false, true) {
+		runtime.Gosched()
+	}
 	if cap(na.freeNode4) > maxReusableFreeListCap {
 		na.freeNode4 = make([]arena.MemdbArenaAddr, 0, 1<<4)
 	} else {
@@ -691,6 +696,7 @@ func (t *ART) Reset() {
 	} else {
 		na.unusedNode48 = na.unusedNode48[:0]
 	}
+	na.isUnusedNodeFreeing.Store(false)
 	t.allocator.vlogAllocator.Reset()
 	t.lastTraversedNode.Store(arena.NullU64Addr)
 	t.writtenTableCount = 0

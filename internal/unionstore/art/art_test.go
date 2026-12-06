@@ -328,8 +328,7 @@ func TestARTDirtyTableTrackingAndReset(t *testing.T) {
 	require.False(t, ok)
 	require.False(t, exact)
 
-	// Populate node expansions (node4->16->48->256) and simulate leaked snapshot counter, then Reset.
-	tree.allocator.nodeAllocator.blockedSnapshotCnt.Store(1)
+	// Populate node expansions (node4->16->48->256), then Reset.
 	for i := 0; i < 300; i++ {
 		tree.Set([]byte{'k', byte(i >> 8), byte(i)}, []byte("val"))
 	}
@@ -351,4 +350,56 @@ func TestARTDirtyTableTrackingAndReset(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []byte{byte(i)}, v)
 	}
+}
+
+func TestARTResetPreservesLiveSnapshotCount(t *testing.T) {
+	t.Run("open A, Reset, open B, close A, close B", func(t *testing.T) {
+		tree := New()
+		for i := 0; i < 32; i++ {
+			tree.Set([]byte{'a', byte(i)}, []byte("v1"))
+		}
+		iterA := tree.GetSnapshot().NewSnapshotIterator(nil, nil, false)
+		require.EqualValues(t, 1, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+
+		tree.Reset()
+		require.EqualValues(t, 1, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+		require.Empty(t, tree.allocator.nodeAllocator.freeNode4)
+		require.Empty(t, tree.allocator.nodeAllocator.unusedNode4)
+
+		iterB := tree.GetSnapshot().NewSnapshotIterator(nil, nil, false)
+		require.EqualValues(t, 2, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+
+		// Trigger node4 -> node16 -> node48 expansion while iterB is open;
+		// replaced nodes must go to unused lists rather than free lists.
+		for i := 0; i < 32; i++ {
+			tree.Set([]byte{'b', byte(i)}, []byte("v2"))
+		}
+		require.NotEmpty(t, tree.allocator.nodeAllocator.unusedNode4)
+		require.Empty(t, tree.allocator.nodeAllocator.freeNode4)
+
+		// Closing iterA while iterB is still open must NOT release unused nodes.
+		iterA.Close()
+		require.EqualValues(t, 1, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+		require.NotEmpty(t, tree.allocator.nodeAllocator.unusedNode4)
+		require.Empty(t, tree.allocator.nodeAllocator.freeNode4)
+
+		// Closing iterB drops count to 0 and moves unused nodes to free lists.
+		iterB.Close()
+		require.EqualValues(t, 0, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+		require.Empty(t, tree.allocator.nodeAllocator.unusedNode4)
+		require.NotEmpty(t, tree.allocator.nodeAllocator.freeNode4)
+	})
+
+	t.Run("open A, Reset, close A does not underflow", func(t *testing.T) {
+		tree := New()
+		tree.Set([]byte("k1"), []byte("v1"))
+		iterA := tree.GetSnapshot().NewSnapshotIterator(nil, nil, false)
+		require.EqualValues(t, 1, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+
+		tree.Reset()
+		require.EqualValues(t, 1, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+
+		iterA.Close()
+		require.EqualValues(t, 0, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+	})
 }
