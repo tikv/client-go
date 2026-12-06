@@ -1307,3 +1307,23 @@ func TestRUDetailsTiKVRUV2CompatibilityIsNoop(t *testing.T) {
 	rd.AddTiKVRUV2(42)
 	assert.Zero(t, rd.TiKVRUV2())
 }
+
+func TestRUDetailsZeroValueAndNewTiKVExecDetails(t *testing.T) {
+	var rd RUDetails
+	rd.Update(&rmpb.Consumption{RRU: 2.0, WRU: 3.0}, 5*time.Millisecond)
+	assert.InDelta(t, 2.0, rd.RRU(), 1e-9)
+	assert.InDelta(t, 3.0, rd.WRU(), 1e-9)
+	assert.Equal(t, 5*time.Millisecond, rd.RUWaitDuration())
+	cl := rd.Clone()
+	assert.InDelta(t, 2.0, cl.RRU(), 1e-9)
+	assert.InDelta(t, 3.0, cl.WRU(), 1e-9)
+
+	assert.Equal(t, TiKVExecDetails{}, NewTiKVExecDetails(nil))
+	ed := NewTiKVExecDetails(&kvrpcpb.ExecDetailsV2{
+		ScanDetailV2: &kvrpcpb.ScanDetailV2{TotalVersions: 7},
+	})
+	assert.NotNil(t, ed.TimeDetail)
+	assert.NotNil(t, ed.ScanDetail)
+	assert.NotNil(t, ed.WriteDetail)
+	assert.EqualValues(t, 7, ed.ScanDetail.TotalKeys)
+}

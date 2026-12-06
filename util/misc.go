@@ -101,6 +101,9 @@ var SessionID = sessionIDCtxKey{}
 
 // SetSessionID sets session id into context
 func SetSessionID(ctx context.Context, sessionID uint64) context.Context {
+	if existing, ok := ctx.Value(SessionID).(uint64); ok && existing == sessionID {
+		return ctx
+	}
 	return context.WithValue(ctx, SessionID, sessionID)
 }
 
