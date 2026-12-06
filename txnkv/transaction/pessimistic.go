@@ -145,34 +145,39 @@ type diagnosticContext struct {
 	reqDuration          time.Duration
 }
 
+type pessLockSingleReqBundle struct {
+	req     tikvrpc.Request
+	pessReq kvrpcpb.PessimisticLockRequest
+	mut     kvrpcpb.Mutation
+	muts    [1]*kvrpcpb.Mutation
+	rcCtx   kvrpcpb.ResourceControlContext
+}
+
 func (action actionPessimisticLock) handleSingleBatch(
 	c *twoPhaseCommitter, bo *retry.Backoffer, batch batchMutations,
 ) error {
-	convertMutationsToPb := func(committerMutations CommitterMutations) []*kvrpcpb.Mutation {
-		mutations := make([]*kvrpcpb.Mutation, committerMutations.Len())
+	m := batch.mutations
+	var (
+		mutations []*kvrpcpb.Mutation
+		req       *tikvrpc.Request
+	)
+	if m.Len() == 1 {
+		b := &pessLockSingleReqBundle{}
 		op := kvrpcpb.Op_PessimisticLock
 		if action.InShareMode {
 			op = kvrpcpb.Op_SharedPessimisticLock
 		}
+		key := m.GetKey(0)
+		b.mut.Op = op
+		b.mut.Key = key
 		c.txn.GetMemBuffer().RLock()
-		for i := 0; i < committerMutations.Len(); i++ {
-			mut := &kvrpcpb.Mutation{
-				Op:  op,
-				Key: committerMutations.GetKey(i),
-			}
-			if c.txn.us.HasPresumeKeyNotExists(committerMutations.GetKey(i)) {
-				mut.Assertion = kvrpcpb.Assertion_NotExist
-			}
-			mutations[i] = mut
+		if c.txn.us.HasPresumeKeyNotExists(key) {
+			b.mut.Assertion = kvrpcpb.Assertion_NotExist
 		}
 		c.txn.GetMemBuffer().RUnlock()
-		return mutations
-	}
-
-	m := batch.mutations
-	mutations := convertMutationsToPb(m)
-	req := tikvrpc.NewRequest(
-		tikvrpc.CmdPessimisticLock, &kvrpcpb.PessimisticLockRequest{
+		b.muts[0] = &b.mut
+		mutations = b.muts[:]
+		b.pessReq = kvrpcpb.PessimisticLockRequest{
 			Mutations:        mutations,
 			PrimaryLock:      c.primary(),
 			StartVersion:     c.startTS,
@@ -184,17 +189,60 @@ func (action actionPessimisticLock) handleSingleBatch(
 			MinCommitTs:      c.forUpdateTS + 1,
 			WakeUpMode:       action.wakeUpMode,
 			LockOnlyIfExists: action.LockOnlyIfExists,
-		}, kvrpcpb.Context{
+		}
+		b.rcCtx.ResourceGroupName = c.resourceGroupName
+		tikvrpc.InitRequest(&b.req, tikvrpc.CmdPessimisticLock, &b.pessReq, kvrpcpb.Context{
 			Priority:               c.priority,
 			SyncLog:                c.syncLog,
 			ResourceGroupTag:       action.ResourceGroupTag,
 			MaxExecutionDurationMs: uint64(client.MaxWriteExecutionTime.Milliseconds()),
 			RequestSource:          c.txn.GetRequestSource(),
-			ResourceControlContext: &kvrpcpb.ResourceControlContext{
-				ResourceGroupName: c.resourceGroupName,
+			ResourceControlContext: &b.rcCtx,
+		})
+		req = &b.req
+	} else {
+		mutations = make([]*kvrpcpb.Mutation, m.Len())
+		op := kvrpcpb.Op_PessimisticLock
+		if action.InShareMode {
+			op = kvrpcpb.Op_SharedPessimisticLock
+		}
+		c.txn.GetMemBuffer().RLock()
+		for i := 0; i < m.Len(); i++ {
+			mut := &kvrpcpb.Mutation{
+				Op:  op,
+				Key: m.GetKey(i),
+			}
+			if c.txn.us.HasPresumeKeyNotExists(m.GetKey(i)) {
+				mut.Assertion = kvrpcpb.Assertion_NotExist
+			}
+			mutations[i] = mut
+		}
+		c.txn.GetMemBuffer().RUnlock()
+		req = tikvrpc.NewRequest(
+			tikvrpc.CmdPessimisticLock, &kvrpcpb.PessimisticLockRequest{
+				Mutations:        mutations,
+				PrimaryLock:      c.primary(),
+				StartVersion:     c.startTS,
+				ForUpdateTs:      c.forUpdateTS,
+				IsFirstLock:      c.isFirstLock,
+				WaitTimeout:      action.LockWaitTime(),
+				ReturnValues:     action.ReturnValues,
+				CheckExistence:   action.CheckExistence,
+				MinCommitTs:      c.forUpdateTS + 1,
+				WakeUpMode:       action.wakeUpMode,
+				LockOnlyIfExists: action.LockOnlyIfExists,
+			}, kvrpcpb.Context{
+				Priority:               c.priority,
+				SyncLog:                c.syncLog,
+				ResourceGroupTag:       action.ResourceGroupTag,
+				MaxExecutionDurationMs: uint64(client.MaxWriteExecutionTime.Milliseconds()),
+				RequestSource:          c.txn.GetRequestSource(),
+				ResourceControlContext: &kvrpcpb.ResourceControlContext{
+					ResourceGroupName: c.resourceGroupName,
+				},
 			},
-		},
-	)
+		)
+	}
 	if action.ResourceGroupTag == nil && action.ResourceGroupTagger != nil {
 		req.ResourceGroupTag = action.ResourceGroupTagger(req.Req.(*kvrpcpb.PessimisticLockRequest))
 	}
