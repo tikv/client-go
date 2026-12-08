@@ -58,8 +58,10 @@ func TestProgressLogWhileWaitingForWorkers(t *testing.T) {
 	go func() { done <- runner.RunOnRange(ctx, nil, nil) }()
 
 	<-started
+	// The dispatch loop may have logged before the task was pushed; count only logs while waiting.
+	before := logs.FilterMessage("range task in progress").Len()
 	require.Eventually(t, func() bool {
-		return logs.FilterMessage("range task in progress").Len() > 0
+		return logs.FilterMessage("range task in progress").Len() > before
 	}, 2*time.Second, 5*time.Millisecond, "no progress log while waiting for workers")
 
 	close(release)
