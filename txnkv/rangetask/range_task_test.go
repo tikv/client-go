@@ -16,6 +16,7 @@ package rangetask_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -55,16 +56,36 @@ func TestProgressLogWhileWaitingForWorkers(t *testing.T) {
 	runner.SetStatLogInterval(10 * time.Millisecond)
 
 	done := make(chan error, 1)
-	go func() { done <- runner.RunOnRange(ctx, nil, nil) }()
+	finished := make(chan struct{})
+	go func() {
+		done <- runner.RunOnRange(ctx, nil, nil)
+		close(finished)
+	}()
+	var releaseOnce sync.Once
+	releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
+	// Unblock the worker if an assertion fails, and let RunOnRange return before the store closes.
+	defer func() {
+		releaseWorker()
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+		}
+	}()
 
-	<-started
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("RunOnRange returned before the handler started: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not start")
+	}
 	// The dispatch loop may have logged before the task was pushed; count only logs while waiting.
 	before := logs.FilterMessage("range task in progress").Len()
 	require.Eventually(t, func() bool {
 		return logs.FilterMessage("range task in progress").Len() > before
 	}, 2*time.Second, 5*time.Millisecond, "no progress log while waiting for workers")
 
-	close(release)
+	releaseWorker()
 	select {
 	case err := <-done:
 		require.NoError(t, err)
