@@ -373,7 +373,7 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 			case *tikvrpc.CopStreamResponse, *tikvrpc.BatchCopStreamResponse:
 				// Stream responses are handled in Recv().
 			default:
-				collectRUV2FromExecDetails(ctx, resp.GetExecDetailsV2())
+				collectRUV2FromResponse(ctx, resp)
 			}
 		}
 
@@ -440,13 +440,21 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	return wrapErrConn(tikvrpc.CallRPC(ctx1, client, req))
 }
 
-func collectRUV2FromExecDetails(ctx context.Context, details *kvrpcpb.ExecDetailsV2) {
-	if ctx == nil || details == nil {
+func collectRUV2FromResponse(ctx context.Context, resp *tikvrpc.Response) {
+	if ctx == nil || resp == nil {
 		return
 	}
 	ruDetails, _ := ctx.Value(util.RUDetailsCtxKey).(*util.RUDetails)
-	if ruDetails != nil {
-		ruDetails.AddRUV2(details.RuV2)
+	if ruDetails == nil {
+		return
+	}
+	ruDetails.AddRUV2(resp.GetExecDetailsV2().GetRuV2())
+	if cop, ok := resp.Resp.(*coprocessor.Response); ok {
+		// StoreBatchCopr tasks can report their response bytes separately.
+		// When TiKV accounts merged data at the top level, children report no bytes.
+		for _, task := range cop.GetBatchResponses() {
+			ruDetails.AddRUV2(task.GetExecDetailsV2().GetRuV2())
+		}
 	}
 }
 
