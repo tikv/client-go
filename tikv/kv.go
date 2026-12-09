@@ -488,6 +488,7 @@ func (s *KVStore) Begin(opts ...TxnOption) (txn *transaction.KVTxn, err error) {
 
 // BeginWithContext begins a transaction, using ctx to acquire its initial timestamp.
 // The context is not retained by the transaction and does not affect subsequent operations.
+// WithStartTS skips timestamp acquisition and does not check ctx for cancellation.
 func (s *KVStore) BeginWithContext(ctx context.Context, opts ...TxnOption) (txn *transaction.KVTxn, err error) {
 	options := &transaction.TxnOptions{}
 	// Inject the options
