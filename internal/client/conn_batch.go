@@ -280,33 +280,30 @@ func (a *batchConn) getClientAndSend() {
 	}
 
 	// Choose a connection by round-robbin.
-	var cli *batchCommandsClient
+	var (
+		cli    *batchCommandsClient
+		target string
+	)
+	reasons := make([]string, 0)
 	hasHighPriorityTask := a.reqBuilder.hasHighPriorityTask()
 	for i := 0; i < len(a.batchCommandsClients); i++ {
 		a.index = (a.index + 1) % uint32(len(a.batchCommandsClients))
+		target = a.batchCommandsClients[a.index].target
 		// The lock protects the batchCommandsClient from been closed while it's in use.
 		c := a.batchCommandsClients[a.index]
 		if hasHighPriorityTask || c.available() > 0 {
 			if c.tryLockForSend() {
 				cli = c
 				break
+			} else {
+				reasons = append(reasons, SendFailedReasonTryLockForSendFail)
 			}
+		} else {
+			reasons = append(reasons, SendFailedReasonNoAvailableLimit)
 		}
 	}
 	if cli == nil {
-		// Recompute per-connection failure reasons lazily here rather than
-		// building a reasons slice inside the hot round-robin selection loop.
 		hack.Cold(func() {
-			var target string
-			reasons := make([]string, 0, len(a.batchCommandsClients))
-			for _, c := range a.batchCommandsClients {
-				target = c.target
-				if hasHighPriorityTask || c.available() > 0 {
-					reasons = append(reasons, SendFailedReasonTryLockForSendFail)
-				} else {
-					reasons = append(reasons, SendFailedReasonNoAvailableLimit)
-				}
-			}
 			logutil.BgLogger().Info("no available connections", zap.String("target", target), zap.Any("reasons", reasons))
 			metrics.TiKVNoAvailableConnectionCounter.Inc()
 			if config.GetGlobalConfig().TiKVClient.MaxConcurrencyRequestLimit == config.DefMaxConcurrencyRequestLimit {
