@@ -655,6 +655,8 @@ func TestTxnFileActionsApplyResourceGroupTagger(t *testing.T) {
 			committer, bo, batch := newTxnFileCommitTestBatch(t, func(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
 				require.Equal(t, tt.requestType, req.Type)
 				require.Equal(t, []byte("dynamic-tag"), req.ResourceGroupTag)
+				require.Equal(t, "txn-file-test", req.ResourceControlContext.GetResourceGroupName())
+				require.EqualValues(t, 1, req.ResourceControlContext.GetOverridePriority())
 				switch req.Type {
 				case tikvrpc.CmdPrewrite:
 					prewrite := req.Prewrite()
@@ -670,7 +672,9 @@ func TestTxnFileActionsApplyResourceGroupTagger(t *testing.T) {
 				}
 				return tt.newResponse(), nil
 			})
-			committer.resourceGroupName = "txn-file-test"
+			committer.resourceGroupName = "original-group"
+			committer.txnFileCtx.admittedGroup = "txn-file-test"
+			committer.txn.resourceContext = func() (string, uint64) { return "later-group", 1 }
 			committer.resourceGroupTagger = func(req *tikvrpc.Request) {
 				taggerCalls++
 				require.Equal(t, tt.requestType, req.Type)
@@ -698,6 +702,29 @@ func TestTxnFileActionsApplyResourceGroupTagger(t *testing.T) {
 			require.Equal(t, 1, taggerCalls)
 		})
 	}
+}
+
+func TestTxnFileResourceControlContext(t *testing.T) {
+	var priority uint64
+	calls := 0
+	committer := &twoPhaseCommitter{txn: &KVTxn{
+		resourceContext: func() (string, uint64) {
+			calls++
+			return "later-group", priority
+		},
+	}}
+	rc := committer.txnFileResourceControlContext()
+	require.Empty(t, rc.ResourceGroupName)
+	require.Zero(t, rc.OverridePriority)
+	require.Zero(t, calls)
+
+	committer.txnFileCtx.admittedGroup = "admitted-group"
+	require.Zero(t, committer.txnFileResourceControlContext().OverridePriority)
+	priority = 1
+	rc = committer.txnFileResourceControlContext()
+	require.Equal(t, "admitted-group", rc.ResourceGroupName)
+	require.Equal(t, priority, rc.OverridePriority)
+	require.Equal(t, 2, calls)
 }
 
 func TestTxnFileActionsPreserveStaticResourceGroupTag(t *testing.T) {
@@ -1007,22 +1034,26 @@ func TestTxnFileCommitPrimaryRPCErrorIsNormalized(t *testing.T) {
 type txnFileResponseErrorInterceptor struct {
 	calculator    resourceControlClient.KVCalculator
 	charges       []float64
+	requestGroups []string
+	responseGroup string
 	responseCalls int
 }
 
 func (i *txnFileResponseErrorInterceptor) OnRequestWait(
-	_ context.Context, _ string, info resourceControlClient.RequestInfo,
+	_ context.Context, group string, info resourceControlClient.RequestInfo,
 ) (*rmpb.Consumption, *rmpb.Consumption, time.Duration, uint32, error) {
 	var charge rmpb.Consumption
 	i.calculator.BeforeKVRequest(&charge, info)
 	i.charges = append(i.charges, charge.WRU)
+	i.requestGroups = append(i.requestGroups, group)
 	return &charge, &rmpb.Consumption{}, 0, 0, nil
 }
 
 func (i *txnFileResponseErrorInterceptor) OnResponse(
-	string, resourceControlClient.RequestInfo, resourceControlClient.ResponseInfo,
+	group string, _ resourceControlClient.RequestInfo, _ resourceControlClient.ResponseInfo,
 ) (*rmpb.Consumption, error) {
 	i.responseCalls++
+	i.responseGroup = group
 	return nil, errors.New("post-commit accounting failed")
 }
 
@@ -1128,8 +1159,11 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 
 	store.client = client.NewInterceptedClient(store.client)
 	var estimate float64
+	group := "txn-file-test"
+	txn.resourceContext = func() (string, uint64) { return group, 0 }
 	txn.SetCommitAdmission(true, func(cost CommitCost) error {
 		estimate = cost.EstimatedWRU(prices)
+		group = "admitted-group"
 		return nil
 	})
 	err = txn.Commit(context.Background())
@@ -1137,6 +1171,8 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 	require.NoError(t, err)
 	// Discounted file payload, prewrite primary key, and commit sample key.
 	require.Equal(t, []float64{2, 2, 2}, interceptor.charges)
+	require.Equal(t, []string{"admitted-group", "admitted-group", "admitted-group"}, interceptor.requestGroups)
+	require.Equal(t, "admitted-group", interceptor.responseGroup)
 	require.Equal(t, interceptor.charges[0], estimate, "admission estimates the file precharge")
 	expectedChunk := binary.LittleEndian.AppendUint16(nil, uint16(len("k")))
 	expectedChunk = append(expectedChunk, "k"...)

@@ -186,8 +186,7 @@ func (s *Scanner) startTS() uint64 {
 }
 
 func (s *Scanner) resolveCurrentLock(bo *retry.Backoffer, current *kvrpcpb.KvPair) error {
-	ctx := context.Background()
-	val, err := s.snapshot.get(ctx, bo, current.Key, kv.GetOptions{})
+	val, err := s.snapshot.get(bo.GetCtx(), bo, current.Key, kv.GetOptions{})
 	if err != nil {
 		return err
 	}
@@ -247,23 +246,21 @@ func (s *Scanner) getData(bo *retry.Backoffer) error {
 		}
 		s.snapshot.mu.RLock()
 		req := tikvrpc.NewReplicaReadRequest(tikvrpc.CmdScan, sreq, s.snapshot.mu.replicaRead, &s.snapshot.replicaReadSeed, kvrpcpb.Context{
-			Priority:               s.snapshot.priority.ToPB(),
-			NotFillCache:           s.snapshot.notFillCache,
-			TaskId:                 s.snapshot.mu.taskID,
-			ResourceGroupTag:       s.snapshot.mu.resourceGroupTag,
-			IsolationLevel:         s.snapshot.isolationLevel.ToPB(),
-			ResourceControlContext: s.snapshot.mu.resourceContext.Context(s.snapshot.mu.resourceGroupName),
-			BusyThresholdMs:        uint32(s.snapshot.mu.busyThreshold.Milliseconds()),
+			Priority:         s.snapshot.priority.ToPB(),
+			NotFillCache:     s.snapshot.notFillCache,
+			TaskId:           s.snapshot.mu.taskID,
+			ResourceGroupTag: s.snapshot.mu.resourceGroupTag,
+			IsolationLevel:   s.snapshot.isolationLevel.ToPB(),
+			BusyThresholdMs:  uint32(s.snapshot.mu.busyThreshold.Milliseconds()),
 		})
 		if readType != "" {
 			req.ReadType = readType
 			req.IsRetryRequest = true
 		}
 		req.InputRequestSource = s.snapshot.GetRequestSource()
-		if s.snapshot.mu.resourceGroupTag == nil && s.snapshot.mu.resourceGroupTagger != nil {
-			s.snapshot.mu.resourceGroupTagger(req)
-		}
+		resourceControl := s.snapshot.resourceControlLocked()
 		s.snapshot.mu.RUnlock()
+		resourceControl.apply(req)
 		resp, _, err := sender.SendReq(bo, req, loc.Region, client.ReadTimeoutMedium)
 		if err != nil {
 			return err

@@ -35,13 +35,13 @@ type CommitCost struct {
 
 // EstimatedWRU applies the PD write model without reserving tokens or modifying consumption.
 func (cost CommitCost) EstimatedWRU(cfg *controller.RUConfig) float64 {
-	if cfg == nil || cost.WeightedWriteRequests == 0 {
+	if cfg == nil || cost.WeightedWriteRequests <= 0 {
 		return 0
 	}
 	calc := controller.KVCalculator{RUConfig: cfg}
 	var base, total rmpb.Consumption
 	calc.BeforeKVRequest(&base, resourcecontrol.NewRequestInfo(0, 0, 1, false))
-	calc.BeforeKVRequest(&total, resourcecontrol.NewRequestInfo(int64(cost.WeightedWriteBytes), 0, 1, false))
+	calc.BeforeKVRequest(&total, resourcecontrol.NewRequestInfo(max(0, int64(cost.WeightedWriteBytes)), 0, 1, false))
 	return total.WRU + (cost.WeightedWriteRequests-1)*base.WRU
 }
 
@@ -68,16 +68,15 @@ func locateCommitRegion(cache *locate.RegionCache, bo *retry.Backoffer, key []by
 	}
 }
 
-// estimateCommitCost reuses the value sizes saved during mutation initialization.
-// Region lookups use the same cache as prewrite and warm it on cache misses.
+// estimateCommitCost reads the final mutations and warms the same Region cache used by prewrite.
 func (c *twoPhaseCommitter) estimateCommitCost(bo *retry.Backoffer) (CommitCost, error) {
-	if c.commitValueSizes == nil {
+	if !c.txn.estimateCommitCost {
 		return CommitCost{}, nil
 	}
 	cache := c.store.GetRegionCache()
 	primary := c.primary()
 	b := commitCostBuilder{limit: int(kv.TxnCommitBatchSize.Load())}
-	for i, valueBytes := range c.commitValueSizes {
+	for i := range c.mutations.Len() {
 		key := c.mutations.GetKey(i)
 		if b.loc == nil || !b.loc.Contains(key) {
 			loc, region, err := locateCommitRegion(cache, bo, key)
@@ -91,7 +90,7 @@ func (c *twoPhaseCommitter) estimateCommitCost(bo *retry.Backoffer) (CommitCost,
 		if bytes.Equal(key, primary) {
 			b.primaryReplicas = b.replicas
 		}
-		b.add(key, valueBytes, c.mutations.GetOp(i) != kvrpcpb.Op_CheckNotExists)
+		b.add(key, len(c.mutations.GetValue(i)), c.mutations.GetOp(i) != kvrpcpb.Op_CheckNotExists)
 	}
 	return b.finish(c), nil
 }
@@ -121,7 +120,8 @@ func (b *commitCostBuilder) finish(c *twoPhaseCommitter) CommitCost {
 	cost := b.pre
 	primaryBytes := len(c.primary())
 	cost.WeightedWriteBytes += cost.WeightedWriteRequests * float64(primaryBytes)
-	if c.isAsyncCommit() {
+	// Only a batch containing the primary includes the secondary keys in prewrite.
+	if c.isAsyncCommit() && b.primaryReplicas > 0 {
 		cost.WeightedWriteBytes += float64(max(0, b.commitKeyBytes-primaryBytes)) * float64(b.primaryReplicas)
 	}
 	// Use the successful 1PC estimate for a single batch. TiKV may still fall back.

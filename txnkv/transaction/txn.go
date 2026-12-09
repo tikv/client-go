@@ -903,6 +903,12 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 		return err
 	}
 	if !txn.isPipelined && committer.mutations.Len() == 0 {
+		if check := txn.commitAdmission; check != nil {
+			if err := check(CommitCost{}); err != nil {
+				txn.rollbackPessimisticLocksBeforePrewrite(ctx)
+				return err
+			}
+		}
 		return nil
 	}
 
@@ -1062,6 +1068,15 @@ func (txn *KVTxn) Rollback() error {
 		metrics.TxnCmdHistogramWithRollbackGeneral.Observe(time.Since(start).Seconds())
 	}
 	return nil
+}
+
+func (txn *KVTxn) rollbackPessimisticLocksBeforePrewrite(ctx context.Context) {
+	if !txn.IsPessimistic() {
+		return
+	}
+	if err := txn.rollbackPessimisticLocks(); err != nil {
+		logutil.Logger(ctx).Warn("lock cleanup before prewrite failed", zap.Error(err))
+	}
 }
 
 func (txn *KVTxn) rollbackPessimisticLocks() error {
@@ -2414,6 +2429,7 @@ func (txn *KVTxn) SetResourceControlContextProvider(p tikvrpc.ResourceControlCon
 
 // SetCommitAdmission installs the final admission decision for buffered transactions.
 // A rejected attempt never starts remote commit writes. Cost collection is optional.
+// Empty buffered commits pass a zero CommitCost to check.
 func (txn *KVTxn) SetCommitAdmission(estimate bool, check func(CommitCost) error) {
-	txn.estimateCommitCost, txn.commitAdmission = estimate, check
+	txn.estimateCommitCost, txn.commitAdmission = estimate && check != nil, check
 }

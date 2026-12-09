@@ -350,13 +350,8 @@ func (a txnFilePrewriteAction) executeBatch(c *twoPhaseCommitter, bo *retry.Back
 		TxnSource:              c.txnSource,
 		MaxExecutionDurationMs: uint64(client.ReadTimeoutMedium.Milliseconds()),
 		RequestSource:          c.txn.GetRequestSource(),
-		ResourceControlContext: &kvrpcpb.ResourceControlContext{
-			ResourceGroupName: c.txnFileGroup(),
-		},
+		ResourceControlContext: c.txnFileResourceControlContext(),
 	})
-	if c.txn.resourceContext != nil {
-		_, req.ResourceControlContext.OverridePriority = c.txn.resourceContext()
-	}
 	c.applyTxnFilePrewriteResourceGroupTagger(req, batch.firstKey)
 	markTxnFileRetryRequest(req, bo)
 	sender := locate.NewRegionRequestSender(c.store.GetRegionCache(), c.store.GetTiKVClient(), c.store.GetOracle())
@@ -542,13 +537,8 @@ func (a txnFileCommitAction) executeBatch(c *twoPhaseCommitter, bo *retry.Backof
 		TxnSource:              c.txnSource,
 		MaxExecutionDurationMs: uint64(client.ReadTimeoutMedium.Milliseconds()),
 		RequestSource:          c.txn.GetRequestSource(),
-		ResourceControlContext: &kvrpcpb.ResourceControlContext{
-			ResourceGroupName: c.txnFileGroup(),
-		},
+		ResourceControlContext: c.txnFileResourceControlContext(),
 	})
-	if c.txn.resourceContext != nil {
-		_, req.ResourceControlContext.OverridePriority = c.txn.resourceContext()
-	}
 	c.applyTxnFileResourceGroupTagger(req)
 	markTxnFileRetryRequest(req, bo)
 	sender := locate.NewRegionRequestSender(c.store.GetRegionCache(), c.store.GetTiKVClient(), c.store.GetOracle())
@@ -660,9 +650,7 @@ func (a txnFileRollbackAction) executeBatch(c *twoPhaseCommitter, bo *retry.Back
 		TxnSource:              c.txnSource,
 		MaxExecutionDurationMs: uint64(client.ReadTimeoutShort.Milliseconds()),
 		RequestSource:          c.txn.GetRequestSource(),
-		ResourceControlContext: &kvrpcpb.ResourceControlContext{
-			ResourceGroupName: c.txnFileGroup(),
-		},
+		ResourceControlContext: c.txnFileResourceControlContext(),
 	})
 	c.applyTxnFileResourceGroupTagger(req)
 	markTxnFileRetryRequest(req, bo)
@@ -742,7 +730,6 @@ func (c *twoPhaseCommitter) executeTxnFile(ctx context.Context) (err error) {
 			return err
 		}
 	}
-	c.commitValueSizes = nil
 	// TxnFile charges and settles the whole transaction in one group.
 	if c.txn.resourceContext != nil && c.resourceGroupName != "" {
 		c.txnFileCtx.admittedGroup = c.txn.resourceContext.Context(c.resourceGroupName).ResourceGroupName
@@ -1510,14 +1497,13 @@ func startsNewTxnFileChunk(chunkBytes, entryBytes, maxChunkBytes int) bool {
 
 // estimateTxnFileCost models the single transaction-wide precharge used by
 // beforeExecuteTxnFile. writeBytes is the discounted size of the buffered KV pairs.
+// Prewrite and commit RPCs are charged separately.
 func (c *twoPhaseCommitter) estimateTxnFileCost(bo *retry.Backoffer, writeBytes int64) (CommitCost, *locate.Region, error) {
 	_, region, err := locateCommitRegion(c.store.GetRegionCache(), bo, c.primary())
 	if err != nil {
 		return CommitCost{}, nil, err
 	}
 	voters := float64(max(1, txnFileReplicaCount(region.GetMeta())))
-	// NOTE: we only count for major RU cost from the txn size itself and ignore the
-	// mimor RU from other part(prewrite/commit requests) for simplicity.
 	return CommitCost{
 		WeightedWriteBytes:    float64(writeBytes) * voters,
 		WeightedWriteRequests: voters,
@@ -1538,6 +1524,15 @@ func (c *twoPhaseCommitter) txnFileGroup() string {
 		return c.txnFileCtx.admittedGroup
 	}
 	return c.resourceGroupName
+}
+
+func (c *twoPhaseCommitter) txnFileResourceControlContext() *kvrpcpb.ResourceControlContext {
+	rc := &kvrpcpb.ResourceControlContext{ResourceGroupName: c.txnFileGroup()}
+	// Only priority can change after TxnFile selects its billing group.
+	if provider := c.txn.resourceContext; rc.ResourceGroupName != "" && provider != nil {
+		_, rc.OverridePriority = provider()
+	}
+	return rc
 }
 
 // TxnFile precharges the whole write against the primary Region's voters.

@@ -23,19 +23,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/opentracing/opentracing-go"
+	"github.com/opentracing/opentracing-go/mocktracer"
 	"github.com/pingcap/kvproto/pkg/errorpb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pkg/errors"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/config/retry"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/client"
 	"github.com/tikv/client-go/v2/internal/locate"
 	"github.com/tikv/client-go/v2/kv"
+	"github.com/tikv/client-go/v2/metrics"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/oracle/oracles"
 	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/txnkv/txnlock"
 	"github.com/tikv/client-go/v2/txnkv/txnsnapshot"
 	"github.com/tikv/client-go/v2/util"
 	pd "github.com/tikv/pd/client"
@@ -1239,6 +1244,11 @@ func TestPipelinedFlushChecksTransactionKillSignal(t *testing.T) {
 // A rejected prewrite must not send rollback records for keys that were never written.
 func TestCommitAdmission(t *testing.T) {
 	txn := newTestTxn(t, 1)
+	t.Cleanup(txn.store.cache.Close)
+	txn.store.client.onSend = func(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+		t.Errorf("unexpected request: %s", req.Type)
+		return nil, errors.New("unexpected request")
+	}
 	require.NoError(t, txn.Set([]byte("k"), []byte("a")))
 	require.NoError(t, txn.Set([]byte("k"), []byte("bb")))
 	txn.SetCommitAdmission(true, func(cost CommitCost) error {
@@ -1252,6 +1262,118 @@ func TestCommitAdmission(t *testing.T) {
 	txn.committer = c
 	require.NoError(t, c.initKeysAndMutations(context.Background()))
 	require.ErrorContains(t, c.execute(context.Background()), "rejected by admission")
+	c.cleanWg.Wait()
+	require.False(t, c.prewriteStarted)
+}
+
+type discardCommitMutations struct{}
+
+func (discardCommitMutations) IsUnnecessaryKeyValue([]byte, []byte, kv.KeyFlags) (bool, error) {
+	return true, nil
+}
+
+func TestEmptyCommitAdmission(t *testing.T) {
+	rejected := errors.New("rejected by admission")
+	for _, tc := range []struct {
+		name    string
+		filter  bool
+		check   bool
+		wantErr error
+	}{
+		{name: "without callback"},
+		{name: "accepted", check: true},
+		{name: "rejected", check: true, wantErr: rejected},
+		{name: "filtered", filter: true, check: true, wantErr: rejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			txn := newTestTxn(t, 1)
+			t.Cleanup(txn.store.cache.Close)
+			if tc.filter {
+				require.NoError(t, txn.Set([]byte("local"), []byte("value")))
+				txn.SetKVFilter(discardCommitMutations{})
+			}
+			var check func(CommitCost) error
+			calls := 0
+			if tc.check {
+				check = func(cost CommitCost) error {
+					calls++
+					require.Equal(t, CommitCost{}, cost)
+					return tc.wantErr
+				}
+			}
+			txn.SetCommitAdmission(true, check)
+			require.Equal(t, tc.check, txn.estimateCommitCost)
+			require.ErrorIs(t, txn.Commit(context.Background()), tc.wantErr)
+			if tc.check {
+				require.Equal(t, 1, calls)
+			}
+		})
+	}
+}
+
+func TestCommitAdmissionRollsBackPessimisticLocks(t *testing.T) {
+	txn := newTestTxn(t, 1)
+	t.Cleanup(txn.store.cache.Close)
+	txn.KVTxn.store = &recorderStore{mockStore: txn.store}
+	txn.SetPessimistic(true)
+	key := []byte("key")
+	var rollbackRequests atomic.Int32
+	txn.store.client.onSend = func(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+		switch req.Type {
+		case tikvrpc.CmdPessimisticLock:
+			return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{}}, nil
+		case tikvrpc.CmdPessimisticRollback:
+			rollbackRequests.Add(1)
+			require.Equal(t, [][]byte{key}, req.PessimisticRollback().GetKeys())
+			return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticRollbackResponse{}}, nil
+		default:
+			t.Errorf("unexpected request: %s", req.Type)
+			return nil, errors.New("unexpected request")
+		}
+	}
+	require.NoError(t, txn.LockKeys(context.Background(), kv.NewLockCtx(2, kv.LockNoWait, time.Now()), key))
+	require.NoError(t, txn.Set(key, []byte("value")))
+	rejected := errors.New("rejected by admission")
+	txn.SetCommitAdmission(false, func(cost CommitCost) error {
+		require.Equal(t, CommitCost{}, cost)
+		return rejected
+	})
+	c := txn.committer
+	require.NoError(t, c.initKeysAndMutations(context.Background()))
+	require.ErrorIs(t, c.execute(context.Background()), rejected)
+	require.EqualValues(t, 1, rollbackRequests.Load())
+	c.cleanWg.Wait()
+	require.False(t, c.prewriteStarted)
+}
+
+func TestCommitTimestampFailureWithAdmission(t *testing.T) {
+	startTS := uint64(1)
+	txn := newTestTxnWithOptions(t, startTS, &TxnOptions{StartTS: &startTS, TxnScope: oracle.GlobalTxnScope})
+	t.Cleanup(txn.store.cache.Close)
+	txn.SetEnable1PC(true)
+	timestampErr := errors.New("timestamp unavailable")
+	txn.KVTxn.store = &recorderStore{
+		mockStore: txn.store,
+		getTimestampWithRetry: func(*retry.Backoffer, string) (uint64, error) {
+			return 0, timestampErr
+		},
+	}
+	txn.SetCommitAdmission(false, func(CommitCost) error {
+		t.Error("admission ran after timestamp failure")
+		return nil
+	})
+	require.NoError(t, txn.Set([]byte("key"), []byte("value")))
+	c, err := newTwoPhaseCommitter(txn.KVTxn, 0)
+	require.NoError(t, err)
+	txn.committer = c
+	require.NoError(t, c.initKeysAndMutations(context.Background()))
+
+	var before, after dto.Metric
+	require.NoError(t, metrics.OnePCTxnCounterError.Write(&before))
+	require.ErrorIs(t, c.execute(context.Background()), timestampErr)
+	c.cleanWg.Wait()
+	require.NoError(t, metrics.OnePCTxnCounterError.Write(&after))
+	require.Equal(t, before.GetCounter().GetValue()+1, after.GetCounter().GetValue())
 	require.False(t, c.prewriteStarted)
 }
 
@@ -1274,6 +1396,24 @@ func TestCommitAdmissionWithColdRegionCache(t *testing.T) {
 	require.ErrorContains(t, c.execute(context.Background()), "rejected by admission")
 	require.False(t, c.prewriteStarted)
 	require.Equal(t, CommitCost{WeightedWriteBytes: 15, WeightedWriteRequests: 6}, actual)
+}
+
+func TestCleanupUsesResourceControlContext(t *testing.T) {
+	txn := newTestTxn(t, 1)
+	t.Cleanup(txn.store.cache.Close)
+	txn.KVTxn.store = &recorderStore{mockStore: txn.store}
+	txn.SetResourceGroupName("original")
+	txn.SetResourceControlContextProvider(func() (string, uint64) { return "switched", 1 })
+	txn.store.client.onSend = func(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+		require.Equal(t, tikvrpc.CmdBatchRollback, req.Type)
+		require.Equal(t, "switched", req.ResourceControlContext.GetResourceGroupName())
+		require.EqualValues(t, 1, req.ResourceControlContext.GetOverridePriority())
+		return &tikvrpc.Response{Resp: &kvrpcpb.BatchRollbackResponse{}}, nil
+	}
+	c, err := newTwoPhaseCommitter(txn.KVTxn, 0)
+	require.NoError(t, err)
+	bo := retry.NewBackofferWithVars(context.Background(), 1000, txn.vars)
+	require.NoError(t, c.cleanupMutations(bo, &PlainMutations{keys: [][]byte{[]byte("key")}}))
 }
 
 func TestPrewriteResourceContextPerBatch(t *testing.T) {
@@ -1303,21 +1443,73 @@ func TestPrewriteResourceContextPerBatch(t *testing.T) {
 	require.Zero(t, provider.Context("").OverridePriority)
 }
 
+type snapshotScanTestStore struct{ *mockStore }
+
+func (snapshotScanTestStore) GetLockResolver() *txnlock.LockResolver { return nil }
+
 func TestSnapshotScanCarriesStatementContext(t *testing.T) {
 	txn := newTestTxn(t, 1)
+	t.Cleanup(txn.store.cache.Close)
 	txn.store.readOracle = oracles.NewLocalOracle()
+	snapshot := txnsnapshot.NewTiKVSnapshot(snapshotScanTestStore{txn.store}, 1, 0)
 	ru := util.NewRUDetails()
-	txn.snapshot.SetScanContext(context.WithValue(context.Background(), util.RUDetailsCtxKey, ru))
-	var scanRU *util.RUDetails
+	tracer := mocktracer.New()
+	span := tracer.StartSpan("statement")
+	defer span.Finish()
+	ctx := opentracing.ContextWithSpan(context.WithValue(context.Background(), util.RUDetailsCtxKey, ru), span)
+	snapshot.SetScanContext(ctx)
+	var requests []tikvrpc.CmdType
 	txn.store.client.onSend = func(ctx context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
-		require.Equal(t, tikvrpc.CmdScan, req.Type)
-		scanRU, _ = ctx.Value(util.RUDetailsCtxKey).(*util.RUDetails)
-		return &tikvrpc.Response{Resp: &kvrpcpb.ScanResponse{}}, nil
+		requests = append(requests, req.Type)
+		require.Same(t, ru, ctx.Value(util.RUDetailsCtxKey))
+		switch req.Type {
+		case tikvrpc.CmdScan:
+			key := []byte("a")
+			return &tikvrpc.Response{Resp: &kvrpcpb.ScanResponse{Pairs: []*kvrpcpb.KvPair{
+				{Key: key, Error: &kvrpcpb.KeyError{Locked: &kvrpcpb.LockInfo{Key: key}}},
+			}}}, nil
+		case tikvrpc.CmdGet:
+			return &tikvrpc.Response{Resp: &kvrpcpb.GetResponse{Value: []byte("value")}}, nil
+		default:
+			t.Fatalf("unexpected request: %s", req.Type)
+			return nil, nil
+		}
 	}
-	iter, err := txn.snapshot.Iter([]byte("a"), []byte("b"))
+	iter, err := snapshot.Iter([]byte("a"), []byte("b"))
 	require.NoError(t, err)
 	defer iter.Close()
-	require.Same(t, ru, scanRU)
+	require.Equal(t, []tikvrpc.CmdType{tikvrpc.CmdScan, tikvrpc.CmdGet}, requests)
+	require.Equal(t, []byte("value"), iter.Value())
+	var lockRead *mocktracer.MockSpan
+	for _, span := range tracer.FinishedSpans() {
+		if span.OperationName == "tikvSnapshot.get" {
+			lockRead = span
+		}
+	}
+	require.NotNil(t, lockRead)
+	require.Equal(t, span.Context().(mocktracer.MockSpanContext).TraceID, lockRead.SpanContext.TraceID)
+}
+
+func TestSnapshotScanContextCanBeCleared(t *testing.T) {
+	txn := newTestTxn(t, 1)
+	t.Cleanup(txn.store.cache.Close)
+	txn.store.readOracle = oracles.NewLocalOracle()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	txn.snapshot.SetScanContext(ctx)
+	txn.store.client.onSend = func(ctx context.Context, _ string, _ *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return &tikvrpc.Response{Resp: &kvrpcpb.ScanResponse{}}, nil
+	}
+
+	_, err := txn.snapshot.Iter([]byte("a"), []byte("b"))
+	require.ErrorIs(t, err, context.Canceled)
+	txn.snapshot.SetScanContext(nil)
+	iter, err := txn.snapshot.Iter([]byte("a"), []byte("b"))
+	require.NoError(t, err)
+	iter.Close()
 }
 
 func TestCommitRUReplicaFactor(t *testing.T) {
