@@ -15,6 +15,7 @@ approvers:
   - ekexium
   - gengliqi
   - glorv
+  - hbisheng
   - hicqu
   - hunterlxt
   - imtbkcat
@@ -51,6 +52,7 @@ approvers:
   - zhouqiang-cl
   - zyguan
 reviewers:
+  - 0xPoe
   - 3AceShowHand
   - 3pointer
   - CalvinNeo
@@ -59,22 +61,25 @@ reviewers:
   - Fullstop000
   - gozssky
   - haojinming
-  - hbisheng
   - hhwyt
   - HuSharp
   - jayzhan211
+  - jiadebin
   - Jibbow
   - JmPotato
+  - lcwangchao
   - Leavrth
   - lhy1024
   - longfangsong
   - lzmhhh123
+  - mittalrishabh
   - Mossaka
   - MrCroxx
   - nolouch
   - rleungx
-  - Rustin170506
   - tier-cap
+  - wfxr
+  - winoros
   - wjhuang2016
   - wshwsh12
   - Xuanwo
