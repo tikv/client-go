@@ -74,10 +74,11 @@ func (c *twoPhaseCommitter) buildPipelinedFlushRequest(batch batchMutations, gen
 			assertion = kvrpcpb.Assertion_NotExist
 		}
 		mutations[i] = &kvrpcpb.Mutation{
-			Op:        m.GetOp(i),
-			Key:       m.GetKey(i),
-			Value:     m.GetValue(i),
-			Assertion: assertion,
+			Op:                 m.GetOp(i),
+			Key:                m.GetKey(i),
+			Value:              m.GetValue(i),
+			Assertion:          assertion,
+			ExpectedRowVersion: c.txn.rowVersions.mutation(m.GetKey(i), false),
 		}
 	}
 

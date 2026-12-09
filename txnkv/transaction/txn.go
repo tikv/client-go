@@ -165,6 +165,8 @@ type KVTxn struct {
 	committer *twoPhaseCommitter
 	lockedCnt int
 
+	rowVersions *RowVersions
+
 	valid bool
 
 	// schemaVer is the infoSchema fetched at startTS.

@@ -34,6 +34,7 @@ import (
 
 // ReturnedValue pairs the Value and AlreadyLocked flag for PessimisticLock return values result.
 type ReturnedValue struct {
+	ValueCommitTS        uint64
 	Value                []byte
 	Exists               bool
 	LockedWithConflictTS uint64

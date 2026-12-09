@@ -157,8 +157,9 @@ func (action actionPessimisticLock) handleSingleBatch(
 		c.txn.GetMemBuffer().RLock()
 		for i := 0; i < committerMutations.Len(); i++ {
 			mut := &kvrpcpb.Mutation{
-				Op:  op,
-				Key: committerMutations.GetKey(i),
+				Op:                 op,
+				Key:                committerMutations.GetKey(i),
+				ExpectedRowVersion: c.txn.rowVersions.mutation(committerMutations.GetKey(i), false),
 			}
 			if c.txn.us.HasPresumeKeyNotExists(committerMutations.GetKey(i)) {
 				mut.Assertion = kvrpcpb.Assertion_NotExist
@@ -231,7 +232,11 @@ func (action actionPessimisticLock) handleSingleBatch(
 		}
 		sender := locate.NewRegionRequestSender(c.store.GetRegionCache(), c.store.GetTiKVClient(), c.store.GetOracle())
 		startTime := time.Now()
-		resp, _, err := sender.SendReq(bo, req, batch.region, client.ReadTimeoutShort)
+		c.txn.rowVersions.sent(mutations)
+		resp, retries, err := sender.SendReq(bo, req, batch.region, client.ReadTimeoutShort)
+		if retries > 0 {
+			c.txn.rowVersions.sent(mutations)
+		}
 		diagCtx.reqDuration = time.Since(startTime)
 		diagCtx.sender = sender
 		if action.Stats != nil {
@@ -375,6 +380,9 @@ func (action actionPessimisticLock) handlePessimisticLockResponseNormalMode(
 		// retrieving value totally (indicated by `skipRetrievingValue`) to avoid panicking.
 		skipRetrievingValue := !action.ReturnValues && action.CheckExistence && len(lockResp.NotFounds) == 0
 
+		if action.ReturnValues && c.txn.rowVersions != nil && len(lockResp.ValueCommitTs) != len(mutationsPb) {
+			return true, errors.New("pessimistic lock response missing row versions")
+		}
 		if (action.ReturnValues || action.CheckExistence) && !skipRetrievingValue {
 			action.ValuesLock.Lock()
 			for i, mutation := range mutationsPb {
@@ -382,13 +390,33 @@ func (action actionPessimisticLock) handlePessimisticLockResponseNormalMode(
 				if action.ReturnValues {
 					value = lockResp.Values[i]
 				}
+				var version uint64
+				if len(lockResp.ValueCommitTs) > i {
+					version = lockResp.ValueCommitTs[i]
+				}
 				var exists = !lockResp.NotFounds[i]
 				action.Values[string(mutation.Key)] = kv.ReturnedValue{
-					Value:  value,
-					Exists: exists,
+					Value:         value,
+					ValueCommitTS: version,
+					Exists:        exists,
 				}
 			}
 			action.ValuesLock.Unlock()
+		}
+		if c.txn.rowVersions != nil {
+			for i, m := range mutationsPb {
+				if action.LockOnlyIfExists && len(lockResp.NotFounds) > 0 && lockResp.NotFounds[i] {
+					continue
+				}
+				if action.ReturnValues {
+					if !lockResp.NotFounds[i] && lockResp.ValueCommitTs[i] == 0 {
+						return true, errors.New("pessimistic lock response missing row version")
+					}
+					c.txn.rowVersions.certify(m.Key, lockResp.ValueCommitTs[i])
+				} else if m.ExpectedRowVersion != nil {
+					c.txn.rowVersions.certify(m.Key, m.ExpectedRowVersion.CommitTs)
+				}
+			}
 		}
 		return true, nil
 	}
@@ -486,13 +514,25 @@ func (action actionPessimisticLock) handlePessimisticLockResponseForceLockMode(
 
 	if len(lockResp.Results) > 0 {
 		res := lockResp.Results[0]
+		if res.Type != kvrpcpb.PessimisticLockKeyResultType_LockResultFailed && (!action.LockOnlyIfExists || res.Existence) {
+			m := mutationsPb[0]
+			if action.ReturnValues || res.Type == kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict {
+				if c.txn.rowVersions != nil && res.Existence && res.ValueCommitTs == 0 {
+					return true, errors.New("pessimistic lock response missing row version")
+				}
+				c.txn.rowVersions.certify(m.Key, res.ValueCommitTs)
+			} else if m.ExpectedRowVersion != nil {
+				c.txn.rowVersions.certify(m.Key, m.ExpectedRowVersion.CommitTs)
+			}
+		}
 		switch res.Type {
 		case kvrpcpb.PessimisticLockKeyResultType_LockResultNormal:
 			if action.ReturnValues {
 				action.ValuesLock.Lock()
 				action.Values[string(mutationsPb[0].Key)] = kv.ReturnedValue{
-					Value:  res.Value,
-					Exists: res.Existence,
+					Value:         res.Value,
+					ValueCommitTS: res.ValueCommitTs,
+					Exists:        res.Existence,
 				}
 				action.ValuesLock.Unlock()
 			} else if action.CheckExistence {
@@ -509,6 +549,7 @@ func (action actionPessimisticLock) handlePessimisticLockResponseForceLockMode(
 			}
 			action.Values[string(mutationsPb[0].Key)] = kv.ReturnedValue{
 				Value:                res.Value,
+				ValueCommitTS:        res.ValueCommitTs,
 				Exists:               res.Existence,
 				LockedWithConflictTS: res.LockedWithConflictTs,
 			}

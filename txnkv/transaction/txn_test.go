@@ -1229,3 +1229,37 @@ func TestPipelinedFlushChecksTransactionKillSignal(t *testing.T) {
 		})
 	}
 }
+
+// Exercise the wire decision after a lost response, a split and a savepoint.
+// A local AlreadyLocked hit does not send another request or change the proof.
+func TestRowVersionRetry(t *testing.T) {
+	r := new(RowVersions)
+	a, b := []byte("a"), []byte("b")
+	batch := []*kvrpcpb.Mutation{{Key: a}, {Key: b}}
+	r.sent(batch)
+	r.certify(a, 90)
+	require.NoError(t, r.Observe(a, 90))
+	require.True(t, r.mutation(a, true).SkipIfLocked)
+	require.False(t, r.mutation(a, false).SkipIfLocked)
+	r.FinishStatement(true, nil)
+	saved := r.Savepoint()
+	// Relocation resends only b. Its last response supplies the value at 90.
+	r.sent(batch[1:])
+	r.certify(b, 90)
+	require.NoError(t, r.Observe(b, 90))
+	require.False(t, r.mutation(b, true).SkipIfLocked)
+	require.True(t, r.mutation(a, true).SkipIfLocked)
+	r.Restore(saved)
+	require.Nil(t, r.mutation(b, true))
+	// Internal retries and SQL retries preserve ambiguity, even after rollback.
+	c := []byte("c")
+	r.sent([]*kvrpcpb.Mutation{{Key: c}})
+	r.sent([]*kvrpcpb.Mutation{{Key: c}})
+	r.certify(c, 90)
+	require.NoError(t, r.Observe(c, 90))
+	require.False(t, r.mutation(c, true).SkipIfLocked)
+	require.NoError(t, r.Observe(b, 0))
+	require.Equal(t, uint64(0), r.mutation(b, true).CommitTs)
+	require.False(t, r.mutation(b, true).SkipIfLocked)
+	require.Error(t, r.Observe(a, 110))
+}
