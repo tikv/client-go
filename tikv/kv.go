@@ -618,6 +618,8 @@ func (s *KVStore) getTimestampWithRetry(bo *Backoffer, txnScope string) (uint64,
 	}
 
 	for {
+		// Stop before the first attempt or a retry, even if the oracle ignores ctx
+		// or Backoff returns nil after cancellation interrupts its sleep.
 		if err := bo.GetCtx().Err(); err != nil {
 			return 0, err
 		}
