@@ -483,6 +483,12 @@ func (s *KVStore) runTxnSafePointUpdater() {
 
 // Begin a global transaction.
 func (s *KVStore) Begin(opts ...TxnOption) (txn *transaction.KVTxn, err error) {
+	return s.BeginWithContext(context.Background(), opts...)
+}
+
+// BeginWithContext begins a transaction, using ctx to acquire its initial timestamp.
+// The context is not retained by the transaction and does not affect subsequent operations.
+func (s *KVStore) BeginWithContext(ctx context.Context, opts ...TxnOption) (txn *transaction.KVTxn, err error) {
 	options := &transaction.TxnOptions{}
 	// Inject the options
 	for _, opt := range opts {
@@ -498,9 +504,12 @@ func (s *KVStore) Begin(opts ...TxnOption) (txn *transaction.KVTxn, err error) {
 	if options.StartTS != nil {
 		startTS = *options.StartTS
 	} else {
-		bo := retry.NewBackofferWithVars(context.Background(), transaction.TsoMaxBackoff, nil)
+		bo := retry.NewBackofferWithVars(ctx, transaction.TsoMaxBackoff, nil)
 		startTS, err = s.getTimestampWithRetry(bo, options.TxnScope)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			return nil, err
 		}
 	}
@@ -608,6 +617,9 @@ func (s *KVStore) getTimestampWithRetry(bo *Backoffer, txnScope string) (uint64,
 	}
 
 	for {
+		if err := bo.GetCtx().Err(); err != nil {
+			return 0, err
+		}
 		startTS, err := s.oracle.GetTimestamp(bo.GetCtx(), &oracle.Option{TxnScope: txnScope})
 		// mockGetTSErrorInRetry should wait MockCommitErrorOnce first, then will run into retry() logic.
 		// Then mockGetTSErrorInRetry will return retryable error when first retry.
