@@ -1506,7 +1506,7 @@ func TestSnapshotScanContextCanBeCleared(t *testing.T) {
 
 	_, err := txn.snapshot.Iter([]byte("a"), []byte("b"))
 	require.ErrorIs(t, err, context.Canceled)
-	txn.snapshot.SetScanContext(nil)
+	txn.snapshot.SetScanContext(nil) //nolint:staticcheck // A nil context exercises the documented scan context reset.
 	iter, err := txn.snapshot.Iter([]byte("a"), []byte("b"))
 	require.NoError(t, err)
 	iter.Close()
