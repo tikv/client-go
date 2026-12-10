@@ -120,15 +120,14 @@ func (s *KVSnapshot) tryBatchGetSingleRegionUsingAsyncAPI(
 		return
 	}
 	req.InputRequestSource = s.GetRequestSource()
-	if s.mu.resourceGroupTag == nil && s.mu.resourceGroupTagger != nil {
-		s.mu.resourceGroupTagger(req)
-	}
+	resourceControl := s.resourceControlLocked()
 	isStaleness := s.mu.isStaleness
 	readReplicaScope := s.mu.readReplicaScope
 	matchStoreLabels := s.mu.matchStoreLabels
 	replicaReadAdjuster := s.mu.replicaReadAdjuster
 	s.mu.RUnlock()
 
+	resourceControl.apply(req)
 	req.TxnScope = readReplicaScope
 	req.ReadReplicaScope = readReplicaScope
 	if isStaleness {
@@ -270,14 +269,13 @@ func (s *KVSnapshot) retryBatchGetSingleRegionAfterAsyncAPI(
 			req.ReadType = readType
 			req.IsRetryRequest = true
 		}
-		if s.mu.resourceGroupTag == nil && s.mu.resourceGroupTagger != nil {
-			s.mu.resourceGroupTagger(req)
-		}
+		resourceControl := s.resourceControlLocked()
 		readReplicaScope := s.mu.readReplicaScope
 		matchStoreLabels := s.mu.matchStoreLabels
 		replicaReadAdjuster := s.mu.replicaReadAdjuster
 		s.mu.RUnlock()
 
+		resourceControl.apply(req)
 		req.TxnScope = readReplicaScope
 		req.ReadReplicaScope = readReplicaScope
 		if isStaleness {

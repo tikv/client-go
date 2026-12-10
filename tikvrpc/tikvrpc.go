@@ -1603,3 +1603,21 @@ func (req *Request) GetStartTS() uint64 {
 	}
 	return 0
 }
+
+// ResourceControlContextProvider supplies statement overrides when constructing a new batch.
+// Implementations must be safe for concurrent use, including background commit work.
+type ResourceControlContextProvider func() (group string, priority uint64)
+
+// Context snapshots the overrides before the request enters resource control.
+func (p ResourceControlContextProvider) Context(base string) *kvrpcpb.ResourceControlContext {
+	rc := &kvrpcpb.ResourceControlContext{ResourceGroupName: base}
+	// An empty group bypasses resource control, including its accounting.
+	if p != nil && base != "" {
+		group, priority := p()
+		if group != "" {
+			rc.ResourceGroupName = group
+		}
+		rc.OverridePriority = priority
+	}
+	return rc
+}
