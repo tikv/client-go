@@ -296,6 +296,7 @@ func (a *batchConn) getClientAndSend() {
 	if cli == nil {
 		// Recompute per-connection failure reasons lazily here rather than
 		// building a reasons slice inside the hot round-robin selection loop.
+		// Reasons are best-effort: quota may be released between selection and logging.
 		hack.Cold(func() {
 			var target string
 			reasons := make([]string, 0, len(a.batchCommandsClients))
