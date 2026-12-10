@@ -149,6 +149,20 @@ func (c *codecV2) EncodeRequest(req *tikvrpc.Request) (*tikvrpc.Request, error) 
 	*r = *req
 	setAPICtx(c, r)
 	req = r
+	switch req.Type {
+	case tikvrpc.CmdCop:
+		r := *req.Cop()
+		r.Ranges = c.encodeCopRanges(r.Ranges)
+		r.Tasks = c.encodeStoreBatchTasks(r.Tasks)
+		req.Req = &r
+	default:
+		c.encodeNonCopRequest(req)
+	}
+	return req, nil
+}
+
+//go:noinline
+func (c *codecV2) encodeNonCopRequest(req *tikvrpc.Request) {
 	// Encode requests based on command type.
 	switch req.Type {
 	// Transaction Request Types.
@@ -156,9 +170,9 @@ func (c *codecV2) EncodeRequest(req *tikvrpc.Request) (*tikvrpc.Request, error) 
 		r := *req.Get()
 		r.Key = c.EncodeKey(r.Key)
 		req.Req = &r
-	case tikvrpc.CmdScan:
-		r := *req.Scan()
-		r.StartKey, r.EndKey = c.encodeRange(r.StartKey, r.EndKey, r.Reverse)
+	case tikvrpc.CmdBatchGet:
+		r := *req.BatchGet()
+		r.Keys = c.encodeKeys(r.Keys)
 		req.Req = &r
 	case tikvrpc.CmdPrewrite:
 		r := *req.Prewrite()
@@ -175,13 +189,31 @@ func (c *codecV2) EncodeRequest(req *tikvrpc.Request) (*tikvrpc.Request, error) 
 			r.PrimaryKey = c.EncodeKey(r.PrimaryKey)
 		}
 		req.Req = &r
+	case tikvrpc.CmdPessimisticLock:
+		r := *req.PessimisticLock()
+		r.Mutations = c.encodeMutations(r.Mutations)
+		r.PrimaryLock = c.EncodeKey(r.PrimaryLock)
+		req.Req = &r
+	case tikvrpc.CmdScan:
+		r := *req.Scan()
+		r.StartKey, r.EndKey = c.encodeRange(r.StartKey, r.EndKey, r.Reverse)
+		req.Req = &r
+	case tikvrpc.CmdCopStream:
+		r := *req.Cop()
+		r.Ranges = c.encodeCopRanges(r.Ranges)
+		r.Tasks = c.encodeStoreBatchTasks(r.Tasks)
+		req.Req = &r
+	default:
+		c.encodeColdRequest(req)
+	}
+}
+
+//go:noinline
+func (c *codecV2) encodeColdRequest(req *tikvrpc.Request) {
+	switch req.Type {
 	case tikvrpc.CmdCleanup:
 		r := *req.Cleanup()
 		r.Key = c.EncodeKey(r.Key)
-		req.Req = &r
-	case tikvrpc.CmdBatchGet:
-		r := *req.BatchGet()
-		r.Keys = c.encodeKeys(r.Keys)
 		req.Req = &r
 	case tikvrpc.CmdBatchRollback:
 		r := *req.BatchRollback()
@@ -200,11 +232,6 @@ func (c *codecV2) EncodeRequest(req *tikvrpc.Request) (*tikvrpc.Request, error) 
 	case tikvrpc.CmdDeleteRange:
 		r := *req.DeleteRange()
 		r.StartKey, r.EndKey = c.encodeRange(r.StartKey, r.EndKey, false)
-		req.Req = &r
-	case tikvrpc.CmdPessimisticLock:
-		r := *req.PessimisticLock()
-		r.Mutations = c.encodeMutations(r.Mutations)
-		r.PrimaryLock = c.EncodeKey(r.PrimaryLock)
 		req.Req = &r
 	case tikvrpc.CmdPessimisticRollback:
 		r := *req.PessimisticRollback()
@@ -313,16 +340,6 @@ func (c *codecV2) EncodeRequest(req *tikvrpc.Request) (*tikvrpc.Request, error) 
 		r := *req.StoreSafeTS()
 		r.KeyRange = c.encodeKeyRange(r.KeyRange)
 		req.Req = &r
-	case tikvrpc.CmdCop:
-		r := *req.Cop()
-		r.Ranges = c.encodeCopRanges(r.Ranges)
-		r.Tasks = c.encodeStoreBatchTasks(r.Tasks)
-		req.Req = &r
-	case tikvrpc.CmdCopStream:
-		r := *req.Cop()
-		r.Ranges = c.encodeCopRanges(r.Ranges)
-		r.Tasks = c.encodeStoreBatchTasks(r.Tasks)
-		req.Req = &r
 	case tikvrpc.CmdMvccGetByKey:
 		r := *req.MvccGetByKey()
 		r.Key = c.EncodeKey(r.Key)
@@ -332,8 +349,6 @@ func (c *codecV2) EncodeRequest(req *tikvrpc.Request) (*tikvrpc.Request, error) 
 		r.SplitKeys = c.encodeKeys(r.SplitKeys)
 		req.Req = &r
 	}
-
-	return req, nil
 }
 
 // DecodeResponse decode the resp with the given codec.

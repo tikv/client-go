@@ -55,6 +55,7 @@ import (
 	"github.com/tikv/client-go/v2/config/retry"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/client"
+	"github.com/tikv/client-go/v2/internal/hack"
 	"github.com/tikv/client-go/v2/internal/latch"
 	"github.com/tikv/client-go/v2/internal/locate"
 	"github.com/tikv/client-go/v2/internal/logutil"
@@ -742,15 +743,17 @@ func (c *twoPhaseCommitter) initKeysAndMutations(ctx context.Context) error {
 		// Only report error when there are shared locks - if all keys are CheckNotExists (delete-your-writes),
 		// we allow the transaction to continue and use the first key as primary via the primary() fallback.
 		msg := "shared lock key cannot be used as transaction primary key"
-		logutil.BgLogger().Warn(msg,
-			zap.Uint64("session", c.sessionID),
-			zap.Int("keys", c.mutations.Len()),
-			zap.Int("puts", putCnt),
-			zap.Int("dels", delCnt),
-			zap.Int("locks", lockCnt),
-			zap.Int("sharedLocks", sharedLockCnt),
-			zap.Int("checks", checkCnt),
-			zap.Uint64("txnStartTS", txn.startTS))
+		hack.Cold(func() {
+			logutil.BgLogger().Warn(msg,
+				zap.Uint64("session", c.sessionID),
+				zap.Int("keys", c.mutations.Len()),
+				zap.Int("puts", putCnt),
+				zap.Int("dels", delCnt),
+				zap.Int("locks", lockCnt),
+				zap.Int("sharedLocks", sharedLockCnt),
+				zap.Int("checks", checkCnt),
+				zap.Uint64("txnStartTS", txn.startTS))
+		})
 		return errors.New(msg)
 	}
 	c.txnSize = size
@@ -758,17 +761,19 @@ func (c *twoPhaseCommitter) initKeysAndMutations(ctx context.Context) error {
 	const logEntryCount = 10000
 	const logSize = 4 * 1024 * 1024 // 4MB
 	if c.mutations.Len() > logEntryCount || size > logSize {
-		logutil.BgLogger().Info("[BIG_TXN]",
-			zap.Uint64("session", c.sessionID),
-			zap.String("key sample", redact.Key(c.mutations.GetKey(0))),
-			zap.Int("size", size),
-			zap.Int("keys", c.mutations.Len()),
-			zap.Int("puts", putCnt),
-			zap.Int("dels", delCnt),
-			zap.Int("locks", lockCnt),
-			zap.Int("sharedLocks", sharedLockCnt),
-			zap.Int("checks", checkCnt),
-			zap.Uint64("txnStartTS", txn.startTS))
+		hack.Cold(func() {
+			logutil.BgLogger().Info("[BIG_TXN]",
+				zap.Uint64("session", c.sessionID),
+				zap.String("key sample", redact.Key(c.mutations.GetKey(0))),
+				zap.Int("size", size),
+				zap.Int("keys", c.mutations.Len()),
+				zap.Int("puts", putCnt),
+				zap.Int("dels", delCnt),
+				zap.Int("locks", lockCnt),
+				zap.Int("sharedLocks", sharedLockCnt),
+				zap.Int("checks", checkCnt),
+				zap.Uint64("txnStartTS", txn.startTS))
+		})
 	}
 
 	// Sanity check for startTS.
@@ -1946,9 +1951,11 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 		}
 	}
 	if err != nil {
-		logutil.Logger(ctx).Debug("2PC failed on prewrite",
-			zap.Error(err),
-			zap.Uint64("txnStartTS", c.startTS))
+		hack.Cold(func() {
+			logutil.Logger(ctx).Debug("2PC failed on prewrite",
+				zap.Error(err),
+				zap.Uint64("txnStartTS", c.startTS))
+		})
 		return err
 	}
 
@@ -1973,15 +1980,19 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 		}
 		c.commitTS = c.onePCCommitTS
 		c.txn.commitTS = c.commitTS
-		logutil.Logger(ctx).Debug("1PC protocol is used to commit this txn",
-			zap.Uint64("startTS", c.startTS), zap.Uint64("commitTS", c.commitTS),
-			zap.Uint64("session", c.sessionID))
+		hack.Cold(func() {
+			logutil.Logger(ctx).Debug("1PC protocol is used to commit this txn",
+				zap.Uint64("startTS", c.startTS), zap.Uint64("commitTS", c.commitTS),
+				zap.Uint64("session", c.sessionID))
+		})
 		return nil
 	}
 
 	if c.onePCCommitTS != 0 {
-		logutil.Logger(ctx).Fatal("non 1PC transaction committed in 1PC",
-			zap.Uint64("session", c.sessionID), zap.Uint64("startTS", c.startTS))
+		hack.Cold(func() {
+			logutil.Logger(ctx).Fatal("non 1PC transaction committed in 1PC",
+				zap.Uint64("session", c.sessionID), zap.Uint64("startTS", c.startTS))
+		})
 	}
 
 	if c.isAsyncCommit() {
@@ -1994,9 +2005,11 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 		logutil.Event(ctx, "start get commit ts")
 		commitTS, err = c.txn.GetTimestampForCommit(retry.NewBackofferWithVars(ctx, TsoMaxBackoff, c.txn.vars), c.txn.GetScope())
 		if err != nil {
-			logutil.Logger(ctx).Warn("2PC get commitTS failed",
-				zap.Error(err),
-				zap.Uint64("txnStartTS", c.startTS))
+			hack.Cold(func() {
+				logutil.Logger(ctx).Warn("2PC get commitTS failed",
+					zap.Error(err),
+					zap.Uint64("txnStartTS", c.startTS))
+			})
 			return err
 		}
 		commitDetail.GetCommitTsTime = time.Since(start)
@@ -2028,35 +2041,42 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 
 	if c.sessionID > 0 {
 		if val, err := util.EvalFailpoint("beforeCommit"); err == nil {
-			// Pass multiple instructions in one string, delimited by commas, to trigger multiple behaviors, like
-			// `return("delay,fail")`. Then they will be executed sequentially at once.
-			if v, ok := val.(string); ok {
-				for _, action := range strings.Split(v, ",") {
-					// Async commit transactions cannot return error here, since it's already successful.
-					if action == "fail" && !c.isAsyncCommit() {
-						logutil.Logger(ctx).Info("[failpoint] injected failure before commit", zap.Uint64("txnStartTS", c.startTS))
-						return errors.New("injected failure before commit")
-					} else if action == "delay" {
-						duration := time.Duration(rand.Int63n(int64(time.Second) * 5))
-						logutil.Logger(ctx).Info("[failpoint] injected delay before commit",
-							zap.Uint64("txnStartTS", c.startTS), zap.Duration("duration", duration))
-						time.Sleep(duration)
-					} else if strings.HasPrefix(action, "delay(") && strings.HasSuffix(action, ")") {
-						durationStr := action[6:]
-						durationStr = durationStr[:len(durationStr)-1]
-						millis, err := strconv.ParseUint(durationStr, 10, 64)
-						if err != nil {
-							panic("failed to parse delay duration: " + durationStr)
+			var fpErr error
+			hack.Cold(func() {
+				// Pass multiple instructions in one string, delimited by commas, to trigger multiple behaviors, like
+				// `return("delay,fail")`. Then they will be executed sequentially at once.
+				if v, ok := val.(string); ok {
+					for _, action := range strings.Split(v, ",") {
+						// Async commit transactions cannot return error here, since it's already successful.
+						if action == "fail" && !c.isAsyncCommit() {
+							logutil.Logger(ctx).Info("[failpoint] injected failure before commit", zap.Uint64("txnStartTS", c.startTS))
+							fpErr = errors.New("injected failure before commit")
+							return
+						} else if action == "delay" {
+							duration := time.Duration(rand.Int63n(int64(time.Second) * 5))
+							logutil.Logger(ctx).Info("[failpoint] injected delay before commit",
+								zap.Uint64("txnStartTS", c.startTS), zap.Duration("duration", duration))
+							time.Sleep(duration)
+						} else if strings.HasPrefix(action, "delay(") && strings.HasSuffix(action, ")") {
+							durationStr := action[6:]
+							durationStr = durationStr[:len(durationStr)-1]
+							millis, err := strconv.ParseUint(durationStr, 10, 64)
+							if err != nil {
+								panic("failed to parse delay duration: " + durationStr)
+							}
+							duration := time.Millisecond * time.Duration(millis)
+							logutil.Logger(ctx).Info("[failpoint] injected delay before commit",
+								zap.Uint64("txnStartTS", c.startTS), zap.Duration("duration", duration))
+							time.Sleep(duration)
+						} else {
+							logutil.Logger(ctx).Info("[failpoint] unknown failpoint config",
+								zap.Uint64("txnStartTS", c.startTS), zap.String("config", action))
 						}
-						duration := time.Millisecond * time.Duration(millis)
-						logutil.Logger(ctx).Info("[failpoint] injected delay before commit",
-							zap.Uint64("txnStartTS", c.startTS), zap.Duration("duration", duration))
-						time.Sleep(duration)
-					} else {
-						logutil.Logger(ctx).Info("[failpoint] unknown failpoint config",
-							zap.Uint64("txnStartTS", c.startTS), zap.String("config", action))
 					}
 				}
+			})
+			if fpErr != nil {
+				return fpErr
 			}
 		}
 	}
@@ -2064,13 +2084,17 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 	if c.isAsyncCommit() {
 		// For async commit protocol, the commit is considered success here.
 		c.txn.commitTS = c.commitTS
-		logutil.Logger(ctx).Debug("2PC will use async commit protocol to commit this txn",
-			zap.Uint64("startTS", c.startTS), zap.Uint64("commitTS", c.commitTS),
-			zap.Uint64("sessionID", c.sessionID))
-		if c.store.IsClose() {
-			logutil.Logger(ctx).Warn("2PC will use async commit protocol to commit this txn but the store is closed",
+		hack.Cold(func() {
+			logutil.Logger(ctx).Debug("2PC will use async commit protocol to commit this txn",
 				zap.Uint64("startTS", c.startTS), zap.Uint64("commitTS", c.commitTS),
 				zap.Uint64("sessionID", c.sessionID))
+		})
+		if c.store.IsClose() {
+			hack.Cold(func() {
+				logutil.Logger(ctx).Warn("2PC will use async commit protocol to commit this txn but the store is closed",
+					zap.Uint64("startTS", c.startTS), zap.Uint64("commitTS", c.commitTS),
+					zap.Uint64("sessionID", c.sessionID))
+			})
 			return nil
 		}
 		c.txn.spawn(func() {
