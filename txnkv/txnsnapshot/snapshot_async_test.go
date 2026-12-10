@@ -23,8 +23,10 @@ import (
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/config"
+	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/testutils"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
@@ -148,4 +150,68 @@ func TestAsyncBatchGetCancellationWaitsForRetryWorker(t *testing.T) {
 
 	require.ErrorIs(t, batchGetErr, context.Canceled)
 	require.False(t, returnedBeforeWorkerExit, "async BatchGet returned while its retry worker was still running")
+}
+
+func TestSnapshotResourceControlProviderRunsOutsideLock(t *testing.T) {
+	rpc, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	testutils.BootstrapWithMultiRegions(cluster, []byte("m"))
+	store, err := tikv.NewTestTiKVStore(rpc, pdClient, nil, nil, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	for _, tc := range []struct {
+		name  string
+		async bool
+		cmd   tikvrpc.CmdType
+	}{
+		{name: "get", cmd: tikvrpc.CmdGet},
+		{name: "batch get", cmd: tikvrpc.CmdBatchGet},
+		{name: "async batch get", cmd: tikvrpc.CmdBatchGet, async: true},
+		{name: "scan", cmd: tikvrpc.CmdScan},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(config.UpdateGlobal(func(conf *config.Config) {
+				conf.EnableAsyncBatchGet = tc.async
+			}))
+			snapshot := store.GetSnapshot(math.MaxUint64)
+			snapshot.SetResourceGroupName("original")
+			var setters sync.WaitGroup
+			t.Cleanup(setters.Wait)
+			snapshot.SetResourceControlContextProvider(func() (string, uint64) {
+				done := make(chan struct{})
+				setters.Go(func() {
+					snapshot.SetResourceGroupName("updated")
+					close(done)
+				})
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Error("snapshot setter could not run inside the provider")
+				}
+				return "selected", 1
+			})
+			var seen atomic.Int32
+			snapshot.SetResourceGroupTagger(func(req *tikvrpc.Request) {
+				seen.Add(1)
+				assert.Equal(t, tc.cmd, req.Type)
+				assert.Equal(t, "selected", req.ResourceControlContext.GetResourceGroupName())
+				assert.EqualValues(t, 1, req.ResourceControlContext.GetOverridePriority())
+			})
+
+			switch tc.cmd {
+			case tikvrpc.CmdGet:
+				_, err := snapshot.Get(context.Background(), []byte("a"))
+				require.True(t, tikverr.IsErrNotFound(err), "unexpected Get error: %v", err)
+			case tikvrpc.CmdBatchGet:
+				_, err := snapshot.BatchGet(context.Background(), [][]byte{[]byte("a"), []byte("z")})
+				require.NoError(t, err)
+			case tikvrpc.CmdScan:
+				iter, err := snapshot.Iter([]byte("a"), []byte("b"))
+				require.NoError(t, err)
+				iter.Close()
+			}
+			require.Positive(t, seen.Load())
+		})
+	}
 }

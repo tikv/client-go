@@ -1169,17 +1169,7 @@ func (s *sendReqState) send() (canceled bool) {
 		sendToAddr = rpcCtx.ProxyAddr
 	}
 
-	// Count the replica number as the RU cost factor.
-	req.ReplicaNumber = 1
-	if rpcCtx.Meta != nil && len(rpcCtx.Meta.GetPeers()) > 0 {
-		req.ReplicaNumber = 0
-		for _, peer := range rpcCtx.Meta.GetPeers() {
-			role := peer.GetRole()
-			if role == metapb.PeerRole_Voter || role == metapb.PeerRole_Learner {
-				req.ReplicaNumber++
-			}
-		}
-	}
+	req.ReplicaNumber = ResourceControlReplicaCount(rpcCtx.Meta)
 
 	var sessionID uint64
 	if v := bo.GetCtx().Value(util.SessionID); v != nil {
@@ -1420,17 +1410,7 @@ func (s *sendReqState) initForAsyncRequest() (ok bool) {
 		return false
 	}
 
-	// Count the replica number as the RU cost factor.
-	req.ReplicaNumber = 1
-	if s.vars.rpcCtx.Meta != nil && len(s.vars.rpcCtx.Meta.GetPeers()) > 0 {
-		req.ReplicaNumber = 0
-		for _, peer := range s.vars.rpcCtx.Meta.GetPeers() {
-			role := peer.GetRole()
-			if role == metapb.PeerRole_Voter || role == metapb.PeerRole_Learner {
-				req.ReplicaNumber++
-			}
-		}
-	}
+	req.ReplicaNumber = ResourceControlReplicaCount(s.vars.rpcCtx.Meta)
 
 	return true
 }
@@ -2557,4 +2537,18 @@ func newBackoffErrWithRPCContextAndAdvice(reason string, ctx *RPCContext, advice
 	// use go errors instead of errors to avoid stack trace for this error,
 	// which is not used by backoff logic.
 	return fmt.Errorf("%s, ctx: %s, %s", reason, ctx.ToBackoffReasonString(), advice)
+}
+
+// ResourceControlReplicaCount is the replica factor charged for ordinary KV writes.
+func ResourceControlReplicaCount(region *metapb.Region) int64 {
+	if len(region.GetPeers()) == 0 {
+		return 1
+	}
+	var count int64
+	for _, peer := range region.GetPeers() {
+		if role := peer.GetRole(); role == metapb.PeerRole_Voter || role == metapb.PeerRole_Learner {
+			count++
+		}
+	}
+	return count
 }
