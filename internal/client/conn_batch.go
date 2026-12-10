@@ -294,8 +294,6 @@ func (a *batchConn) getClientAndSend() {
 		}
 	}
 	if cli == nil {
-		// Recompute per-connection failure reasons lazily here rather than
-		// building a reasons slice inside the hot round-robin selection loop.
 		// Reasons are recomputed from the current state and are best-effort: with
 		// max-concurrency-request-limit set, a connection skipped for the limit may
 		// show as tryLockForSend fail if a response arrives in between.
