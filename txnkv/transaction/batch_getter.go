@@ -68,15 +68,25 @@ func (b *BufferBatchGetter) BatchGet(ctx context.Context, keys [][]byte, options
 		return b.snapshot.BatchGet(ctx, keys, options...)
 	}
 	shrinkKeys := make([][]byte, 0, len(keys)-len(bufferValues))
+	// deleted remembers the keys removed below, so that a key repeated in |keys| is not read from the snapshot
+	// on its second occurrence.
+	var deleted map[string]struct{}
 	for _, key := range keys {
 		val, ok := bufferValues[string(key)]
 		if !ok {
+			if _, isDeleted := deleted[string(key)]; isDeleted {
+				continue
+			}
 			shrinkKeys = append(shrinkKeys, key)
 			continue
 		}
 		// the deleted key should be removed from the result, and also no need to snapshot read it again.
 		if val.IsValueEmpty() {
 			delete(bufferValues, string(key))
+			if deleted == nil {
+				deleted = make(map[string]struct{})
+			}
+			deleted[string(key)] = struct{}{}
 		}
 	}
 	storageValues, err := b.snapshot.BatchGet(ctx, shrinkKeys, options...)
@@ -116,15 +126,25 @@ func (b *BufferSnapshotBatchGetter) BatchGet(ctx context.Context, keys [][]byte,
 		return b.snapshot.BatchGet(ctx, keys, options...)
 	}
 	shrinkKeys := make([][]byte, 0, len(keys)-len(bufferValues))
+	// deleted remembers the keys removed below, so that a key repeated in |keys| is not read from the snapshot
+	// on its second occurrence.
+	var deleted map[string]struct{}
 	for _, key := range keys {
 		val, ok := bufferValues[string(key)]
 		if !ok {
+			if _, isDeleted := deleted[string(key)]; isDeleted {
+				continue
+			}
 			shrinkKeys = append(shrinkKeys, key)
 			continue
 		}
 		// the deleted key should be removed from the result, and also no need to snapshot read it again.
 		if val.IsValueEmpty() {
 			delete(bufferValues, string(key))
+			if deleted == nil {
+				deleted = make(map[string]struct{})
+			}
+			deleted[string(key)] = struct{}{}
 		}
 	}
 	storageValues, err := b.snapshot.BatchGet(ctx, shrinkKeys, options...)
