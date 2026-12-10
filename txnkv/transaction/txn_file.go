@@ -1496,7 +1496,7 @@ func startsNewTxnFileChunk(chunkBytes, entryBytes, maxChunkBytes int) bool {
 }
 
 // estimateTxnFileCost models the single transaction-wide precharge used by
-// beforeExecuteTxnFile. writeBytes is the discounted size of the buffered KV pairs.
+// beforeExecuteTxnFile. writeBytes is the discounted size of the final mutations' keys and values.
 // Prewrite and commit RPCs are charged separately.
 func (c *twoPhaseCommitter) estimateTxnFileCost(bo *retry.Backoffer, writeBytes int64) (CommitCost, *locate.Region, error) {
 	_, region, err := locateCommitRegion(c.store.GetRegionCache(), bo, c.primary())
@@ -1511,7 +1511,7 @@ func (c *twoPhaseCommitter) estimateTxnFileCost(bo *retry.Backoffer, writeBytes 
 }
 
 func (c *twoPhaseCommitter) txnFileWriteBytes() int64 {
-	writeBytes := int64(c.txn.Size())
+	writeBytes := int64(c.txnSize)
 	discountRatio := config.GetGlobalConfig().TiKVClient.TxnFileRUDiscountRatio
 	if discountRatio > 0.0 && discountRatio < 1.0 {
 		writeBytes = int64(float64(writeBytes) * discountRatio)

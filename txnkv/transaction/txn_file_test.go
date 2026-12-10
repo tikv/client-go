@@ -1071,7 +1071,22 @@ func (i *txnFileResponseErrorInterceptor) GetRUVersion() resourceControlClient.R
 	return resourceControlClient.DefaultRUVersion
 }
 
+type filterTxnFileKey string
+
+func (k filterTxnFileKey) IsUnnecessaryKeyValue(key, _ []byte, _ tikv.KeyFlags) (bool, error) {
+	return string(key) == string(k), nil
+}
+
 func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T) {
+	testTxnFileCommitWithResourceControl(t, false)
+}
+
+func TestTxnFileAdmissionIgnoresFilteredMutations(t *testing.T) {
+	testTxnFileCommitWithResourceControl(t, true)
+}
+
+func testTxnFileCommitWithResourceControl(t *testing.T, addFilteredMutation bool) {
+	t.Helper()
 	pd := &mockPDClient{}
 	regionCache := locate.NewTestRegionCache()
 	regionCache.SetPDClient(pd)
@@ -1079,12 +1094,19 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 
 	memDB := unionstore.NewMemDB()
 	require.NoError(t, memDB.Set([]byte("k"), []byte("v")))
+	if addFilteredMutation {
+		require.NoError(t, memDB.Set([]byte("local"), make([]byte, 64<<10)))
+	}
 	uploadedChunks := make(chan []byte, 1)
 	chunkWriter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodPost, r.Method)
 		chunk, err := io.ReadAll(r.Body)
 		assert.NoError(t, err)
-		uploadedChunks <- chunk
+		select {
+		case uploadedChunks <- chunk:
+		default:
+			t.Error("unexpected additional chunk upload")
+		}
 		_, err = w.Write([]byte(`{"chunk_id":1}`))
 		assert.NoError(t, err)
 	}))
@@ -1153,6 +1175,9 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 		resourceGroupName:  "txn-file-test",
 		RequestSource:      &util.RequestSource{},
 	}
+	if addFilteredMutation {
+		txn.SetKVFilter(filterTxnFileKey("local"))
+	}
 	committer, err := newTwoPhaseCommitter(txn, 0)
 	require.NoError(t, err)
 	txn.committer = committer
@@ -1163,6 +1188,9 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 	txn.resourceContext = func() (string, uint64) { return group, 0 }
 	txn.SetCommitAdmission(true, func(cost CommitCost) error {
 		estimate = cost.EstimatedWRU(prices)
+		if estimate >= 100 {
+			return errors.Errorf("estimated write RU %.0f reaches the query limit of 100", estimate)
+		}
 		group = "admitted-group"
 		return nil
 	})
@@ -1180,6 +1208,7 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 	expectedChunk = binary.LittleEndian.AppendUint32(expectedChunk, uint32(len("v")))
 	expectedChunk = append(expectedChunk, "v"...)
 	expectedChunk = binary.LittleEndian.AppendUint32(expectedChunk, crc32.ChecksumIEEE(expectedChunk))
+	require.Len(t, uploadedChunks, 1)
 	require.Equal(t, expectedChunk, <-uploadedChunks)
 	require.Equal(t, int64(1), commitRequestCount.Load())
 	require.Zero(t, rollbackRequestCount.Load())
