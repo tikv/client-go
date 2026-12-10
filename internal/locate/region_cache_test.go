@@ -1520,20 +1520,19 @@ func TestTiFlashComputeStoresKeyspaceFilter(t *testing.T) {
 		return addrs
 	}
 
-	t.Run("API V1 returns all compute stores", func(t *testing.T) {
+	t.Run("API V1 returns only shared compute stores", func(t *testing.T) {
 		re := require.New(t)
-		// API V1 has no keyspace concept, so no store is filtered out no matter
-		// what labels it carries. This guards the compatibility contract for
-		// clusters that don't use keyspace labels.
+		// API V1 has no keyspace concept, so it can only use the stores that
+		// are shared by all keyspaces. Stores bound to a keyspace are excluded.
 		cache := NewRegionCache(NewCodecPDClient(apicodec.ModeTxn, mocktikv.NewPDClient(cluster)))
 		defer cache.Close()
 		re.ElementsMatch(
-			[]string{"shared:3930", "ks1:3930", "ks2:3930", "empty:3930"},
+			[]string{"shared:3930", "empty:3930"},
 			listComputeStoreAddrs(t, cache),
 		)
 	})
 
-	t.Run("API V2 filters by the keyspace bound to the cache", func(t *testing.T) {
+	t.Run("API V2 prefers stores dedicated to the keyspace", func(t *testing.T) {
 		re := require.New(t)
 		// mockPDClient always returns the same meta regardless of the requested
 		// name, so requesting a name different from meta.Name proves that the
@@ -1549,8 +1548,100 @@ func TestTiFlashComputeStoresKeyspaceFilter(t *testing.T) {
 		re.NoError(err)
 		cache := NewRegionCache(codecPDClient)
 		defer cache.Close()
+		// A store is dedicated to KS1, so the shared stores are excluded even
+		// though they are allowed to serve every keyspace.
 		re.ElementsMatch(
-			[]string{"shared:3930", "ks1:3930", "empty:3930"},
+			[]string{"ks1:3930"},
+			listComputeStoreAddrs(t, cache),
+		)
+	})
+
+	t.Run("API V2 falls back to shared stores when the dedicated store is Offline", func(t *testing.T) {
+		re := require.New(t)
+		// The store dedicated to KS1 has been recycled and reports Offline in PD.
+		// Non-Up stores do not count as dedicated, so the shared stores must be
+		// used as the fallback instead of keeping the keyspace unavailable until
+		// the store record is removed.
+		cluster.StopStore(2)
+		defer cluster.StartStore(2)
+		meta := &keyspacepb.KeyspaceMeta{
+			Name:     "KS1",
+			State:    keyspacepb.KeyspaceState_ENABLED,
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1},
+		}
+		pdClient := &mockPDClient{Client: mocktikv.NewPDClient(cluster), meta: meta}
+		codecPDClient, err := NewCodecPDClientWithKeyspace(apicodec.ModeTxn, pdClient, "KS1")
+		re.NoError(err)
+		cache := NewRegionCache(codecPDClient)
+		defer cache.Close()
+		re.ElementsMatch(
+			[]string{"shared:3930", "empty:3930"},
+			listComputeStoreAddrs(t, cache),
+		)
+	})
+
+	t.Run("API V2 falls back to shared stores when the dedicated store is Tombstone", func(t *testing.T) {
+		re := require.New(t)
+		// Tombstone is the final state of a recycled store. It does not count as
+		// dedicated either, so the keyspace falls back to the shared stores.
+		cluster.MarkTombstone(2)
+		defer cluster.StartStore(2)
+		meta := &keyspacepb.KeyspaceMeta{
+			Name:     "KS1",
+			State:    keyspacepb.KeyspaceState_ENABLED,
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1},
+		}
+		pdClient := &mockPDClient{Client: mocktikv.NewPDClient(cluster), meta: meta}
+		codecPDClient, err := NewCodecPDClientWithKeyspace(apicodec.ModeTxn, pdClient, "KS1")
+		re.NoError(err)
+		cache := NewRegionCache(codecPDClient)
+		defer cache.Close()
+		re.ElementsMatch(
+			[]string{"shared:3930", "empty:3930"},
+			listComputeStoreAddrs(t, cache),
+		)
+	})
+
+	t.Run("API V2 falls back to shared stores without a dedicated store", func(t *testing.T) {
+		re := require.New(t)
+		meta := &keyspacepb.KeyspaceMeta{
+			Name:     "KS3",
+			State:    keyspacepb.KeyspaceState_ENABLED,
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 3},
+		}
+		pdClient := &mockPDClient{Client: mocktikv.NewPDClient(cluster), meta: meta}
+		codecPDClient, err := NewCodecPDClientWithKeyspace(apicodec.ModeTxn, pdClient, "KS3")
+		re.NoError(err)
+		cache := NewRegionCache(codecPDClient)
+		defer cache.Close()
+		// No store is dedicated to KS3, so the shared stores are used instead.
+		// Stores dedicated to other keyspaces are still filtered out.
+		re.ElementsMatch(
+			[]string{"shared:3930", "empty:3930"},
+			listComputeStoreAddrs(t, cache),
+		)
+	})
+
+	t.Run("API V2 prefers the Up dedicated store over a recycled one", func(t *testing.T) {
+		re := require.New(t)
+		// KS1 has an Up dedicated store (5) and a recycled dedicated store (2).
+		// Only the Up one is used, and the shared stores stay excluded.
+		cluster.AddStore(5, "ks1b:3930", engineLabel, keyspaceLabel("KS1"))
+		defer cluster.RemoveStore(5)
+		cluster.StopStore(2)
+		defer cluster.StartStore(2)
+		meta := &keyspacepb.KeyspaceMeta{
+			Name:     "KS1",
+			State:    keyspacepb.KeyspaceState_ENABLED,
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1},
+		}
+		pdClient := &mockPDClient{Client: mocktikv.NewPDClient(cluster), meta: meta}
+		codecPDClient, err := NewCodecPDClientWithKeyspace(apicodec.ModeTxn, pdClient, "KS1")
+		re.NoError(err)
+		cache := NewRegionCache(codecPDClient)
+		defer cache.Close()
+		re.ElementsMatch(
+			[]string{"ks1b:3930"},
 			listComputeStoreAddrs(t, cache),
 		)
 	})

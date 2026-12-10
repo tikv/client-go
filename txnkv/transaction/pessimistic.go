@@ -190,9 +190,7 @@ func (action actionPessimisticLock) handleSingleBatch(
 			ResourceGroupTag:       action.ResourceGroupTag,
 			MaxExecutionDurationMs: uint64(client.MaxWriteExecutionTime.Milliseconds()),
 			RequestSource:          c.txn.GetRequestSource(),
-			ResourceControlContext: &kvrpcpb.ResourceControlContext{
-				ResourceGroupName: c.resourceGroupName,
-			},
+			ResourceControlContext: c.txn.resourceContext.Context(c.resourceGroupName),
 		},
 	)
 	if action.ResourceGroupTag == nil && action.ResourceGroupTagger != nil {

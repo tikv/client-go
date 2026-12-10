@@ -116,18 +116,22 @@ const scannerNextMaxBackoff = 20000
 
 // Next return next element.
 func (s *Scanner) Next() error {
-	bo := retry.NewBackofferWithVars(context.WithValue(context.Background(), retry.TxnStartKey, s.snapshot.version), scannerNextMaxBackoff, s.snapshot.vars)
 	if !s.valid {
 		return errors.New("scanner iterator is invalid")
 	}
 	s.snapshot.mu.RLock()
-	if s.snapshot.mu.interceptor != nil {
+	ctx, rpcInterceptor := s.snapshot.mu.scanContext, s.snapshot.mu.interceptor
+	s.snapshot.mu.RUnlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	bo := retry.NewBackofferWithVars(context.WithValue(ctx, retry.TxnStartKey, s.snapshot.version), scannerNextMaxBackoff, s.snapshot.vars)
+	if rpcInterceptor != nil {
 		// User has called snapshot.SetRPCInterceptor() to explicitly set an interceptor, we
 		// need to bind it to ctx so that the internal client can perceive and execute
 		// it before initiating an RPC request.
-		bo.SetCtx(interceptor.WithRPCInterceptor(bo.GetCtx(), s.snapshot.mu.interceptor))
+		bo.SetCtx(interceptor.WithRPCInterceptor(bo.GetCtx(), rpcInterceptor))
 	}
-	s.snapshot.mu.RUnlock()
 	var err error
 	for {
 		s.idx++
@@ -182,8 +186,7 @@ func (s *Scanner) startTS() uint64 {
 }
 
 func (s *Scanner) resolveCurrentLock(bo *retry.Backoffer, current *kvrpcpb.KvPair) error {
-	ctx := context.Background()
-	val, err := s.snapshot.get(ctx, bo, current.Key, kv.GetOptions{})
+	val, err := s.snapshot.get(bo.GetCtx(), bo, current.Key, kv.GetOptions{})
 	if err != nil {
 		return err
 	}
@@ -248,20 +251,16 @@ func (s *Scanner) getData(bo *retry.Backoffer) error {
 			TaskId:           s.snapshot.mu.taskID,
 			ResourceGroupTag: s.snapshot.mu.resourceGroupTag,
 			IsolationLevel:   s.snapshot.isolationLevel.ToPB(),
-			ResourceControlContext: &kvrpcpb.ResourceControlContext{
-				ResourceGroupName: s.snapshot.mu.resourceGroupName,
-			},
-			BusyThresholdMs: uint32(s.snapshot.mu.busyThreshold.Milliseconds()),
+			BusyThresholdMs:  uint32(s.snapshot.mu.busyThreshold.Milliseconds()),
 		})
 		if readType != "" {
 			req.ReadType = readType
 			req.IsRetryRequest = true
 		}
 		req.InputRequestSource = s.snapshot.GetRequestSource()
-		if s.snapshot.mu.resourceGroupTag == nil && s.snapshot.mu.resourceGroupTagger != nil {
-			s.snapshot.mu.resourceGroupTagger(req)
-		}
+		resourceControl := s.snapshot.resourceControlLocked()
 		s.snapshot.mu.RUnlock()
+		resourceControl.apply(req)
 		resp, _, err := sender.SendReq(bo, req, loc.Region, client.ReadTimeoutMedium)
 		if err != nil {
 			return err
