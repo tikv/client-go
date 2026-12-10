@@ -45,6 +45,7 @@ import (
 	"github.com/tikv/client-go/v2/config/retry"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/client"
+	"github.com/tikv/client-go/v2/internal/hack"
 	"github.com/tikv/client-go/v2/internal/locate"
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/metrics"
@@ -102,12 +103,14 @@ func (action actionCommit) handleSingleBatch(c *twoPhaseCommitter, bo *retry.Bac
 	}
 
 	if trace.IsCategoryEnabled(trace.CategoryTxn2PC) {
-		trace.TraceEvent(bo.GetCtx(), trace.CategoryTxn2PC, "commit.batch.start",
-			zap.Uint64("startTS", c.startTS),
-			zap.Uint64("commitTS", c.commitTS),
-			zap.Uint64("regionID", batch.region.GetID()),
-			zap.Bool("isPrimary", batch.isPrimary),
-			zap.Int("keyCount", len(keys)))
+		hack.Cold(func() {
+			trace.TraceEvent(bo.GetCtx(), trace.CategoryTxn2PC, "commit.batch.start",
+				zap.Uint64("startTS", c.startTS),
+				zap.Uint64("commitTS", c.commitTS),
+				zap.Uint64("regionID", batch.region.GetID()),
+				zap.Bool("isPrimary", batch.isPrimary),
+				zap.Int("keyCount", len(keys)))
+		})
 	}
 
 	tBegin := time.Now()
@@ -118,7 +121,9 @@ func (action actionCommit) handleSingleBatch(c *twoPhaseCommitter, bo *retry.Bac
 		attempts++
 		reqBegin := time.Now()
 		if reqBegin.Sub(tBegin) > slowRequestThreshold {
-			logutil.BgLogger().Warn("slow commit request", zap.Uint64("startTS", c.startTS), zap.Stringer("region", &batch.region), zap.Int("attempts", attempts))
+			hack.Cold(func() {
+				logutil.BgLogger().Warn("slow commit request", zap.Uint64("startTS", c.startTS), zap.Stringer("region", &batch.region), zap.Int("attempts", attempts))
+			})
 			tBegin = time.Now()
 		}
 
@@ -135,9 +140,11 @@ func (action actionCommit) handleSingleBatch(c *twoPhaseCommitter, bo *retry.Bac
 		// Unexpected error occurs, return it.
 		if err != nil {
 			if trace.IsCategoryEnabled(trace.CategoryTxn2PC) {
-				trace.TraceEvent(bo.GetCtx(), trace.CategoryTxn2PC, "commit.batch.result",
-					zap.Uint64("regionID", batch.region.GetID()),
-					zap.Bool("success", false))
+				hack.Cold(func() {
+					trace.TraceEvent(bo.GetCtx(), trace.CategoryTxn2PC, "commit.batch.result",
+						zap.Uint64("regionID", batch.region.GetID()),
+						zap.Bool("success", false))
+				})
 			}
 			return err
 		}
@@ -176,17 +183,21 @@ func (action actionCommit) handleSingleBatch(c *twoPhaseCommitter, bo *retry.Bac
 		}
 		if keyErr := commitResp.GetError(); keyErr != nil {
 			if rejected := keyErr.GetCommitTsExpired(); rejected != nil {
-				logutil.Logger(bo.GetCtx()).Info("2PC commitTS rejected by TiKV, retry with a newer commitTS",
-					zap.Uint64("txnStartTS", c.startTS),
-					zap.Stringer("info", logutil.Hex(rejected)),
-				)
+				hack.Cold(func() {
+					logutil.Logger(bo.GetCtx()).Info("2PC commitTS rejected by TiKV, retry with a newer commitTS",
+						zap.Uint64("txnStartTS", c.startTS),
+						zap.Stringer("info", logutil.Hex(rejected)),
+					)
+				})
 
 				if !batch.isPrimary || !bytes.Equal(rejected.Key, c.primary()) {
-					logutil.Logger(bo.GetCtx()).Error("2PC commitTS rejected by TiKV, but the key is not the primary key",
-						zap.Uint64("txnStartTS", c.startTS),
-						zap.String("key", redact.Key(rejected.Key)),
-						zap.String("primary", redact.Key(c.primary())),
-						zap.Bool("batchIsPrimary", batch.isPrimary))
+					hack.Cold(func() {
+						logutil.Logger(bo.GetCtx()).Error("2PC commitTS rejected by TiKV, but the key is not the primary key",
+							zap.Uint64("txnStartTS", c.startTS),
+							zap.String("key", redact.Key(rejected.Key)),
+							zap.String("primary", redact.Key(c.primary())),
+							zap.Bool("batchIsPrimary", batch.isPrimary))
+					})
 					return errors.New("2PC commitTS rejected by TiKV, but the key is not the primary key")
 				}
 				if !c.isAsyncCommit() {
@@ -205,9 +216,11 @@ func (action actionCommit) handleSingleBatch(c *twoPhaseCommitter, bo *retry.Bac
 				// Update commit ts and retry.
 				commitTS, err := c.txn.GetTimestampForCommit(bo, c.txn.GetScope())
 				if err != nil {
-					logutil.Logger(bo.GetCtx()).Warn("2PC get commitTS failed",
-						zap.Error(err),
-						zap.Uint64("txnStartTS", c.startTS))
+					hack.Cold(func() {
+						logutil.Logger(bo.GetCtx()).Warn("2PC get commitTS failed",
+							zap.Error(err),
+							zap.Uint64("txnStartTS", c.startTS))
+					})
 					return err
 				}
 
@@ -225,29 +238,33 @@ func (action actionCommit) handleSingleBatch(c *twoPhaseCommitter, bo *retry.Bac
 			if c.mu.committed {
 				// No secondary key could be rolled back after it's primary key is committed.
 				// There must be a serious bug somewhere.
-				hexBatchKeys := func(keys [][]byte) []string {
-					var res []string
-					for _, k := range keys {
-						res = append(res, redact.Key(k))
+				hack.Cold(func() {
+					hexBatchKeys := func(keys [][]byte) []string {
+						var res []string
+						for _, k := range keys {
+							res = append(res, redact.Key(k))
+						}
+						return res
 					}
-					return res
-				}
-				logutil.Logger(bo.GetCtx()).Error("2PC failed commit key after primary key committed",
-					zap.Error(err),
-					zap.Uint64("txnStartTS", c.startTS),
-					zap.Uint64("commitTS", c.commitTS),
-					zap.Strings("keys", hexBatchKeys(keys)),
-					zap.Uint64("sessionID", c.sessionID),
-					zap.String("debugInfo", tikverr.ExtractDebugInfoStrFromKeyErr(keyErr)))
+					logutil.Logger(bo.GetCtx()).Error("2PC failed commit key after primary key committed",
+						zap.Error(err),
+						zap.Uint64("txnStartTS", c.startTS),
+						zap.Uint64("commitTS", c.commitTS),
+						zap.Strings("keys", hexBatchKeys(keys)),
+						zap.Uint64("sessionID", c.sessionID),
+						zap.String("debugInfo", tikverr.ExtractDebugInfoStrFromKeyErr(keyErr)))
+				})
 				return err
 			}
 			// The transaction maybe rolled back by concurrent transactions.
-			logutil.Logger(bo.GetCtx()).Debug("2PC failed commit primary key",
-				zap.Error(err),
-				zap.Uint64("txnStartTS", c.startTS),
-				zap.Uint64("commitTS", c.commitTS),
-				zap.Uint64("sessionID", c.sessionID),
-			)
+			hack.Cold(func() {
+				logutil.Logger(bo.GetCtx()).Debug("2PC failed commit primary key",
+					zap.Error(err),
+					zap.Uint64("txnStartTS", c.startTS),
+					zap.Uint64("commitTS", c.commitTS),
+					zap.Uint64("sessionID", c.sessionID),
+				)
+			})
 			return err
 		}
 		if batch.isPrimary && !c.isAsyncCommit() {
@@ -262,9 +279,11 @@ func (action actionCommit) handleSingleBatch(c *twoPhaseCommitter, bo *retry.Bac
 	// We mark transaction's status committed when we receive the first success response.
 	c.mu.committed = true
 	if trace.IsCategoryEnabled(trace.CategoryTxn2PC) {
-		trace.TraceEvent(bo.GetCtx(), trace.CategoryTxn2PC, "commit.batch.result",
-			zap.Uint64("regionID", batch.region.GetID()),
-			zap.Bool("success", true))
+		hack.Cold(func() {
+			trace.TraceEvent(bo.GetCtx(), trace.CategoryTxn2PC, "commit.batch.result",
+				zap.Uint64("regionID", batch.region.GetID()),
+				zap.Bool("success", true))
+		})
 	}
 	return nil
 }
