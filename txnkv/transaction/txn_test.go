@@ -1831,3 +1831,30 @@ func TestCommitRUReplicaFactor(t *testing.T) {
 	require.EqualValues(t, 1, locate.ResourceControlReplicaCount(nil))
 	require.EqualValues(t, 1, txnFileReplicaCount(nil))
 }
+
+func TestAsyncPessimisticRollbackReadsVarsBeforeReturning(t *testing.T) {
+	key := []byte("key")
+	txn := newTestTxn(t, 1)
+	txn.KVTxn.store = &recorderStore{mockStore: txn.store, ctx: context.Background()}
+	txn.SetPessimistic(true)
+	txn.store.client.onSend = func(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+		switch req.Type {
+		case tikvrpc.CmdPessimisticLock:
+			return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{}}, nil
+		case tikvrpc.CmdPessimisticRollback:
+			return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticRollbackResponse{}}, nil
+		default:
+			return nil, errors.Errorf("unexpected RPC command: %s", req.Type)
+		}
+	}
+	lockCtx := kv.NewLockCtx(2, kv.LockNoWait, time.Now())
+	require.NoError(t, txn.lockKeys(context.Background(), lockCtx, nil, key))
+	txn.committer.close()
+
+	// The caller does not always wait for the rollback, so it can change the variables while the rollback is still
+	// running. The race detector reports the rollback goroutine if it reads them.
+	done := txn.asyncPessimisticRollback(context.Background(), [][]byte{key}, 0)
+	killed := uint32(0)
+	txn.SetVars(kv.NewVariables(&killed))
+	<-done
+}

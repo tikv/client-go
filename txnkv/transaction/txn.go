@@ -2197,6 +2197,8 @@ func (txn *KVTxn) asyncPessimisticRollback(ctx context.Context, keys [][]byte, s
 	// The caller's context is often already canceled when the locks need to be rolled back, e.g. the statement that
 	// requested the locks was killed. Do not let that cancellation abort the rollback.
 	ctx, cancel := newAsyncCleanupContext(txn.store.Ctx(), ctx)
+	// Read txn.vars here, not in the goroutine: the caller may return and change them before the goroutine runs.
+	bo := newCleanupBackoffer(ctx, pessimisticRollbackMaxBackoff, txn.vars)
 	done := make(chan struct{})
 	txn.store.WaitGroup().Add(1)
 	go func() {
@@ -2219,7 +2221,7 @@ func (txn *KVTxn) asyncPessimisticRollback(ctx context.Context, keys [][]byte, s
 			}
 		}
 
-		err := committer.pessimisticRollbackMutations(newCleanupBackoffer(ctx, pessimisticRollbackMaxBackoff, txn.vars), &PlainMutations{keys: keys})
+		err := committer.pessimisticRollbackMutations(bo, &PlainMutations{keys: keys})
 		if err != nil {
 			logutil.Logger(ctx).Warn("[kv] pessimisticRollback failed.", zap.Error(err))
 		}
