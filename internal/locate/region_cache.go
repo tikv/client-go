@@ -1947,9 +1947,14 @@ func (c *RegionCache) OnSendFail(bo *retry.Backoffer, ctx *RPCContext, scheduleR
 	}
 
 	rs := r.getStore()
+	// A refresh can change the access list without changing the region version.
+	accessIdx := rs.getAccessIndex(ctx.AccessMode, ctx.Store)
+	if accessIdx == -1 {
+		return
+	}
 
 	if err != nil {
-		storeIdx, s := rs.accessStore(ctx.AccessMode, ctx.AccessIdx)
+		storeIdx, s := rs.accessStore(ctx.AccessMode, accessIdx)
 
 		// invalidate regions in store.
 		c.markRegionNeedBeRefill(s, storeIdx, rs)
@@ -1957,13 +1962,13 @@ func (c *RegionCache) OnSendFail(bo *retry.Backoffer, ctx *RPCContext, scheduleR
 
 	// try next peer to found new leader.
 	if ctx.AccessMode == tiKVOnly {
-		rs.switchNextTiKVPeer(r, ctx.AccessIdx)
+		rs.switchNextTiKVPeer(r, accessIdx)
 		logutil.Logger(bo.GetCtx()).Info("switch region peer to next due to send request fail",
 			zap.Stringer("current", ctx),
 			zap.Bool("needReload", scheduleReload),
 			zap.Error(err))
 	} else {
-		rs.switchNextFlashPeer(r, ctx.AccessIdx)
+		rs.switchNextFlashPeer(r, accessIdx)
 		logutil.Logger(bo.GetCtx()).Info("switch region tiflash peer to next due to send request fail",
 			zap.Stringer("current", ctx),
 			zap.Bool("needReload", scheduleReload),
@@ -2263,8 +2268,8 @@ func (mu *regionIndexMu) insertRegionToCache(cachedRegion *Region, invalidateOld
 		// in the region and the leader info in PD is stale until requests are sent to followers or hibernate timeout.
 		// To solve it, one solution is always to try a different peer if the invalid reason of the old cached region is no-leader.
 		// There is a small probability that the current peer who reports no-leader becomes a leader and TiDB has to retry once in this case.
-		if InvalidReason(atomic.LoadInt32((*int32)(&oldRegion.invalidReason))) == NoLeader {
-			store.workTiKVIdx = (oldRegionStore.workTiKVIdx + 1) % AccessIndex(store.accessStoreNum(tiKVOnly))
+		if tikvNum := store.accessStoreNum(tiKVOnly); tikvNum > 0 && InvalidReason(atomic.LoadInt32((*int32)(&oldRegion.invalidReason))) == NoLeader {
+			store.workTiKVIdx = (oldRegionStore.workTiKVIdx + 1) % AccessIndex(tikvNum)
 		}
 		// Don't refresh TiFlash work idx for region. Otherwise, it will always goto a invalid store which
 		// is under transferring regions.
@@ -2834,6 +2839,9 @@ func (c *RegionCache) GetCachedRegionWithRLock(regionID RegionVerID) (r *Region)
 }
 
 func (c *RegionCache) getStoreAddr(bo *retry.Backoffer, region *Region, store *Store) (addr string, err error) {
+	if store == nil {
+		return "", nil
+	}
 	state := store.getResolveState()
 	switch state {
 	case resolved, needCheck:
@@ -3265,7 +3273,7 @@ func (r *Region) GetMeta() *metapb.Region {
 // GetLeaderPeerID returns leader peer ID.
 func (r *Region) GetLeaderPeerID() uint64 {
 	store := r.getStore()
-	if int(store.workTiKVIdx) >= store.accessStoreNum(tiKVOnly) {
+	if store == nil || store.workTiKVIdx < 0 || int(store.workTiKVIdx) >= store.accessStoreNum(tiKVOnly) {
 		return 0
 	}
 	storeIdx, _ := store.accessStore(tiKVOnly, store.workTiKVIdx)
@@ -3275,7 +3283,7 @@ func (r *Region) GetLeaderPeerID() uint64 {
 // GetLeaderStoreID returns the store ID of the leader region.
 func (r *Region) GetLeaderStoreID() uint64 {
 	store := r.getStore()
-	if store == nil || int(store.workTiKVIdx) >= store.accessStoreNum(tiKVOnly) {
+	if store == nil || store.workTiKVIdx < 0 || int(store.workTiKVIdx) >= store.accessStoreNum(tiKVOnly) {
 		return 0
 	}
 	storeIdx, _ := store.accessStore(tiKVOnly, store.workTiKVIdx)
@@ -3283,6 +3291,9 @@ func (r *Region) GetLeaderStoreID() uint64 {
 }
 
 func (r *Region) getKvStorePeer(rs *regionStore, aidx AccessIndex) (store *Store, peer *metapb.Peer, accessIdx AccessIndex, storeIdx int) {
+	if aidx < 0 || int(aidx) >= rs.accessStoreNum(tiKVOnly) {
+		return
+	}
 	storeIdx, store = rs.accessStore(tiKVOnly, aidx)
 	peer = r.meta.Peers[storeIdx]
 	accessIdx = aidx
@@ -3395,7 +3406,7 @@ retry:
 	}
 	newRegionStore := oldRegionStore.clone()
 	newRegionStore.workTiKVIdx = leaderIdx
-	newRegionStore.storeEpochs[leaderIdx] = atomic.LoadUint32(&newRegionStore.stores[leaderIdx].epoch)
+	newRegionStore.storeEpochs[globalStoreIdx] = atomic.LoadUint32(&newRegionStore.stores[globalStoreIdx].epoch)
 	if !r.compareAndSwapStore(oldRegionStore, newRegionStore) {
 		goto retry
 	}
@@ -3445,17 +3456,22 @@ func (r *Region) switchWorkLeaderToPeerIfOnStore(peer *metapb.Peer, oldStoreID u
 }
 
 func (r *regionStore) switchNextFlashPeer(rr *Region, currentPeerIdx AccessIndex) {
-	nextIdx := (currentPeerIdx + 1) % AccessIndex(r.accessStoreNum(tiFlashOnly))
+	flashNum := r.accessStoreNum(tiFlashOnly)
+	if flashNum == 0 {
+		return
+	}
+	nextIdx := (currentPeerIdx + 1) % AccessIndex(flashNum)
 	newRegionStore := r.clone()
 	newRegionStore.workTiFlashIdx.Store(int32(nextIdx))
 	rr.compareAndSwapStore(r, newRegionStore)
 }
 
 func (r *regionStore) switchNextTiKVPeer(rr *Region, currentPeerIdx AccessIndex) {
-	if r.workTiKVIdx != currentPeerIdx {
+	tikvNum := r.accessStoreNum(tiKVOnly)
+	if tikvNum == 0 || r.workTiKVIdx != currentPeerIdx {
 		return
 	}
-	nextIdx := (currentPeerIdx + 1) % AccessIndex(r.accessStoreNum(tiKVOnly))
+	nextIdx := (currentPeerIdx + 1) % AccessIndex(tikvNum)
 	newRegionStore := r.clone()
 	newRegionStore.workTiKVIdx = nextIdx
 	rr.compareAndSwapStore(r, newRegionStore)
