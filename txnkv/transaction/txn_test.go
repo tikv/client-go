@@ -1638,7 +1638,10 @@ func (*sharedPrimaryCommitStore) IsClose() bool                            { ret
 func newSharedPrimaryTestTxn(t *testing.T) (*testTxn, *sharedPrimaryCommitStore) {
 	t.Helper()
 	startTS := oracle.GoTimeToTS(time.Now())
-	txn := newTestTxn(t, startTS)
+	txn := newTestTxnWithOptions(t, startTS, &TxnOptions{
+		StartTS:  &startTS,
+		TxnScope: oracle.GlobalTxnScope,
+	})
 	txn.SetPessimistic(true)
 	store := &sharedPrimaryCommitStore{
 		recorderStore: &recorderStore{mockStore: txn.store},
@@ -1682,4 +1685,11 @@ func TestSharedPrimaryCommitsWithOrdinary2PC(t *testing.T) {
 	m.store.WaitGroup().Wait()
 	require.NoError(t, err)
 	require.Equal(t, []tikvrpc.CmdType{tikvrpc.CmdPessimisticLock, tikvrpc.CmdPrewrite, tikvrpc.CmdCommit}, m.recordedCalls())
+	require.Equal(t, oracle.GlobalTxnScope, m.txn.GetScope())
+	require.True(t, m.txn.committer.hasSharedLocks)
+	require.False(t, m.txn.committer.checkOnePC())
+	require.False(t, m.txn.committer.checkAsyncCommit())
+	m.txn.committer.hasSharedLocks = false
+	require.True(t, m.txn.committer.checkOnePC())
+	require.True(t, m.txn.committer.checkAsyncCommit())
 }

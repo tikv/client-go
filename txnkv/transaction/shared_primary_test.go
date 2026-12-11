@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/dgryski/go-farm"
+	pingcaperrors "github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/errorpb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -320,6 +321,17 @@ func TestAggressiveStageAfterSharedRead(t *testing.T) {
 		require.False(t, m.txn.IsInAggressiveLockingMode())
 		require.False(t, m.txn.aggressiveLockingDisabled)
 		require.Panics(t, func() { m.txn.DoneAggressiveLocking(ctx) })
+	})
+	t.Run("optimistic txn rejects aggressive locking on shared read", func(t *testing.T) {
+		m := newSharedPrimaryMock(t)
+		m.txn.SetPessimistic(false)
+		m.txn.StartAggressiveLocking()
+		err := m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+1), []byte("key"))
+		require.ErrorContains(t, err, "trying to perform aggressive locking in optimistic transaction")
+		require.True(t, m.txn.IsInAggressiveLockingMode())
+		require.False(t, m.txn.aggressiveLockingDisabled)
+		require.Zero(t, m.lockCalls.Load())
+		m.txn.CancelAggressiveLocking(ctx)
 	})
 }
 
@@ -900,6 +912,22 @@ func TestSharedReadWriteConflictWaitsForRollback(t *testing.T) {
 		})
 	})
 
+	t.Run("rollback error redacts key when log redaction is enabled", func(t *testing.T) {
+		orig := pingcaperrors.RedactLogEnabled.Load()
+		pingcaperrors.RedactLogEnabled.Store(pingcaperrors.RedactLogEnable)
+		t.Cleanup(func() { pingcaperrors.RedactLogEnabled.Store(orig) })
+		m := setupTwoRegion(t)
+		m.onRoll = func(context.Context, *tikvrpc.Request) (*tikvrpc.Response, error) {
+			return rollbackAbortResp("rollback failed"), nil
+		}
+		err := m.txn.LockKeys(context.Background(), sharedReadCtx(m.txn.StartTS()+1), keyA, keyB)
+		var lost *tikverr.ErrSharedLockLost
+		require.ErrorAs(t, err, &lost)
+		require.Equal(t, []byte{'?'}, lost.Key)
+		require.NotContains(t, err.Error(), string(keyA))
+		m.store.WaitGroup().Wait()
+	})
+
 	t.Run("respects MaxExecutionDeadline", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			lockCtx := sharedReadCtx(2)
@@ -1006,6 +1034,44 @@ func TestCommitDrainsPendingRollbacks(t *testing.T) {
 			gate.unblock()
 			m.store.WaitGroup().Wait()
 			require.NoError(t, m.txn.Rollback())
+		})
+	})
+
+	t.Run("failed first shared read rollback drains before committing unrelated key", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			keyA, keyB, keyC := []byte("k1"), []byte("k2"), []byte("k3")
+			m := newTwoRegionMock(t, keyB)
+			var prewrites atomic.Int32
+			m.onLock = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+				if bytes.Equal(req.PessimisticLock().Mutations[0].Key, keyB) {
+					return recentLockedResp(keyB, m.txn.StartTS()+1), nil
+				}
+				return lockResp(&kvrpcpb.PessimisticLockResponse{}), nil
+			}
+			m.onPre = func(*kvrpcpb.PrewriteRequest) (*tikvrpc.Response, error) {
+				prewrites.Add(1)
+				return &tikvrpc.Response{Resp: &kvrpcpb.PrewriteResponse{}}, nil
+			}
+			gate := m.gateRollback(t, func(context.Context) (*tikvrpc.Response, error) {
+				return nil, context.Canceled
+			})
+			require.ErrorIs(t, m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+1, kv.LockNoWait), keyA, keyB), tikverr.ErrLockAcquireFailAndNoWaitSet)
+			require.False(t, m.txn.usesSharedLockPrimary)
+			<-gate.started
+			require.NoError(t, m.txn.Set(keyC, []byte("val")))
+
+			done := make(chan error, 1)
+			go func() { done <- m.txn.Commit(ctx) }()
+			synctest.Wait()
+			require.Empty(t, done)
+			gate.unblock()
+			var lost *tikverr.ErrSharedLockLost
+			require.ErrorAs(t, <-done, &lost)
+			require.Equal(t, keyA, lost.Key)
+			require.Zero(t, prewrites.Load())
+			require.True(t, m.txn.Valid())
+			require.NoError(t, m.txn.Rollback())
+			m.store.WaitGroup().Wait()
 		})
 	})
 
@@ -1125,7 +1191,7 @@ func TestFailedSharedReadDoesNotEnableSharedPrimary(t *testing.T) {
 // Pipelined flush expands SharedLockInfos holders for lock resolution and returns early optimistic WriteConflict.
 func TestPipelinedFlushSharedLockHolders(t *testing.T) {
 	key := []byte("flush-key")
-	runFlush := func(t *testing.T, pessimistic bool, holders []*kvrpcpb.LockInfo) (error, []uint64) {
+	runFlush := func(t *testing.T, pessimistic bool, holders []*kvrpcpb.LockInfo) ([]uint64, error) {
 		t.Helper()
 		m := newSharedPrimaryMock(t)
 		m.txn.SetPessimistic(pessimistic)
@@ -1154,10 +1220,10 @@ func TestPipelinedFlushSharedLockHolders(t *testing.T) {
 			region:    locate.NewRegionVerID(1, 0, 0),
 			mutations: &PlainMutations{keys: [][]byte{key}, values: [][]byte{[]byte("v")}, ops: []kvrpcpb.Op{kvrpcpb.Op_Put}, flags: []CommitterMutationFlags{0}},
 		}
-		return actionPipelinedFlush{generation: 1}.handleSingleBatch(c, retry.NewBackofferWithVars(context.Background(), 5000, m.txn.vars), batch), checked
+		return checked, actionPipelinedFlush{generation: 1}.handleSingleBatch(c, retry.NewBackofferWithVars(context.Background(), 5000, m.txn.vars), batch)
 	}
 
-	err, checked := runFlush(t, true, []*kvrpcpb.LockInfo{
+	checked, err := runFlush(t, true, []*kvrpcpb.LockInfo{
 		{Key: key, PrimaryLock: []byte("p1"), LockVersion: 11, LockType: kvrpcpb.Op_Lock},
 		{Key: key, PrimaryLock: []byte("p2"), LockVersion: 22, LockType: kvrpcpb.Op_Lock},
 	})
@@ -1165,7 +1231,7 @@ func TestPipelinedFlushSharedLockHolders(t *testing.T) {
 	require.ElementsMatch(t, []uint64{11, 22}, checked)
 
 	newerTS := ^uint64(0) - 1
-	err, checked = runFlush(t, false, []*kvrpcpb.LockInfo{
+	checked, err = runFlush(t, false, []*kvrpcpb.LockInfo{
 		{Key: key, PrimaryLock: []byte("p3"), LockVersion: newerTS, LockType: kvrpcpb.Op_Lock},
 	})
 	var conflict *tikverr.ErrWriteConflict

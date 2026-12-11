@@ -837,8 +837,8 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 		if abortErr := txn.getSharedLockAbortErr(); abortErr != nil {
 			return abortErr
 		}
-		if txn.usesSharedLockPrimary && txn.pendingRollbacksCount.Load() > 0 {
-			if err := txn.waitAllPendingRollbacks(ctx); err != nil {
+		if txn.pendingRollbacksCount.Load() > 0 {
+			if err := txn.waitSharedAbortPendingRollbacks(ctx); err != nil {
 				return err
 			}
 			if abortErr := txn.getSharedLockAbortErr(); abortErr != nil {
@@ -1774,6 +1774,12 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 	if err := txn.getTxnStateErr(); err != nil {
 		return err
 	}
+	if !txn.IsPessimistic() && txn.IsInAggressiveLockingMode() {
+		return errors.New("trying to perform aggressive locking in optimistic transaction")
+	}
+	if lockCtx.InShareMode && txn.IsPipelined() {
+		return errors.New("shared lock is not supported in pipelined transaction")
+	}
 	nativeSharedRead := lockCtx.InShareMode && lockCtx.AllowSharedLockPrimary
 	if nativeSharedRead && lockCtx.ForUpdateTS == 0 {
 		return errors.New("shared primary lock requires ForUpdateTS to be greater than zero")
@@ -1808,13 +1814,6 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 			}
 		}
 	}()
-
-	if !txn.IsPessimistic() && txn.IsInAggressiveLockingMode() {
-		return errors.New("trying to perform aggressive locking in optimistic transaction")
-	}
-	if lockCtx.InShareMode && txn.IsPipelined() {
-		return errors.New("shared lock is not supported in pipelined transaction")
-	}
 
 	if lockCtx.InShareMode {
 		// create shared lock span in tracing.
@@ -2231,19 +2230,24 @@ func newCleanupBackoffer(ctx context.Context, maxSleep int, vars *tikv.Variables
 }
 
 type pessimisticRollbackResult struct {
-	done        chan struct{}
-	err         error // published by closing done
-	firstKey    []byte
-	forUpdateTS uint64
-	isShared    bool
+	done             chan struct{}
+	err              error // published by closing done
+	firstKey         []byte
+	forUpdateTS      uint64
+	isShared         bool
+	abortSharedOnErr bool
 }
 
 func (r *pessimisticRollbackResult) sharedLockAbortErr(startTS uint64) error {
-	return errors.WithStack(&tikverr.ErrSharedLockLost{
+	keyErr := &kvrpcpb.KeyError{
 		SharedLockLost: &kvrpcpb.SharedLockLost{
 			StartTs: startTS,
 			Key:     r.firstKey,
 		},
+	}
+	redact.RedactKeyErrIfNecessary(keyErr)
+	return errors.WithStack(&tikverr.ErrSharedLockLost{
+		SharedLockLost: keyErr.SharedLockLost,
 	})
 }
 
@@ -2322,12 +2326,12 @@ func (txn *KVTxn) waitForPendingRollbacks(ctx context.Context, lockCtx *tikv.Loc
 	abortSharedOnErr := nativeSharedRead || txn.usesSharedLockPrimary
 	txn.pendingRollbacks.Range(func(batchVal, keySet any) bool {
 		batch := batchVal.(*pessimisticRollbackResult)
-		if !(batch.isShared ||
-			lockCtx.InShareMode ||
-			lockCtx.LockOnlyIfExists ||
-			lockCtx.ForUpdateTS == 0 ||
-			batch.forUpdateTS == 0 ||
-			lockCtx.ForUpdateTS <= batch.forUpdateTS) {
+		if !batch.isShared &&
+			!lockCtx.InShareMode &&
+			!lockCtx.LockOnlyIfExists &&
+			lockCtx.ForUpdateTS != 0 &&
+			batch.forUpdateTS != 0 &&
+			lockCtx.ForUpdateTS > batch.forUpdateTS {
 			return true
 		}
 		rolledBackKeys := keySet.(map[string]struct{})
@@ -2337,7 +2341,7 @@ func (txn *KVTxn) waitForPendingRollbacks(ctx context.Context, lockCtx *tikv.Loc
 			}
 			select {
 			case <-batch.done:
-				err = txn.rollbackDoneErr(batch, abortSharedOnErr)
+				err = txn.rollbackDoneErr(batch, abortSharedOnErr || batch.abortSharedOnErr)
 			default:
 				if deadlineCh == nil {
 					if err = checkMaxExecutionTimeExceeded(lockCtx, time.Now()); err != nil {
@@ -2348,7 +2352,7 @@ func (txn *KVTxn) waitForPendingRollbacks(ctx context.Context, lockCtx *tikv.Loc
 						deadlineCh = timer.C
 					}
 				}
-				err = txn.waitRollbackResult(ctx, lockCtx, deadlineCh, batch, abortSharedOnErr)
+				err = txn.waitRollbackResult(ctx, lockCtx, deadlineCh, batch, abortSharedOnErr || batch.abortSharedOnErr)
 			}
 			break
 		}
@@ -2357,12 +2361,15 @@ func (txn *KVTxn) waitForPendingRollbacks(ctx context.Context, lockCtx *tikv.Loc
 	return err
 }
 
-func (txn *KVTxn) waitAllPendingRollbacks(ctx context.Context) (err error) {
+func (txn *KVTxn) waitSharedAbortPendingRollbacks(ctx context.Context) (err error) {
 	if txn.pendingRollbacksCount.Load() == 0 {
 		return nil
 	}
 	txn.pendingRollbacks.Range(func(batchVal, _ any) bool {
 		batch := batchVal.(*pessimisticRollbackResult)
+		if !txn.usesSharedLockPrimary && !batch.abortSharedOnErr {
+			return true
+		}
 		select {
 		case <-batch.done:
 			return true
@@ -2398,7 +2405,7 @@ func (txn *KVTxn) waitCommitPendingRollbacks(ctx context.Context, mutations Comm
 				forUpdateTS > 0 && batch.forUpdateTS > 0 && forUpdateTS > batch.forUpdateTS {
 				continue
 			}
-			err = txn.waitRollbackResult(ctx, nil, nil, batch, txn.usesSharedLockPrimary)
+			err = txn.waitRollbackResult(ctx, nil, nil, batch, txn.usesSharedLockPrimary || batch.abortSharedOnErr)
 			break
 		}
 		return err == nil
@@ -2452,10 +2459,11 @@ func (txn *KVTxn) startAsyncPessimisticRollback(
 		keySet[string(cloned)] = struct{}{}
 	}
 	result := &pessimisticRollbackResult{
-		done:        make(chan struct{}),
-		firstKey:    rollbackKeys[0],
-		forUpdateTS: committer.forUpdateTS,
-		isShared:    isShared,
+		done:             make(chan struct{}),
+		firstKey:         rollbackKeys[0],
+		forUpdateTS:      committer.forUpdateTS,
+		isShared:         isShared,
+		abortSharedOnErr: abortSharedOnErr,
 	}
 	txn.pendingRollbacks.Store(result, keySet)
 	txn.pendingRollbacksCount.Add(1)
