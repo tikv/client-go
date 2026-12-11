@@ -150,8 +150,9 @@ type twoPhaseCommitter struct {
 
 	mu struct {
 		sync.RWMutex
-		undeterminedErr error // undeterminedErr saves the rpc error we encounter when commit primary key.
-		committed       bool
+		undeterminedErr  error // An error that leaves the commit outcome unknown.
+		asyncPrewriteErr error // A lost async prewrite response, pending the other batches' responses.
+		committed        bool
 	}
 	syncLog bool
 	// For pessimistic transaction
