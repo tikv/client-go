@@ -262,3 +262,144 @@ func TestDiscardValues(t *testing.T) {
 		tree.Set([]byte{3}, []byte{4})
 	})
 }
+
+func encodeTableKey(tid int64, suffix byte) []byte {
+	var k [10]byte
+	k[0] = 't'
+	u := uint64(tid) ^ 0x8000000000000000
+	k[1] = byte(u >> 56)
+	k[2] = byte(u >> 48)
+	k[3] = byte(u >> 40)
+	k[4] = byte(u >> 32)
+	k[5] = byte(u >> 24)
+	k[6] = byte(u >> 16)
+	k[7] = byte(u >> 8)
+	k[8] = byte(u)
+	k[9] = suffix
+	return k[:]
+}
+
+func TestARTDirtyTableTrackingAndReset(t *testing.T) {
+	tree := New()
+	require.False(t, tree.HasDirtyTablePrefix())
+	require.False(t, tree.MaybeHasTableID(42))
+	ids, ok, exact := tree.DirtyTableIDsExact(nil)
+	require.True(t, ok)
+	require.True(t, exact)
+	require.Empty(t, ids)
+
+	// Flags-only update does not mark table dirty.
+	k1 := encodeTableKey(42, 1)
+	tree.Set(k1, nil, kv.SetKeyLocked)
+	require.False(t, tree.HasDirtyTablePrefix())
+
+	// Non-table key does not mark table dirty.
+	tree.Set([]byte("m_meta_key"), []byte("v"))
+	require.False(t, tree.HasDirtyTablePrefix())
+	require.False(t, tree.MaybeHasTableID(42))
+
+	// Table keys (including negative table IDs) are tracked accurately.
+	tree.Set(k1, []byte("v1"))
+	tree.Set(encodeTableKey(-7, 2), []byte("v2"))
+	require.True(t, tree.HasDirtyTablePrefix())
+	require.True(t, tree.MaybeHasTableID(42))
+	require.True(t, tree.MaybeHasTableID(-7))
+	require.False(t, tree.MaybeHasTableID(99))
+	ids, ok, exact = tree.DirtyTableIDsExact(nil)
+	require.True(t, ok)
+	require.True(t, exact)
+	require.ElementsMatch(t, []int64{42, -7}, ids)
+
+	// Staging Cleanup marks hadRevert so exact becomes false while entries remain.
+	h := tree.Staging()
+	tree.Set(encodeTableKey(100, 3), []byte("v3"))
+	tree.Cleanup(h)
+	_, ok, exact = tree.DirtyTableIDsExact(nil)
+	require.True(t, ok)
+	require.False(t, exact)
+
+	// Overflow > 16 distinct tables degrades conservatively.
+	for tid := int64(200); tid < 225; tid++ {
+		tree.Set(encodeTableKey(tid, 1), []byte("v"))
+	}
+	require.True(t, tree.HasDirtyTablePrefix())
+	require.True(t, tree.MaybeHasTableID(999999))
+	_, ok, exact = tree.DirtyTableIDsExact(nil)
+	require.False(t, ok)
+	require.False(t, exact)
+
+	// Populate node expansions (node4->16->48->256), then Reset.
+	for i := 0; i < 300; i++ {
+		tree.Set([]byte{'k', byte(i >> 8), byte(i)}, []byte("val"))
+	}
+	tree.Reset()
+	require.EqualValues(t, 0, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+	require.False(t, tree.HasDirtyTablePrefix())
+	ids, ok, exact = tree.DirtyTableIDsExact(nil)
+	require.True(t, ok)
+	require.True(t, exact)
+	require.Empty(t, ids)
+
+	// Re-inserting after Reset must work cleanly with cleared free lists.
+	for i := 0; i < 128; i++ {
+		k := []byte{'r', byte(i)}
+		tree.Set(k, []byte{byte(i)})
+	}
+	for i := 0; i < 128; i++ {
+		v, err := tree.Get([]byte{'r', byte(i)})
+		require.NoError(t, err)
+		require.Equal(t, []byte{byte(i)}, v)
+	}
+}
+
+func TestARTResetPreservesLiveSnapshotCount(t *testing.T) {
+	t.Run("open A, Reset, open B, close A, close B", func(t *testing.T) {
+		tree := New()
+		for i := 0; i < 32; i++ {
+			tree.Set([]byte{'a', byte(i)}, []byte("v1"))
+		}
+		iterA := tree.GetSnapshot().NewSnapshotIterator(nil, nil, false)
+		require.EqualValues(t, 1, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+
+		tree.Reset()
+		require.EqualValues(t, 1, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+		require.Empty(t, tree.allocator.nodeAllocator.freeNode4)
+		require.Empty(t, tree.allocator.nodeAllocator.unusedNode4)
+
+		iterB := tree.GetSnapshot().NewSnapshotIterator(nil, nil, false)
+		require.EqualValues(t, 2, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+
+		// Trigger node4 -> node16 -> node48 expansion while iterB is open;
+		// replaced nodes must go to unused lists rather than free lists.
+		for i := 0; i < 32; i++ {
+			tree.Set([]byte{'b', byte(i)}, []byte("v2"))
+		}
+		require.NotEmpty(t, tree.allocator.nodeAllocator.unusedNode4)
+		require.Empty(t, tree.allocator.nodeAllocator.freeNode4)
+
+		// Closing iterA while iterB is still open must NOT release unused nodes.
+		iterA.Close()
+		require.EqualValues(t, 1, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+		require.NotEmpty(t, tree.allocator.nodeAllocator.unusedNode4)
+		require.Empty(t, tree.allocator.nodeAllocator.freeNode4)
+
+		// Closing iterB drops count to 0 and moves unused nodes to free lists.
+		iterB.Close()
+		require.EqualValues(t, 0, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+		require.Empty(t, tree.allocator.nodeAllocator.unusedNode4)
+		require.NotEmpty(t, tree.allocator.nodeAllocator.freeNode4)
+	})
+
+	t.Run("open A, Reset, close A does not underflow", func(t *testing.T) {
+		tree := New()
+		tree.Set([]byte("k1"), []byte("v1"))
+		iterA := tree.GetSnapshot().NewSnapshotIterator(nil, nil, false)
+		require.EqualValues(t, 1, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+
+		tree.Reset()
+		require.EqualValues(t, 1, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+
+		iterA.Close()
+		require.EqualValues(t, 0, tree.allocator.nodeAllocator.blockedSnapshotCnt.Load())
+	})
+}
