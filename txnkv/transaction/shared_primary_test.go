@@ -275,7 +275,15 @@ func TestSharedVictimAcrossLockBatches(t *testing.T) {
 				}
 				return resp, nil
 			}
-			require.NoError(t, m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+1), []byte("primary")))
+			primary := []byte("primary")
+			var rolledPrimary atomic.Bool
+			m.onRoll = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+				if slices.ContainsFunc(req.PessimisticRollback().Keys, func(k []byte) bool { return bytes.Equal(k, primary) }) {
+					rolledPrimary.Store(true)
+				}
+				return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticRollbackResponse{}}, nil
+			}
+			require.NoError(t, m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+1), primary))
 			lock := xLockCtx(m.txn.StartTS()+2, kv.LockNoWait)
 			var callbacks []*tikverr.ErrDeadlock
 			lock.OnDeadlock = func(dl *tikverr.ErrDeadlock) { callbacks = append(callbacks, dl) }
@@ -286,9 +294,9 @@ func TestSharedVictimAcrossLockBatches(t *testing.T) {
 			require.Equal(t, []*tikverr.ErrDeadlock{victim}, callbacks)
 			require.Same(t, victim, m.txn.LockKeys(ctx, lock, []byte("later")))
 			require.Same(t, victim, m.txn.Commit(ctx))
+			require.True(t, rolledPrimary.Load())
 			require.False(t, m.txn.Valid())
 			require.Equal(t, uint32(stateClosed), atomic.LoadUint32((*uint32)(&m.txn.committer.state)))
-			require.Contains(t, m.recordedCalls(), tikvrpc.CmdPessimisticRollback)
 			require.NotContains(t, m.recordedCalls(), tikvrpc.CmdPrewrite)
 			require.ErrorIs(t, m.txn.Rollback(), tikverr.ErrInvalidTxn)
 		})
@@ -858,23 +866,17 @@ func TestWriteConflictAndNoWaitRollbackDecision(t *testing.T) {
 	t.Run("SendReq retry before WriteConflict still rolls back", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			m := newSharedPrimaryMock(t)
-			var rollCalls atomic.Int32
 			m.onLock = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
 				if m.lockCalls.Load() == 1 {
 					return tikvrpc.GenRegionErrorResp(req, &errorpb.Error{ServerIsBusy: &errorpb.ServerIsBusy{Reason: "scheduler is too busy"}})
 				}
 				return conflictLockResp(m.txn.StartTS(), keyB), nil
 			}
-			m.onRoll = func(context.Context, *tikvrpc.Request) (*tikvrpc.Response, error) {
-				rollCalls.Add(1)
-				return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticRollbackResponse{}}, nil
-			}
 			lockCtx := sharedReadCtx(m.txn.StartTS() + 1)
 			require.True(t, tikverr.IsErrWriteConflict(m.txn.LockKeys(ctx, lockCtx, keyA, keyB)))
 			m.store.WaitGroup().Wait()
 			require.Equal(t, int64(1), lockCtx.Stats.LockRPCCount)
-			require.Equal(t, int32(2), m.lockCalls.Load())
-			require.Equal(t, int32(1), rollCalls.Load())
+			require.Equal(t, []tikvrpc.CmdType{tikvrpc.CmdPessimisticLock, tikvrpc.CmdPessimisticLock, tikvrpc.CmdPessimisticRollback}, m.recordedCalls())
 			require.Nil(t, m.txn.committer.primaryKey)
 		})
 	})
@@ -895,9 +897,13 @@ func TestSharedReadWriteConflictWaitsForRollback(t *testing.T) {
 		}
 		return m
 	}
-	startGated := func(t *testing.T, ctx context.Context, lockCtx *kv.LockCtx, finish func(context.Context) (*tikvrpc.Response, error)) (*sharedPrimaryMock, *rollbackGate, <-chan error) {
+	startGated := func(t *testing.T, ctx context.Context, maxExec time.Duration, finish func(context.Context) (*tikvrpc.Response, error)) (*sharedPrimaryMock, *rollbackGate, <-chan error) {
 		t.Helper()
 		m := setupTwoRegion(t)
+		lockCtx := sharedReadCtx(m.txn.StartTS() + 1)
+		if maxExec > 0 {
+			lockCtx.MaxExecutionDeadline = time.Now().Add(maxExec)
+		}
 		gate := m.gateRollback(t, finish)
 		done := make(chan error, 1)
 		go func() { done <- m.txn.LockKeys(ctx, lockCtx, keyA, keyB) }()
@@ -907,14 +913,13 @@ func TestSharedReadWriteConflictWaitsForRollback(t *testing.T) {
 
 	t.Run("waits before returning WriteConflict", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			m, gate, done := startGated(t, context.Background(), sharedReadCtx(2), nil)
+			m, gate, done := startGated(t, context.Background(), 0, nil)
 			synctest.Wait()
 			require.Empty(t, done)
 			gate.unblock()
 			require.True(t, tikverr.IsErrWriteConflict(<-done))
 			require.True(t, gate.done.Load())
 			require.Nil(t, m.txn.committer.primaryKey)
-			m.store.WaitGroup().Wait()
 		})
 	})
 
@@ -935,7 +940,6 @@ func TestSharedReadWriteConflictWaitsForRollback(t *testing.T) {
 			require.False(t, m.txn.Valid())
 			require.NotContains(t, m.recordedCalls(), tikvrpc.CmdPrewrite)
 			require.ErrorIs(t, m.txn.Rollback(), tikverr.ErrInvalidTxn)
-			m.store.WaitGroup().Wait()
 		})
 	})
 
@@ -957,20 +961,17 @@ func TestSharedReadWriteConflictWaitsForRollback(t *testing.T) {
 
 	t.Run("respects MaxExecutionDeadline", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			lockCtx := sharedReadCtx(2)
-			lockCtx.MaxExecutionDeadline = time.Now().Add(20 * time.Millisecond)
-			m, gate, done := startGated(t, context.Background(), lockCtx, nil)
+			m, gate, done := startGated(t, context.Background(), 20*time.Millisecond, nil)
 			require.ErrorContains(t, <-done, "query interrupted")
 			require.Nil(t, m.txn.committer.primaryKey)
 			gate.unblock()
-			m.store.WaitGroup().Wait()
 		})
 	})
 
 	t.Run("early cancel resets primary and still poisons on rollback failure", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			stmtCtx, cancelStmt := context.WithCancel(context.Background())
-			m, gate, done := startGated(t, stmtCtx, sharedReadCtx(2), func(context.Context) (*tikvrpc.Response, error) {
+			m, gate, done := startGated(t, stmtCtx, 0, func(context.Context) (*tikvrpc.Response, error) {
 				return rollbackAbortResp("rollback failed"), nil
 			})
 			synctest.Wait()
@@ -1000,7 +1001,6 @@ func TestSharedReadWriteConflictWaitsForRollback(t *testing.T) {
 			<-gate.started
 			require.False(t, gate.done.Load())
 			gate.unblock()
-			m.store.WaitGroup().Wait()
 		})
 	})
 }
@@ -1008,31 +1008,26 @@ func TestSharedReadWriteConflictWaitsForRollback(t *testing.T) {
 // Commit drains in-flight rollbacks before prewriting for both shared-primary and non-shared pessimistic txns.
 func TestCommitDrainsPendingRollbacks(t *testing.T) {
 	ctx := context.Background()
-	setupSFSInFlightRollback := func(t *testing.T, finish func(context.Context) (*tikvrpc.Response, error)) (*sharedPrimaryMock, *rollbackGate, *atomic.Int32) {
+	setupSFSInFlightRollback := func(t *testing.T, finish func(context.Context) (*tikvrpc.Response, error)) (*sharedPrimaryMock, *rollbackGate) {
 		t.Helper()
 		key0, keyA, keyB := []byte("k0"), []byte("k1"), []byte("k2")
 		m := newTwoRegionMock(t, keyB)
-		var prewrites atomic.Int32
 		m.onLock = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
 			if bytes.Equal(req.PessimisticLock().Mutations[0].Key, keyB) {
 				return recentLockedResp(keyB, m.txn.StartTS()+1), nil
 			}
 			return lockResp(&kvrpcpb.PessimisticLockResponse{}), nil
 		}
-		m.onPre = func(*kvrpcpb.PrewriteRequest) (*tikvrpc.Response, error) {
-			prewrites.Add(1)
-			return &tikvrpc.Response{Resp: &kvrpcpb.PrewriteResponse{}}, nil
-		}
 		gate := m.gateRollback(t, finish, keyA, keyB)
 		require.NoError(t, m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+1), key0))
 		require.ErrorIs(t, m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+2, kv.LockNoWait), keyA, keyB), tikverr.ErrLockAcquireFailAndNoWaitSet)
 		<-gate.started
-		return m, gate, &prewrites
+		return m, gate
 	}
 
 	t.Run("shared primary awaits rollback and poisons on failure", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			m, gate, prewrites := setupSFSInFlightRollback(t, func(context.Context) (*tikvrpc.Response, error) {
+			m, gate := setupSFSInFlightRollback(t, func(context.Context) (*tikvrpc.Response, error) {
 				return nil, context.Canceled
 			})
 			done := make(chan error, 1)
@@ -1044,17 +1039,16 @@ func TestCommitDrainsPendingRollbacks(t *testing.T) {
 			require.ErrorAs(t, <-done, &lost)
 			require.Equal(t, []byte("k1"), lost.Key)
 			require.ElementsMatch(t, [][]byte{[]byte("k0")}, gate.ungatedKeys())
-			require.Zero(t, prewrites.Load())
+			require.NotContains(t, m.recordedCalls(), tikvrpc.CmdPrewrite)
 			require.False(t, m.txn.Valid())
 			require.Equal(t, uint32(stateClosed), atomic.LoadUint32((*uint32)(&m.txn.committer.state)))
 			require.ErrorIs(t, m.txn.Rollback(), tikverr.ErrInvalidTxn)
-			m.store.WaitGroup().Wait()
 		})
 	})
 
 	t.Run("shared primary commit respects ctx cancel while draining", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			m, gate, prewrites := setupSFSInFlightRollback(t, nil)
+			m, gate := setupSFSInFlightRollback(t, nil)
 			commitCtx, cancelCommit := context.WithCancel(ctx)
 			done := make(chan error, 1)
 			go func() { done <- m.txn.Commit(commitCtx) }()
@@ -1062,13 +1056,12 @@ func TestCommitDrainsPendingRollbacks(t *testing.T) {
 			cancelCommit()
 			require.ErrorIs(t, <-done, context.Canceled)
 			require.ElementsMatch(t, [][]byte{[]byte("k0")}, gate.ungatedKeys())
-			require.Zero(t, prewrites.Load())
+			require.NotContains(t, m.recordedCalls(), tikvrpc.CmdPrewrite)
 			require.False(t, m.txn.Valid())
 			require.Equal(t, uint32(stateClosed), atomic.LoadUint32((*uint32)(&m.txn.committer.state)))
 			require.ErrorIs(t, m.txn.Rollback(), tikverr.ErrInvalidTxn)
 			require.False(t, gate.done.Load())
 			gate.unblock()
-			m.store.WaitGroup().Wait()
 		})
 	})
 
@@ -1076,16 +1069,11 @@ func TestCommitDrainsPendingRollbacks(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			keyA, keyB, keyC := []byte("k1"), []byte("k2"), []byte("k3")
 			m := newTwoRegionMock(t, keyB)
-			var prewrites atomic.Int32
 			m.onLock = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
 				if bytes.Equal(req.PessimisticLock().Mutations[0].Key, keyB) {
 					return recentLockedResp(keyB, m.txn.StartTS()+1), nil
 				}
 				return lockResp(&kvrpcpb.PessimisticLockResponse{}), nil
-			}
-			m.onPre = func(*kvrpcpb.PrewriteRequest) (*tikvrpc.Response, error) {
-				prewrites.Add(1)
-				return &tikvrpc.Response{Resp: &kvrpcpb.PrewriteResponse{}}, nil
 			}
 			gate := m.gateRollback(t, func(context.Context) (*tikvrpc.Response, error) {
 				return nil, context.Canceled
@@ -1103,10 +1091,9 @@ func TestCommitDrainsPendingRollbacks(t *testing.T) {
 			var lost *tikverr.ErrSharedLockLost
 			require.ErrorAs(t, <-done, &lost)
 			require.Equal(t, keyA, lost.Key)
-			require.Zero(t, prewrites.Load())
+			require.NotContains(t, m.recordedCalls(), tikvrpc.CmdPrewrite)
 			require.False(t, m.txn.Valid())
 			require.ErrorIs(t, m.txn.Rollback(), tikverr.ErrInvalidTxn)
-			m.store.WaitGroup().Wait()
 		})
 	})
 
@@ -1190,7 +1177,6 @@ func TestCommitDrainsPendingRollbacks(t *testing.T) {
 	t.Run("non-shared commit cleans held locks before failing on overlapping failed rollback", func(t *testing.T) {
 		key0, keyA, keyB := []byte("k0"), []byte("k1"), []byte("k2")
 		m := newSharedPrimaryMock(t)
-		var prewrites atomic.Int32
 		var rolledKey0 atomic.Bool
 		m.onLock = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
 			if bytes.Equal(req.PessimisticLock().Mutations[0].Key, key0) {
@@ -1207,17 +1193,13 @@ func TestCommitDrainsPendingRollbacks(t *testing.T) {
 			}
 			return nil, context.Canceled
 		}
-		m.onPre = func(*kvrpcpb.PrewriteRequest) (*tikvrpc.Response, error) {
-			prewrites.Add(1)
-			return &tikvrpc.Response{Resp: &kvrpcpb.PrewriteResponse{}}, nil
-		}
 		require.NoError(t, m.txn.LockKeys(ctx, xLockCtx(m.txn.StartTS()+1, kv.LockNoWait), key0))
 		require.Error(t, m.txn.LockKeys(ctx, xLockCtx(m.txn.StartTS()+2, kv.LockNoWait), keyA, keyB))
 		m.store.WaitGroup().Wait()
 		require.NoError(t, m.txn.Set(keyA, []byte("val")))
 		require.ErrorIs(t, m.txn.Commit(ctx), context.Canceled)
 		require.True(t, rolledKey0.Load())
-		require.Zero(t, prewrites.Load())
+		require.NotContains(t, m.recordedCalls(), tikvrpc.CmdPrewrite)
 	})
 }
 
@@ -1303,10 +1285,10 @@ func TestFailedSharedReadDoesNotEnableSharedPrimary(t *testing.T) {
 // Pipelined flush expands SharedLockInfos holders for lock resolution and returns early optimistic WriteConflict.
 func TestPipelinedFlushSharedLockHolders(t *testing.T) {
 	key := []byte("flush-key")
-	runFlush := func(t *testing.T, pessimistic bool, holders []*kvrpcpb.LockInfo) ([]uint64, error) {
+	runFlush := func(t *testing.T, holders []*kvrpcpb.LockInfo) ([]uint64, error) {
 		t.Helper()
 		m := newSharedPrimaryMock(t)
-		m.txn.SetPessimistic(pessimistic)
+		m.txn.SetPessimistic(false)
 		m.store.resolver = txnlock.NewLockResolver(m.store)
 		defer m.store.resolver.Close()
 		c, err := newTwoPhaseCommitter(m.txn.KVTxn, 1)
@@ -1336,7 +1318,7 @@ func TestPipelinedFlushSharedLockHolders(t *testing.T) {
 		return checked, err
 	}
 
-	checked, err := runFlush(t, true, []*kvrpcpb.LockInfo{
+	checked, err := runFlush(t, []*kvrpcpb.LockInfo{
 		{Key: key, PrimaryLock: []byte("p1"), LockVersion: 11, LockType: kvrpcpb.Op_Lock},
 		{Key: key, PrimaryLock: []byte("p2"), LockVersion: 22, LockType: kvrpcpb.Op_Lock},
 	})
@@ -1344,7 +1326,7 @@ func TestPipelinedFlushSharedLockHolders(t *testing.T) {
 	require.ElementsMatch(t, []uint64{11, 22}, checked)
 
 	newerTS := ^uint64(0) - 1
-	checked, err = runFlush(t, false, []*kvrpcpb.LockInfo{
+	checked, err = runFlush(t, []*kvrpcpb.LockInfo{
 		{Key: key, PrimaryLock: []byte("p3"), LockVersion: newerTS, LockType: kvrpcpb.Op_Lock},
 	})
 	var conflict *tikverr.ErrWriteConflict

@@ -2247,15 +2247,11 @@ type pessimisticRollbackResult struct {
 }
 
 func (r *pessimisticRollbackResult) sharedLockAbortErr(startTS uint64) error {
-	keyErr := &kvrpcpb.KeyError{
+	return tikverr.ExtractKeyErr(&kvrpcpb.KeyError{
 		SharedLockLost: &kvrpcpb.SharedLockLost{
 			StartTs: startTS,
 			Key:     r.firstKey,
 		},
-	}
-	redact.RedactKeyErrIfNecessary(keyErr)
-	return errors.WithStack(&tikverr.ErrSharedLockLost{
-		SharedLockLost: keyErr.SharedLockLost,
 	})
 }
 
