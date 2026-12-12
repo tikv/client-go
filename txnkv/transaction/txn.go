@@ -248,7 +248,8 @@ type KVTxn struct {
 	// writers may already hold KVTxn.mu, while Commit reads without holding KVTxn.mu.
 	sharedLockAbortMu sync.Mutex
 	// sharedLockAbortErr stores the first shared-lock-specific abort error. It blocks
-	// subsequent lock and commit operations while still allowing rollback.
+	// subsequent lock and commit operations while direct Rollback remains available
+	// until Commit (which closes the transaction and cleans up held locks and TTL).
 	sharedLockAbortErr error
 }
 
@@ -833,20 +834,28 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 	if !txn.valid {
 		return tikverr.ErrInvalidTxn
 	}
+	defer txn.close()
+
 	if txn.committer == nil || txn.committer.getUndeterminedErr() == nil {
-		if abortErr := txn.getSharedLockAbortErr(); abortErr != nil {
-			return abortErr
-		}
-		if txn.pendingRollbacksCount.Load() > 0 {
+		earlyErr := txn.getSharedLockAbortErr()
+		if earlyErr == nil && txn.pendingRollbacksCount.Load() > 0 {
 			if err := txn.waitSharedAbortPendingRollbacks(ctx); err != nil {
-				return err
+				earlyErr = err
+			} else {
+				earlyErr = txn.getSharedLockAbortErr()
 			}
-			if abortErr := txn.getSharedLockAbortErr(); abortErr != nil {
-				return abortErr
+		}
+		if earlyErr != nil {
+			if txn.IsInAggressiveLockingMode() {
+				txn.CancelAggressiveLocking(ctx)
 			}
+			if txn.committer != nil {
+				txn.rollbackPessimisticLocksBeforePrewrite(ctx)
+				txn.committer.close()
+			}
+			return earlyErr
 		}
 	}
-	defer txn.close()
 
 	ctx = context.WithValue(ctx, util.RequestSourceKey, *txn.RequestSource)
 
@@ -897,6 +906,7 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 		}
 		txn.committer = committer
 	}
+	defer committer.close()
 	if err := txn.getTxnStateErr(); err != nil {
 		return err
 	}
@@ -904,8 +914,6 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 	committer.SetDiskFullOpt(txn.diskFullOpt)
 	committer.SetTxnSource(txn.txnSource)
 	txn.committer.forUpdateTSConstraints = txn.forUpdateTSChecks
-
-	defer committer.close()
 
 	if !txn.isPipelined {
 		initRegion := trace.StartRegion(ctx, "InitKeys")
@@ -2316,13 +2324,6 @@ func (txn *KVTxn) waitForPendingRollbacks(ctx context.Context, lockCtx *tikv.Loc
 	if txn.pendingRollbacksCount.Load() == 0 || len(keys) == 0 {
 		return nil
 	}
-	var timer *time.Timer
-	var deadlineCh <-chan time.Time
-	defer func() {
-		if timer != nil {
-			timer.Stop()
-		}
-	}()
 	abortSharedOnErr := nativeSharedRead || txn.usesSharedLockPrimary
 	txn.pendingRollbacks.Range(func(batchVal, keySet any) bool {
 		batch := batchVal.(*pessimisticRollbackResult)
@@ -2339,21 +2340,7 @@ func (txn *KVTxn) waitForPendingRollbacks(ctx context.Context, lockCtx *tikv.Loc
 			if _, overlaps := rolledBackKeys[string(key)]; !overlaps {
 				continue
 			}
-			select {
-			case <-batch.done:
-				err = txn.rollbackDoneErr(batch, abortSharedOnErr || batch.abortSharedOnErr)
-			default:
-				if deadlineCh == nil {
-					if err = checkMaxExecutionTimeExceeded(lockCtx, time.Now()); err != nil {
-						return false
-					}
-					if !lockCtx.MaxExecutionDeadline.IsZero() {
-						timer = time.NewTimer(time.Until(lockCtx.MaxExecutionDeadline))
-						deadlineCh = timer.C
-					}
-				}
-				err = txn.waitRollbackResult(ctx, lockCtx, deadlineCh, batch, abortSharedOnErr || batch.abortSharedOnErr)
-			}
+			err = txn.waitForRollback(ctx, lockCtx, batch, abortSharedOnErr || batch.abortSharedOnErr)
 			break
 		}
 		return err == nil
@@ -2362,12 +2349,9 @@ func (txn *KVTxn) waitForPendingRollbacks(ctx context.Context, lockCtx *tikv.Loc
 }
 
 func (txn *KVTxn) waitSharedAbortPendingRollbacks(ctx context.Context) (err error) {
-	if txn.pendingRollbacksCount.Load() == 0 {
-		return nil
-	}
 	txn.pendingRollbacks.Range(func(batchVal, _ any) bool {
 		batch := batchVal.(*pessimisticRollbackResult)
-		if !txn.usesSharedLockPrimary && !batch.abortSharedOnErr {
+		if !batch.abortSharedOnErr {
 			return true
 		}
 		select {
@@ -2387,9 +2371,6 @@ func (txn *KVTxn) waitSharedAbortPendingRollbacks(ctx context.Context) (err erro
 }
 
 func (txn *KVTxn) waitCommitPendingRollbacks(ctx context.Context, mutations CommitterMutations, forUpdateTS uint64) (err error) {
-	if txn.pendingRollbacksCount.Load() == 0 || mutations.Len() == 0 {
-		return nil
-	}
 	txn.pendingRollbacks.Range(func(batchVal, keySet any) bool {
 		batch := batchVal.(*pessimisticRollbackResult)
 		rolledBackKeys := keySet.(map[string]struct{})

@@ -1002,7 +1002,13 @@ func (s *testSharedLockSuite) TestClassicSharedPrimaryRejectsMissingSharedLock()
 				s.Equal(read, lost.GetKey())
 				s.Require().ErrorIs(owner.Commit(ctx), err)
 			} else {
-				s.Require().Error(owner.Commit(ctx))
+				written := s.key("classic_missing_shared_written_" + tc.name)
+				s.Require().NoError(owner.LockKeys(ctx, kv.NewLockCtx(s.getTS(), kv.LockNoWait, time.Now()), written))
+				s.Require().NoError(owner.Set(written, []byte("v")))
+				err := owner.Commit(ctx)
+				s.Require().ErrorContains(err, "PessimisticLockNotFound")
+				_, err = s.store.GetSnapshot(s.getTS()).Get(ctx, written)
+				s.Require().True(tikverr.IsErrNotFound(err))
 			}
 		})
 	}
