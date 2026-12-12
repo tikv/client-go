@@ -90,6 +90,10 @@ func LoadShuttingDown() uint32 {
 	return atomic.LoadUint32(&shuttingDown)
 }
 
+// SharedLockWaitQueueFullReason is the ServerIsBusy reason TiKV returns when a
+// key's shared-lock wait queue is full.
+const SharedLockWaitQueueFullReason = "shared lock wait queue is full"
+
 // RegionRequestSender sends KV/Cop requests to tikv server. It handles network
 // errors and some region errors internally.
 //
@@ -120,6 +124,10 @@ type RegionRequestSender struct {
 	failProxyStoreIDs map[uint64]struct{}
 	Stats             *RegionRequestRuntimeStats
 	AccessStats       *ReplicaAccessStats
+	// ReturnOnSharedLockWaitQueueFull returns ServerIsBusy directly when TiKV
+	// reports SharedLockWaitQueueFullReason so pessimistic lock callers can apply
+	// their own lock-wait budget.
+	ReturnOnSharedLockWaitQueueFull bool
 }
 
 func (s *RegionRequestSender) String() string {
@@ -2208,6 +2216,9 @@ func (s *RegionRequestSender) onRegionError(
 	}
 
 	if serverIsBusy := regionErr.GetServerIsBusy(); serverIsBusy != nil {
+		if s.ReturnOnSharedLockWaitQueueFull && serverIsBusy.GetReason() == SharedLockWaitQueueFullReason {
+			return false, nil
+		}
 		// A blamed tenant is excluded: its deadline went on a queue of its own
 		// making, so it takes the backoff path below rather than retrying the
 		// same overloaded leader straight away.
