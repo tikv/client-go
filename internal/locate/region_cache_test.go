@@ -1328,6 +1328,111 @@ func (s *testRegionCacheSuite) TestReconnect() {
 	s.checkCache(1)
 }
 
+// epochNotMatchFixture splits the bootstrap region at "m" into A (left, led by store1) and B (right, led by
+// store2), and caches both.
+func (s *testRegionCacheSuite) epochNotMatchFixture() (regionA, regionB *Region) {
+	regionBID := s.cluster.AllocID()
+	newPeers := s.cluster.AllocIDs(2)
+	s.cluster.Split(s.region1, regionBID, []byte("m"), newPeers, newPeers[1])
+	regionA = s.getRegion([]byte("a"))
+	regionB = s.getRegion([]byte("x"))
+	s.Equal(s.region1, regionA.GetID())
+	s.Equal(regionBID, regionB.GetID())
+	s.Equal(s.store1, regionA.GetLeaderStoreID())
+	s.Equal(s.store2, regionB.GetLeaderStoreID())
+	return regionA, regionB
+}
+
+func (s *testRegionCacheSuite) cachedRegionByKey(key []byte) *Region {
+	r, expired := s.cache.searchCachedRegionByKey(key, false)
+	s.NotNil(r)
+	s.False(expired)
+	return r
+}
+
+// A neighbour that TiKV attaches to EpochNotMatch at the epoch the cache already holds must keep its cached leader.
+func (s *testRegionCacheSuite) TestEpochNotMatchKeepsUnchangedSiblingLeader() {
+	regionA, regionB := s.epochNotMatchFixture()
+
+	// B's version moved by a merge on its other side; store2 replies and attaches A, which did not change.
+	newB := proto.Clone(regionB.meta).(*metapb.Region)
+	newB.RegionEpoch.Version += 2
+	sameA := proto.Clone(regionA.meta).(*metapb.Region)
+	rpcCtx := &RPCContext{Region: regionB.VerID(), Store: s.cache.stores.getOrInsertDefault(s.store2)}
+	needRetry, err := s.cache.OnRegionEpochNotMatch(s.bo, rpcCtx, []*metapb.Region{newB, sameA})
+	s.Nil(err)
+	s.False(needRetry)
+
+	// A is the same cached entry, with the leader it had.
+	cachedA := s.cachedRegionByKey([]byte("a"))
+	s.True(cachedA == regionA)
+	s.Equal(s.store1, cachedA.GetLeaderStoreID())
+	// B is replaced, with the replying store as leader.
+	cachedB := s.cachedRegionByKey([]byte("x"))
+	s.Equal(newB.RegionEpoch.Version, cachedB.VerID().ver)
+	s.Equal(s.store2, cachedB.GetLeaderStoreID())
+	s.checkCache(2)
+}
+
+// Regions produced by a split are still inserted from the error, without asking PD.
+func (s *testRegionCacheSuite) TestEpochNotMatchStillInsertsSplitRegions() {
+	regionA, regionB := s.epochNotMatchFixture()
+
+	// B splits at "t" into C (left, new id) and B (right, same id).
+	newB := proto.Clone(regionB.meta).(*metapb.Region)
+	newB.RegionEpoch.Version++
+	newB.StartKey = []byte("t")
+	newC := proto.Clone(regionB.meta).(*metapb.Region)
+	newC.Id = s.cluster.AllocID()
+	newC.RegionEpoch.Version++
+	newC.EndKey = []byte("t")
+	rpcCtx := &RPCContext{Region: regionB.VerID(), Store: s.cache.stores.getOrInsertDefault(s.store2)}
+	_, err := s.cache.OnRegionEpochNotMatch(s.bo, rpcCtx, []*metapb.Region{newB, newC})
+	s.Nil(err)
+
+	cachedC := s.cachedRegionByKey([]byte("n"))
+	s.Equal(newC.Id, cachedC.GetID())
+	s.Equal(s.store2, cachedC.GetLeaderStoreID())
+	cachedB := s.cachedRegionByKey([]byte("x"))
+	s.Equal(regionB.GetID(), cachedB.GetID())
+	s.Equal(newB.RegionEpoch.Version, cachedB.VerID().ver)
+	s.Equal(s.store2, cachedB.GetLeaderStoreID())
+	s.True(s.cachedRegionByKey([]byte("a")) == regionA)
+	s.checkCache(3)
+}
+
+// A neighbour whose cached entry is unusable or older is still replaced from the error.
+func (s *testRegionCacheSuite) TestEpochNotMatchReplacesStaleSibling() {
+	for _, tc := range []string{"invalidated", "needReload", "olderEpoch"} {
+		s.Run(tc, func() {
+			s.TearDownTest()
+			s.SetupTest()
+			regionA, regionB := s.epochNotMatchFixture()
+
+			newB := proto.Clone(regionB.meta).(*metapb.Region)
+			newB.RegionEpoch.Version += 2
+			errA := proto.Clone(regionA.meta).(*metapb.Region)
+			switch tc {
+			case "invalidated":
+				regionA.invalidate(Other)
+			case "needReload":
+				regionA.setSyncFlags(needReloadOnAccess)
+			case "olderEpoch":
+				errA.RegionEpoch.Version++
+			}
+			rpcCtx := &RPCContext{Region: regionB.VerID(), Store: s.cache.stores.getOrInsertDefault(s.store2)}
+			_, err := s.cache.OnRegionEpochNotMatch(s.bo, rpcCtx, []*metapb.Region{newB, errA})
+			s.Nil(err)
+
+			cachedA := s.cachedRegionByKey([]byte("a"))
+			s.False(cachedA == regionA)
+			s.Equal(errA.RegionEpoch.Version, cachedA.VerID().ver)
+			s.Equal(s.store2, cachedA.GetLeaderStoreID())
+			s.checkCache(2)
+		})
+	}
+}
+
 func (s *testRegionCacheSuite) TestRegionEpochAheadOfTiKV() {
 	// Create a separated region cache to do this test.
 	pdCli := &CodecPDClient{mocktikv.NewPDClient(s.cluster), apicodec.NewCodecV1(apicodec.ModeTxn)}
@@ -1521,20 +1626,19 @@ func TestTiFlashComputeStoresKeyspaceFilter(t *testing.T) {
 		return addrs
 	}
 
-	t.Run("API V1 returns all compute stores", func(t *testing.T) {
+	t.Run("API V1 returns only shared compute stores", func(t *testing.T) {
 		re := require.New(t)
-		// API V1 has no keyspace concept, so no store is filtered out no matter
-		// what labels it carries. This guards the compatibility contract for
-		// clusters that don't use keyspace labels.
+		// API V1 has no keyspace concept, so it can only use the stores that
+		// are shared by all keyspaces. Stores bound to a keyspace are excluded.
 		cache := NewRegionCache(NewCodecPDClient(apicodec.ModeTxn, mocktikv.NewPDClient(cluster)))
 		defer cache.Close()
 		re.ElementsMatch(
-			[]string{"shared:3930", "ks1:3930", "ks2:3930", "empty:3930"},
+			[]string{"shared:3930", "empty:3930"},
 			listComputeStoreAddrs(t, cache),
 		)
 	})
 
-	t.Run("API V2 filters by the keyspace bound to the cache", func(t *testing.T) {
+	t.Run("API V2 prefers stores dedicated to the keyspace", func(t *testing.T) {
 		re := require.New(t)
 		// mockPDClient always returns the same meta regardless of the requested
 		// name, so requesting a name different from meta.Name proves that the
@@ -1550,8 +1654,100 @@ func TestTiFlashComputeStoresKeyspaceFilter(t *testing.T) {
 		re.NoError(err)
 		cache := NewRegionCache(codecPDClient)
 		defer cache.Close()
+		// A store is dedicated to KS1, so the shared stores are excluded even
+		// though they are allowed to serve every keyspace.
 		re.ElementsMatch(
-			[]string{"shared:3930", "ks1:3930", "empty:3930"},
+			[]string{"ks1:3930"},
+			listComputeStoreAddrs(t, cache),
+		)
+	})
+
+	t.Run("API V2 falls back to shared stores when the dedicated store is Offline", func(t *testing.T) {
+		re := require.New(t)
+		// The store dedicated to KS1 has been recycled and reports Offline in PD.
+		// Non-Up stores do not count as dedicated, so the shared stores must be
+		// used as the fallback instead of keeping the keyspace unavailable until
+		// the store record is removed.
+		cluster.StopStore(2)
+		defer cluster.StartStore(2)
+		meta := &keyspacepb.KeyspaceMeta{
+			Name:     "KS1",
+			State:    keyspacepb.KeyspaceState_ENABLED,
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1},
+		}
+		pdClient := &mockPDClient{Client: mocktikv.NewPDClient(cluster), meta: meta}
+		codecPDClient, err := NewCodecPDClientWithKeyspace(apicodec.ModeTxn, pdClient, "KS1")
+		re.NoError(err)
+		cache := NewRegionCache(codecPDClient)
+		defer cache.Close()
+		re.ElementsMatch(
+			[]string{"shared:3930", "empty:3930"},
+			listComputeStoreAddrs(t, cache),
+		)
+	})
+
+	t.Run("API V2 falls back to shared stores when the dedicated store is Tombstone", func(t *testing.T) {
+		re := require.New(t)
+		// Tombstone is the final state of a recycled store. It does not count as
+		// dedicated either, so the keyspace falls back to the shared stores.
+		cluster.MarkTombstone(2)
+		defer cluster.StartStore(2)
+		meta := &keyspacepb.KeyspaceMeta{
+			Name:     "KS1",
+			State:    keyspacepb.KeyspaceState_ENABLED,
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1},
+		}
+		pdClient := &mockPDClient{Client: mocktikv.NewPDClient(cluster), meta: meta}
+		codecPDClient, err := NewCodecPDClientWithKeyspace(apicodec.ModeTxn, pdClient, "KS1")
+		re.NoError(err)
+		cache := NewRegionCache(codecPDClient)
+		defer cache.Close()
+		re.ElementsMatch(
+			[]string{"shared:3930", "empty:3930"},
+			listComputeStoreAddrs(t, cache),
+		)
+	})
+
+	t.Run("API V2 falls back to shared stores without a dedicated store", func(t *testing.T) {
+		re := require.New(t)
+		meta := &keyspacepb.KeyspaceMeta{
+			Name:     "KS3",
+			State:    keyspacepb.KeyspaceState_ENABLED,
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 3},
+		}
+		pdClient := &mockPDClient{Client: mocktikv.NewPDClient(cluster), meta: meta}
+		codecPDClient, err := NewCodecPDClientWithKeyspace(apicodec.ModeTxn, pdClient, "KS3")
+		re.NoError(err)
+		cache := NewRegionCache(codecPDClient)
+		defer cache.Close()
+		// No store is dedicated to KS3, so the shared stores are used instead.
+		// Stores dedicated to other keyspaces are still filtered out.
+		re.ElementsMatch(
+			[]string{"shared:3930", "empty:3930"},
+			listComputeStoreAddrs(t, cache),
+		)
+	})
+
+	t.Run("API V2 prefers the Up dedicated store over a recycled one", func(t *testing.T) {
+		re := require.New(t)
+		// KS1 has an Up dedicated store (5) and a recycled dedicated store (2).
+		// Only the Up one is used, and the shared stores stay excluded.
+		cluster.AddStore(5, "ks1b:3930", engineLabel, keyspaceLabel("KS1"))
+		defer cluster.RemoveStore(5)
+		cluster.StopStore(2)
+		defer cluster.StartStore(2)
+		meta := &keyspacepb.KeyspaceMeta{
+			Name:     "KS1",
+			State:    keyspacepb.KeyspaceState_ENABLED,
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1},
+		}
+		pdClient := &mockPDClient{Client: mocktikv.NewPDClient(cluster), meta: meta}
+		codecPDClient, err := NewCodecPDClientWithKeyspace(apicodec.ModeTxn, pdClient, "KS1")
+		re.NoError(err)
+		cache := NewRegionCache(codecPDClient)
+		defer cache.Close()
+		re.ElementsMatch(
+			[]string{"ks1b:3930"},
 			listComputeStoreAddrs(t, cache),
 		)
 	})

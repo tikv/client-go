@@ -116,7 +116,7 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 		// rpc metrics
 		storeMetrics.updateRPCMetrics(req, resp, elapsed)
 		if resp != nil && !resourcecontrol.MakeRequestInfo(req).Bypass() {
-			collectRUV2FromExecDetails(ctx, resp.GetExecDetailsV2())
+			collectRUV2FromResponse(ctx, resp)
 		}
 
 		// codec

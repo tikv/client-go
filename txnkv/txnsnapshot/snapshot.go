@@ -160,6 +160,8 @@ type KVSnapshot struct {
 		interceptor interceptor.RPCInterceptor
 		// resourceGroupName is used to bind the request to specified resource group.
 		resourceGroupName string
+		resourceContext   tikvrpc.ResourceControlContextProvider
+		scanContext       context.Context
 	}
 	sampleStep uint32
 	*util.RequestSource
@@ -557,6 +559,28 @@ func (s *KVSnapshot) batchGetKeysByRegions(bo *retry.Backoffer, keys [][]byte, r
 	return err
 }
 
+type snapshotResourceControl struct {
+	provider tikvrpc.ResourceControlContextProvider
+	group    string
+	tagger   tikvrpc.ResourceGroupTagger
+}
+
+// resourceControlLocked copies the settings under mu so callbacks can run after releasing it.
+func (s *KVSnapshot) resourceControlLocked() snapshotResourceControl {
+	return snapshotResourceControl{
+		provider: s.mu.resourceContext,
+		group:    s.mu.resourceGroupName,
+		tagger:   s.mu.resourceGroupTagger,
+	}
+}
+
+func (rc snapshotResourceControl) apply(req *tikvrpc.Request) {
+	req.ResourceControlContext = rc.provider.Context(rc.group)
+	if req.ResourceGroupTag == nil && rc.tagger != nil {
+		rc.tagger(req)
+	}
+}
+
 func (s *KVSnapshot) buildBatchGetRequest(keys [][]byte, busyThresholdMs int64, readTier int, opt kv.BatchGetOptions) (*tikvrpc.Request, error) {
 	ctx := kvrpcpb.Context{
 		Priority:         s.priority.ToPB(),
@@ -564,10 +588,7 @@ func (s *KVSnapshot) buildBatchGetRequest(keys [][]byte, busyThresholdMs int64, 
 		TaskId:           s.mu.taskID,
 		ResourceGroupTag: s.mu.resourceGroupTag,
 		IsolationLevel:   s.isolationLevel.ToPB(),
-		ResourceControlContext: &kvrpcpb.ResourceControlContext{
-			ResourceGroupName: s.mu.resourceGroupName,
-		},
-		BusyThresholdMs: uint32(busyThresholdMs),
+		BusyThresholdMs:  uint32(busyThresholdMs),
 	}
 	switch readTier {
 	case BatchGetSnapshotTier:
@@ -650,13 +671,12 @@ func (s *KVSnapshot) batchGetSingleRegion(bo *retry.Backoffer, batch batchKeys, 
 			req.ReadType = readType
 			req.IsRetryRequest = true
 		}
-		if s.mu.resourceGroupTag == nil && s.mu.resourceGroupTagger != nil {
-			s.mu.resourceGroupTagger(req)
-		}
+		resourceControl := s.resourceControlLocked()
 		scope := s.mu.readReplicaScope
 		matchStoreLabels := s.mu.matchStoreLabels
 		replicaAdjuster := s.mu.replicaReadAdjuster
 		s.mu.RUnlock()
+		resourceControl.apply(req)
 		req.TxnScope = scope
 		req.ReadReplicaScope = scope
 		if isStaleness {
@@ -838,20 +858,16 @@ func (s *KVSnapshot) get(ctx context.Context, bo *retry.Backoffer, k []byte, opt
 			TaskId:           s.mu.taskID,
 			ResourceGroupTag: s.mu.resourceGroupTag,
 			IsolationLevel:   s.isolationLevel.ToPB(),
-			ResourceControlContext: &kvrpcpb.ResourceControlContext{
-				ResourceGroupName: s.mu.resourceGroupName,
-			},
-			BusyThresholdMs: uint32(s.mu.busyThreshold.Milliseconds()),
+			BusyThresholdMs:  uint32(s.mu.busyThreshold.Milliseconds()),
 		})
 	req.InputRequestSource = s.GetRequestSource()
-	if s.mu.resourceGroupTag == nil && s.mu.resourceGroupTagger != nil {
-		s.mu.resourceGroupTagger(req)
-	}
+	resourceControl := s.resourceControlLocked()
 	isStaleness := s.mu.isStaleness
 	matchStoreLabels := s.mu.matchStoreLabels
 	scope := s.mu.readReplicaScope
 	replicaAdjuster := s.mu.replicaReadAdjuster
 	s.mu.RUnlock()
+	resourceControl.apply(req)
 	req.TxnScope = scope
 	req.ReadReplicaScope = scope
 	var ops []locate.StoreSelectorOption
@@ -1551,4 +1567,20 @@ func (rs *SnapshotRuntimeStats) GetCmdRPCCount(cmd tikvrpc.CmdType) int64 {
 	}
 
 	return int64(rs.rpcStats.GetCmdRPCCount(cmd))
+}
+
+// SetResourceControlContextProvider installs a provider consulted before read batch admission.
+func (s *KVSnapshot) SetResourceControlContextProvider(p tikvrpc.ResourceControlContextProvider) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.resourceContext = p
+}
+
+// SetScanContext binds statement cancellation and accounting to foreground iterators.
+// If the snapshot is reused after the statement, replace the context or clear it
+// with SetScanContext(nil) to restore the background context.
+func (s *KVSnapshot) SetScanContext(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.scanContext = ctx
 }

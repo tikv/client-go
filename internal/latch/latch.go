@@ -37,6 +37,7 @@ package latch
 import (
 	"bytes"
 	"math/bits"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -78,8 +79,10 @@ type Lock struct {
 	// commitTS represents current transaction's.
 	commitTS uint64
 
-	wg      sync.WaitGroup
-	isStale bool
+	wg       sync.WaitGroup
+	ready    chan struct{}
+	canceled bool
+	isStale  bool
 }
 
 // acquireResult is the result type for acquire()
@@ -227,9 +230,7 @@ func (latches *Latches) releaseSlot(lock *Lock) (nextLock *Lock) {
 	if idx < len(latch.waiting) {
 		nextLock = latch.waiting[idx]
 		// Delete element latch.waiting[idx] from the array.
-		copy(latch.waiting[idx:], latch.waiting[idx+1:])
-		latch.waiting[len(latch.waiting)-1] = nil
-		latch.waiting = latch.waiting[:len(latch.waiting)-1]
+		latch.waiting = slices.Delete(latch.waiting, idx, idx+1)
 
 		if find.maxCommitTS > nextLock.startTS {
 			find.value = nextLock
@@ -239,6 +240,16 @@ func (latches *Latches) releaseSlot(lock *Lock) (nextLock *Lock) {
 	}
 
 	return
+}
+
+// removeWaiter removes the next unacquired slot of a queued request.
+func (latches *Latches) removeWaiter(lock *Lock) {
+	slot := &latches.slots[lock.requiredSlots[lock.acquiredCount]]
+	slot.Lock()
+	defer slot.Unlock()
+	if idx := slices.Index(slot.waiting, lock); idx >= 0 {
+		slot.waiting = slices.Delete(slot.waiting, idx, idx+1)
+	}
 }
 
 func (latches *Latches) acquireSlot(lock *Lock) acquireResult {

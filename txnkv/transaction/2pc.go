@@ -348,11 +348,6 @@ func MutationsHasDataInRange(mutations CommitterMutations, start []byte, end []b
 	isInRange := func(pos int) bool {
 		return pos < mutations.Len() && (len(end) == 0 || bytes.Compare(mutations.GetKey(pos), end) < 0)
 	}
-	isOpForWrite := func(op kvrpcpb.Op) bool {
-		return op != kvrpcpb.Op_CheckNotExists &&
-			op != kvrpcpb.Op_Lock &&
-			op != kvrpcpb.Op_PessimisticLock
-	}
 
 	pos := sort.Search(mutations.Len(), func(i int) bool {
 		return bytes.Compare(mutations.GetKey(i), start) >= 0
@@ -363,7 +358,8 @@ func MutationsHasDataInRange(mutations CommitterMutations, start []byte, end []b
 
 	firstKey = mutations.GetKey(pos)
 	for isInRange(pos) {
-		if isOpForWrite(mutations.GetOp(pos)) {
+		op := mutations.GetOp(pos)
+		if op != kvrpcpb.Op_CheckNotExists && op != kvrpcpb.Op_Lock && op != kvrpcpb.Op_PessimisticLock {
 			firstDataKey = mutations.GetKey(pos)
 			break
 		}
@@ -1741,8 +1737,16 @@ func (c *twoPhaseCommitter) cleanup(ctx context.Context) {
 func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 	c.minCommitTSMgr.elevateWriteAccess(twoPCAccess)
 	var binlogSkipped bool
+	var admissionRejected bool
 	defer func() {
-		if err != nil {
+		failedBeforePrewrite := err != nil && c.txn.commitAdmission != nil && !c.txn.isPipelined && !c.prewriteStarted
+		if failedBeforePrewrite {
+			// No prewrite was sent. Only existing pessimistic locks need compensation.
+			c.txn.rollbackPessimisticLocksBeforePrewrite(ctx)
+			if admissionRejected {
+				return
+			}
+		} else if err != nil {
 			if undeterminedErr := c.getUndeterminedErr(); undeterminedErr != nil {
 				logutil.Logger(ctx).Warn("transaction commit result undetermined",
 					zap.Error(err),
@@ -1754,7 +1758,7 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 		if c.isOnePC() {
 			// The error means the 1PC transaction failed.
 			if err != nil {
-				if c.getUndeterminedErr() == nil {
+				if !failedBeforePrewrite && c.getUndeterminedErr() == nil {
 					c.cleanup(ctx)
 				}
 				metrics.OnePCTxnCounterError.Inc()
@@ -1764,7 +1768,7 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 		} else if c.isAsyncCommit() {
 			// The error means the async commit should not succeed.
 			if err != nil {
-				if c.getUndeterminedErr() == nil {
+				if !failedBeforePrewrite && c.getUndeterminedErr() == nil {
 					c.cleanup(ctx)
 				}
 				metrics.AsyncCommitTxnCounterError.Inc()
@@ -1778,10 +1782,15 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 			undetermined := c.mu.undeterminedErr != nil
 			c.mu.RUnlock()
 			if !committed && !undetermined {
-				c.cleanup(ctx)
+				if !failedBeforePrewrite {
+					c.cleanup(ctx)
+				}
 				metrics.TwoPCTxnCounterError.Inc()
 			} else {
 				metrics.TwoPCTxnCounterOk.Inc()
+			}
+			if failedBeforePrewrite {
+				return
 			}
 			c.txn.commitTS = c.commitTS
 			if binlogSkipped {
@@ -1871,6 +1880,16 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 		util.EvalFailpoint("beforePrewrite")
 	}
 
+	if check := c.txn.commitAdmission; check != nil && !c.txn.isPipelined {
+		cost, err := c.estimateCommitCost(bo)
+		if err != nil {
+			return err
+		}
+		if err := check(cost); err != nil {
+			admissionRejected = true
+			return err
+		}
+	}
 	c.prewriteStarted = true
 	var binlogChan <-chan BinlogWriteResult
 	if c.shouldWriteBinlog() {

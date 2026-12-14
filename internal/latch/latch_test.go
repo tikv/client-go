@@ -35,10 +35,12 @@
 package latch
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
 	"go.uber.org/atomic"
 )
@@ -159,5 +161,100 @@ func TestRecycle(t *testing.T) {
 	for i := 0; i < len(latches.slots); i++ {
 		latch := &latches.slots[i]
 		assert.Nil(t, latch.queue)
+	}
+}
+
+func TestCancelLatchWaitReleasesAcquiredKeys(t *testing.T) {
+	scheduler := NewScheduler(16)
+	defer scheduler.Close()
+	heldKey := []byte("b")
+	held := scheduler.Lock(1, [][]byte{heldKey})
+	defer scheduler.UnLock(held)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		lock, err := scheduler.LockWithContext(ctx, 2, [][]byte{[]byte("a"), heldKey})
+		if lock != nil {
+			scheduler.UnLock(lock)
+		}
+		result <- err
+	}()
+
+	slot := &scheduler.latches.slots[scheduler.latches.slotID(heldKey)]
+	require.Eventually(t, func() bool {
+		slot.Lock()
+		defer slot.Unlock()
+		return len(slot.waiting) == 1
+	}, time.Second, time.Millisecond)
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("cancellation waited for the blocking latch")
+	}
+
+	afterCtx, stop := context.WithTimeout(context.Background(), time.Second)
+	defer stop()
+	next, err := scheduler.LockWithContext(afterCtx, 3, [][]byte{[]byte("a")})
+	require.NoError(t, err)
+	scheduler.UnLock(next)
+}
+
+func TestLatchCancellationRacesWithRelease(t *testing.T) {
+	scheduler := NewScheduler(16)
+	defer scheduler.Close()
+	heldKey := []byte("b")
+	keys := [][]byte{[]byte("a"), heldKey}
+	slot := &scheduler.latches.slots[scheduler.latches.slotID(heldKey)]
+	baseTS := oracle.GoTimeToTS(time.Now())
+
+	for i := range 40 {
+		startTS := baseTS + uint64(4*i)
+		holder := scheduler.Lock(startTS, [][]byte{heldKey})
+		expectStale := i%2 == 0
+		if expectStale {
+			holder.SetCommitTS(startTS + 2)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			lock, err := scheduler.LockWithContext(ctx, startTS+1, keys)
+			if err != nil {
+				assert.ErrorIs(t, err, context.Canceled)
+				return
+			}
+			assert.Equal(t, expectStale, lock.IsStale())
+			scheduler.UnLock(lock)
+		}()
+		require.Eventually(t, func() bool {
+			slot.Lock()
+			defer slot.Unlock()
+			return len(slot.waiting) == 1
+		}, time.Second, time.Millisecond)
+
+		released := make(chan struct{})
+		go func() {
+			scheduler.UnLock(holder)
+			close(released)
+		}()
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("latch waiter did not exit")
+		}
+		<-released
+
+		nextCtx, stop := context.WithTimeout(context.Background(), time.Second)
+		next, err := scheduler.LockWithContext(nextCtx, startTS+3, keys)
+		stop()
+		require.NoError(t, err)
+		require.False(t, next.IsStale())
+		scheduler.UnLock(next)
 	}
 }

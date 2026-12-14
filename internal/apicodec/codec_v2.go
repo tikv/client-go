@@ -142,31 +142,40 @@ func (c *codecV2) GetAPIVersion() kvrpcpb.APIVersion {
 	return kvrpcpb.APIVersion_V2
 }
 
-// EncodeRequest encodes with the given Codec.
-// NOTE: req is reused on retry. MUST encode on cloned request, other than overwrite the original.
-func (c *codecV2) EncodeRequest(req *tikvrpc.Request) (*tikvrpc.Request, error) {
-	r := c.reqPool.Get().(*tikvrpc.Request)
-	*r = *req
-	setAPICtx(c, r)
-	req = r
-	// Encode requests based on command type.
-	switch req.Type {
+// codecV2RequestEncoder encodes a cloned request of one concrete CmdType in its
+// own isolated stack frame.
+type codecV2RequestEncoder func(c *codecV2, req *tikvrpc.Request)
+
+// codecV2RequestEncoders dispatches EncodeRequest by tikvrpc.CmdType using a
+// flat external vtable rather than one large 40-arm switch statement. Because
+// Go's mergelocals pass skips variables <= 24 B and SSA stackalloc assigns
+// distinct named variables and distinct protobuf pointer types to separate stack
+// slots, keeping all 39 request-cloning cases in a single switch accumulates
+// slots linearly across mutually exclusive arms (~2.2 KB on amd64). Dispatching
+// through this compact CmdType-indexed table keeps EncodeRequest tiny, gives
+// every command its own small frame without workload bias or `//go:noinline`
+// pragmas, incurs zero closure allocations, and prevents future CmdType
+// additions from regrowing the caller's stack frame.
+var codecV2RequestEncoders = [...]codecV2RequestEncoder{
 	// Transaction Request Types.
-	case tikvrpc.CmdGet:
+	tikvrpc.CmdGet: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.Get()
 		r.Key = c.EncodeKey(r.Key)
 		req.Req = &r
-	case tikvrpc.CmdScan:
+	},
+	tikvrpc.CmdScan: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.Scan()
 		r.StartKey, r.EndKey = c.encodeRange(r.StartKey, r.EndKey, r.Reverse)
 		req.Req = &r
-	case tikvrpc.CmdPrewrite:
+	},
+	tikvrpc.CmdPrewrite: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.Prewrite()
 		r.Mutations = c.encodeMutations(r.Mutations)
 		r.PrimaryLock = c.EncodeKey(r.PrimaryLock)
 		r.Secondaries = c.encodeKeys(r.Secondaries)
 		req.Req = &r
-	case tikvrpc.CmdCommit:
+	},
+	tikvrpc.CmdCommit: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.Commit()
 		r.Keys = c.encodeKeys(r.Keys)
 		if len(r.PrimaryKey) > 0 {
@@ -175,165 +184,211 @@ func (c *codecV2) EncodeRequest(req *tikvrpc.Request) (*tikvrpc.Request, error) 
 			r.PrimaryKey = c.EncodeKey(r.PrimaryKey)
 		}
 		req.Req = &r
-	case tikvrpc.CmdCleanup:
+	},
+	tikvrpc.CmdCleanup: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.Cleanup()
 		r.Key = c.EncodeKey(r.Key)
 		req.Req = &r
-	case tikvrpc.CmdBatchGet:
+	},
+	tikvrpc.CmdBatchGet: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.BatchGet()
 		r.Keys = c.encodeKeys(r.Keys)
 		req.Req = &r
-	case tikvrpc.CmdBatchRollback:
+	},
+	tikvrpc.CmdBatchRollback: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.BatchRollback()
 		r.Keys = c.encodeKeys(r.Keys)
 		req.Req = &r
-	case tikvrpc.CmdScanLock:
+	},
+	tikvrpc.CmdScanLock: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.ScanLock()
 		r.StartKey, r.EndKey = c.encodeRange(r.StartKey, r.EndKey, false)
 		req.Req = &r
-	case tikvrpc.CmdResolveLock:
+	},
+	tikvrpc.CmdResolveLock: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.ResolveLock()
 		r.Keys = c.encodeKeys(r.Keys)
 		req.Req = &r
-	case tikvrpc.CmdGC:
-		// TODO: Deprecate Central GC Mode.
-	case tikvrpc.CmdDeleteRange:
+	},
+	// tikvrpc.CmdGC: no-op (TODO: Deprecate Central GC Mode).
+	tikvrpc.CmdDeleteRange: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.DeleteRange()
 		r.StartKey, r.EndKey = c.encodeRange(r.StartKey, r.EndKey, false)
 		req.Req = &r
-	case tikvrpc.CmdPessimisticLock:
+	},
+	tikvrpc.CmdPessimisticLock: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.PessimisticLock()
 		r.Mutations = c.encodeMutations(r.Mutations)
 		r.PrimaryLock = c.EncodeKey(r.PrimaryLock)
 		req.Req = &r
-	case tikvrpc.CmdPessimisticRollback:
+	},
+	tikvrpc.CmdPessimisticRollback: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.PessimisticRollback()
 		r.Keys = c.encodeKeys(r.Keys)
 		req.Req = &r
-	case tikvrpc.CmdTxnHeartBeat:
+	},
+	tikvrpc.CmdTxnHeartBeat: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.TxnHeartBeat()
 		r.PrimaryLock = c.EncodeKey(r.PrimaryLock)
 		req.Req = &r
-	case tikvrpc.CmdCheckTxnStatus:
+	},
+	tikvrpc.CmdCheckTxnStatus: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.CheckTxnStatus()
 		r.PrimaryKey = c.EncodeKey(r.PrimaryKey)
 		req.Req = &r
-	case tikvrpc.CmdCheckSecondaryLocks:
+	},
+	tikvrpc.CmdCheckSecondaryLocks: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.CheckSecondaryLocks()
 		r.Keys = c.encodeKeys(r.Keys)
 		req.Req = &r
-	case tikvrpc.CmdFlush:
+	},
+	tikvrpc.CmdFlush: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.Flush()
 		r.Mutations = c.encodeMutations(r.Mutations)
 		if len(r.PrimaryKey) > 0 {
 			r.PrimaryKey = c.EncodeKey(r.PrimaryKey)
 		}
 		req.Req = &r
-	case tikvrpc.CmdBufferBatchGet:
+	},
+	tikvrpc.CmdBufferBatchGet: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.BufferBatchGet()
 		r.Keys = c.encodeKeys(r.Keys)
 		req.Req = &r
-	case tikvrpc.CmdFlashbackToVersion:
+	},
+	tikvrpc.CmdFlashbackToVersion: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.FlashbackToVersion()
 		r.StartKey, r.EndKey = c.encodeRange(r.StartKey, r.EndKey, false)
 		req.Req = &r
-	case tikvrpc.CmdPrepareFlashbackToVersion:
+	},
+	tikvrpc.CmdPrepareFlashbackToVersion: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.PrepareFlashbackToVersion()
 		r.StartKey, r.EndKey = c.encodeRange(r.StartKey, r.EndKey, false)
 		req.Req = &r
+	},
 
 	// Raw Request Types.
-	case tikvrpc.CmdRawGet:
+	tikvrpc.CmdRawGet: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.RawGet()
 		r.Key = c.EncodeKey(r.Key)
 		req.Req = &r
-	case tikvrpc.CmdRawBatchGet:
+	},
+	tikvrpc.CmdRawBatchGet: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.RawBatchGet()
 		r.Keys = c.encodeKeys(r.Keys)
 		req.Req = &r
-	case tikvrpc.CmdRawPut:
+	},
+	tikvrpc.CmdRawPut: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.RawPut()
 		r.Key = c.EncodeKey(r.Key)
 		req.Req = &r
-	case tikvrpc.CmdRawBatchPut:
+	},
+	tikvrpc.CmdRawBatchPut: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.RawBatchPut()
 		r.Pairs = c.encodeParis(r.Pairs)
 		req.Req = &r
-	case tikvrpc.CmdRawDelete:
+	},
+	tikvrpc.CmdRawDelete: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.RawDelete()
 		r.Key = c.EncodeKey(r.Key)
 		req.Req = &r
-	case tikvrpc.CmdRawBatchDelete:
+	},
+	tikvrpc.CmdRawBatchDelete: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.RawBatchDelete()
 		r.Keys = c.encodeKeys(r.Keys)
 		req.Req = &r
-	case tikvrpc.CmdRawDeleteRange:
+	},
+	tikvrpc.CmdRawDeleteRange: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.RawDeleteRange()
 		r.StartKey, r.EndKey = c.encodeRange(r.StartKey, r.EndKey, false)
 		req.Req = &r
-	case tikvrpc.CmdRawScan:
+	},
+	tikvrpc.CmdRawScan: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.RawScan()
 		r.StartKey, r.EndKey = c.encodeRange(r.StartKey, r.EndKey, r.Reverse)
 		req.Req = &r
-	case tikvrpc.CmdGetKeyTTL:
+	},
+	tikvrpc.CmdGetKeyTTL: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.RawGetKeyTTL()
 		r.Key = c.EncodeKey(r.Key)
 		req.Req = &r
-	case tikvrpc.CmdRawCompareAndSwap:
+	},
+	tikvrpc.CmdRawCompareAndSwap: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.RawCompareAndSwap()
 		r.Key = c.EncodeKey(r.Key)
 		req.Req = &r
-	case tikvrpc.CmdRawChecksum:
+	},
+	tikvrpc.CmdRawChecksum: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.RawChecksum()
 		r.Ranges = c.encodeKeyRanges(r.Ranges)
 		req.Req = &r
+	},
 
 	// TiFlash Requests
-	case tikvrpc.CmdBatchCop:
+	tikvrpc.CmdBatchCop: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.BatchCop()
 		r.Regions = c.encodeRegionInfos(r.Regions)
 		r.TableRegions = c.encodeTableRegions(r.TableRegions)
 		req.Req = &r
-	case tikvrpc.CmdMPPTask:
+	},
+	tikvrpc.CmdMPPTask: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.DispatchMPPTask()
 		r.Regions = c.encodeRegionInfos(r.Regions)
 		r.TableRegions = c.encodeTableRegions(r.TableRegions)
 		req.Req = &r
+	},
 
 	// Other requests.
-	case tikvrpc.CmdUnsafeDestroyRange:
+	tikvrpc.CmdUnsafeDestroyRange: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.UnsafeDestroyRange()
 		r.StartKey, r.EndKey = c.encodeRange(r.StartKey, r.EndKey, false)
 		req.Req = &r
-	case tikvrpc.CmdPhysicalScanLock:
+	},
+	tikvrpc.CmdPhysicalScanLock: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.PhysicalScanLock()
 		r.StartKey = c.EncodeKey(r.StartKey)
 		req.Req = &r
-	case tikvrpc.CmdStoreSafeTS:
+	},
+	tikvrpc.CmdStoreSafeTS: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.StoreSafeTS()
 		r.KeyRange = c.encodeKeyRange(r.KeyRange)
 		req.Req = &r
-	case tikvrpc.CmdCop:
+	},
+	tikvrpc.CmdCop: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.Cop()
 		r.Ranges = c.encodeCopRanges(r.Ranges)
 		r.Tasks = c.encodeStoreBatchTasks(r.Tasks)
 		req.Req = &r
-	case tikvrpc.CmdCopStream:
+	},
+	tikvrpc.CmdCopStream: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.Cop()
 		r.Ranges = c.encodeCopRanges(r.Ranges)
 		r.Tasks = c.encodeStoreBatchTasks(r.Tasks)
 		req.Req = &r
-	case tikvrpc.CmdMvccGetByKey:
+	},
+	tikvrpc.CmdMvccGetByKey: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.MvccGetByKey()
 		r.Key = c.EncodeKey(r.Key)
 		req.Req = &r
-	case tikvrpc.CmdSplitRegion:
+	},
+	tikvrpc.CmdSplitRegion: func(c *codecV2, req *tikvrpc.Request) {
 		r := *req.SplitRegion()
 		r.SplitKeys = c.encodeKeys(r.SplitKeys)
 		req.Req = &r
-	}
+	},
+}
 
-	return req, nil
+// EncodeRequest encodes with the given Codec.
+// NOTE: req is reused on retry. MUST encode on cloned request, other than overwrite the original.
+func (c *codecV2) EncodeRequest(req *tikvrpc.Request) (*tikvrpc.Request, error) {
+	r := c.reqPool.Get().(*tikvrpc.Request)
+	*r = *req
+	setAPICtx(c, r)
+	if int(r.Type) < len(codecV2RequestEncoders) {
+		if encode := codecV2RequestEncoders[r.Type]; encode != nil {
+			encode(c, r)
+		}
+	}
+	return r, nil
 }
 
 // DecodeResponse decode the resp with the given codec.
