@@ -16,10 +16,12 @@ package tikv
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pingcap/failpoint"
@@ -28,10 +30,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/tikv/client-go/v2/config/retry"
+	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/mockstore/mocktikv"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/testutils"
 	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/txnkv/transaction"
 	"github.com/tikv/client-go/v2/txnkv/txnlock"
 	"github.com/tikv/client-go/v2/util"
 	"github.com/tikv/client-go/v2/util/intest"
@@ -41,6 +45,136 @@ import (
 func TestKV(t *testing.T) {
 	util.EnableFailpoints()
 	suite.Run(t, new(testKVSuite))
+}
+
+func TestBeginWithContextCancellation(t *testing.T) {
+	for _, name := range []string{"canceled", "expired", "cancel RPC", "deadline RPC", "cancel backoff"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				wantErr := context.Canceled
+				switch name {
+				case "canceled":
+					cancel()
+				case "expired":
+					ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+					defer cancel()
+					wantErr = context.DeadlineExceeded
+				case "deadline RPC":
+					ctx, cancel = context.WithTimeout(ctx, time.Second)
+					defer cancel()
+					wantErr = context.DeadlineExceeded
+				}
+
+				calls := 0
+				store := &KVStore{oracle: &beginContextOracle{getTimestamp: func(gotCtx context.Context, opt *oracle.Option) (uint64, error) {
+					calls++
+					require.Equal(t, "dc-1", opt.TxnScope)
+					// Let a legacy Begin that ignores ctx finish so the assertions detect it.
+					if gotCtx != ctx {
+						return 42, nil
+					}
+					if name == "cancel RPC" || name == "deadline RPC" {
+						<-gotCtx.Done()
+						return 0, gotCtx.Err()
+					}
+					return 0, errors.New("temporary TSO failure")
+				}}}
+				result := make(chan error, 1)
+				go func() {
+					txn, err := store.BeginWithContext(ctx, WithTxnScope("dc-1"))
+					if txn != nil {
+						require.NoError(t, txn.Rollback())
+					}
+					result <- err
+				}()
+				synctest.Wait()
+				if name == "cancel RPC" || name == "cancel backoff" {
+					cancel()
+				}
+				require.ErrorIs(t, <-result, wantErr)
+				if name == "canceled" || name == "expired" {
+					require.Zero(t, calls)
+				} else {
+					require.Equal(t, 1, calls)
+				}
+			})
+		})
+	}
+}
+
+func TestBeginWithContextRetryBudget(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		for _, recoverTSO := range []bool{false, true} {
+			t.Run(fmt.Sprintf("legacy=%t/recovery=%t", legacy, recoverTSO), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					start := time.Now()
+					calls := 0
+					store := &KVStore{oracle: &beginContextOracle{getTimestamp: func(gotCtx context.Context, opt *oracle.Option) (uint64, error) {
+						calls++
+						require.Equal(t, oracle.GlobalTxnScope, opt.TxnScope)
+						if !legacy {
+							require.Same(t, ctx, gotCtx)
+						}
+						if recoverTSO && time.Since(start) >= 20*time.Second {
+							return 42, nil
+						}
+						return 0, errors.New("temporary TSO failure")
+					}}}
+					begin := store.Begin
+					if !legacy {
+						begin = func(opts ...TxnOption) (*transaction.KVTxn, error) {
+							return store.BeginWithContext(ctx, opts...)
+						}
+					}
+					txn, err := begin()
+					if txn != nil {
+						require.Equal(t, uint64(42), txn.StartTS())
+						require.NoError(t, txn.Rollback())
+					}
+					require.Greater(t, calls, 1)
+					if recoverTSO {
+						require.NoError(t, err)
+						require.GreaterOrEqual(t, time.Since(start), 20*time.Second)
+						require.Less(t, time.Since(start), 30*time.Second)
+					} else {
+						var timeout *tikverr.ErrPDServerTimeout
+						require.ErrorAs(t, err, &timeout)
+						require.GreaterOrEqual(t, time.Since(start), 30*time.Second)
+						require.Less(t, time.Since(start), 33*time.Second)
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestBeginWithContextStartTS(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	calls := 0
+	store := &KVStore{oracle: &beginContextOracle{getTimestamp: func(context.Context, *oracle.Option) (uint64, error) {
+		calls++
+		return 0, errors.New("unexpected timestamp request")
+	}}}
+	txn, err := store.BeginWithContext(ctx, WithStartTS(42), WithTxnScope("dc-1"))
+	require.NoError(t, err)
+	require.Equal(t, uint64(42), txn.StartTS())
+	require.Equal(t, "dc-1", txn.GetScope())
+	require.Zero(t, calls)
+	require.NoError(t, txn.Rollback())
+}
+
+type beginContextOracle struct {
+	oracle.Oracle
+	getTimestamp func(context.Context, *oracle.Option) (uint64, error)
+}
+
+func (o *beginContextOracle) GetTimestamp(ctx context.Context, opt *oracle.Option) (uint64, error) {
+	return o.getTimestamp(ctx, opt)
 }
 
 type testKVSuite struct {
