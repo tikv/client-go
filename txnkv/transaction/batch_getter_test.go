@@ -77,6 +77,39 @@ func TestBufferBatchGetter(t *testing.T) {
 	assert.Equal(t, kv.NewValueEntry([]byte("d"), 0), result[string(kd)])
 }
 
+func TestBufferBatchGetterRepeatedDeletedKey(t *testing.T) {
+	snap := newMockStore()
+	ka := []byte("a")
+	kb := []byte("b")
+	kc := []byte("c")
+	snap.Set(ka, kv.NewValueEntry(ka, 1))
+	snap.Set(kb, kv.NewValueEntry(kb, 2))
+	snap.Set(kc, kv.NewValueEntry(kc, 3))
+
+	buffer := newMockStore()
+	buffer.Delete(kb)
+
+	getters := map[string]kv.BatchGetter{
+		"BufferBatchGetter":         NewBufferBatchGetter(buffer, snap),
+		"BufferSnapshotBatchGetter": NewBufferSnapshotBatchGetter(buffer, snap),
+	}
+	for name, getter := range getters {
+		t.Run(name, func(t *testing.T) {
+			// a deleted key is omitted however many times the request repeats it
+			for _, keys := range [][][]byte{{kb}, {kb, kb}, {kb, ka, kb, kc, kb}} {
+				result, err := getter.BatchGet(context.Background(), keys)
+				assert.NoError(t, err)
+				assert.NotContains(t, result, string(kb), "keys: %q", keys)
+			}
+			result, err := getter.BatchGet(context.Background(), [][]byte{kb, ka, kb, kc, kb})
+			assert.NoError(t, err)
+			assert.Equal(t, 2, len(result))
+			assert.Equal(t, kv.NewValueEntry([]byte("a"), 0), result[string(ka)])
+			assert.Equal(t, kv.NewValueEntry([]byte("c"), 0), result[string(kc)])
+		})
+	}
+}
+
 type mockBatchGetterStore struct {
 	index [][]byte
 	value []kv.ValueEntry
