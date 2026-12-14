@@ -16,6 +16,7 @@ package locate
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -60,7 +61,7 @@ func (c *txnProtocolListStoreCache) fetchAllStores(ctx context.Context, opts ...
 	return c.fetchAll(ctx, opts...)
 }
 
-func TestTxnProtocolMetadataRefreshUsesLeader(t *testing.T) {
+func TestTxnProtocolMetadataRefreshRouting(t *testing.T) {
 	store := newUninitializedStore(1)
 	base := newTxnVersionMapStoreCache(store)
 	var routerAllowed atomic.Bool
@@ -84,14 +85,47 @@ func TestTxnProtocolMetadataRefreshUsesLeader(t *testing.T) {
 	require.NoError(t, err)
 	_, err = store.reloadTxnProtocolVersionRange(context.Background(), cache, context.Background())
 	require.NoError(t, err)
+	require.False(t, routerAllowed.Load())
 	listCache := &txnProtocolListStoreCache{storeCache: base, fetchAll: func(ctx context.Context, opts ...opt.GetStoreOption) ([]*metapb.Store, error) {
 		checkLeader(opts)
 		return []*metapb.Store{storeMetaWithRange(1, 0, 1)}, nil
 	}}
 	updater := storeCacheUpdater{stores: listCache}
 	updater.tick(context.Background(), time.Now())
-	require.False(t, routerAllowed.Load())
+	require.True(t, routerAllowed.Load())
 	require.Equal(t, uint32(1), store.getTxnProtocolVersionRange().Max)
+}
+
+func TestTxnProtocolPeriodicRefreshFallback(t *testing.T) {
+	for _, leaderFails := range []bool{false, true} {
+		t.Run(map[bool]string{false: "leader_succeeds", true: "leader_fails"}[leaderFails], func(t *testing.T) {
+			store := newUninitializedStore(1)
+			_, err := store.publishTxnProtocolVersionRange(storeMetaWithRange(1, 0, 1), time.Now())
+			require.NoError(t, err)
+			base := newTxnVersionMapStoreCache(store)
+			var calls []bool
+			cache := &txnProtocolListStoreCache{storeCache: base, fetchAll: func(_ context.Context, opts ...opt.GetStoreOption) ([]*metapb.Store, error) {
+				op := &opt.GetStoreOp{}
+				for _, apply := range opts {
+					apply(op)
+				}
+				require.True(t, op.ExcludeTombstone)
+				calls = append(calls, op.AllowRouterServiceHandle)
+				if op.AllowRouterServiceHandle || leaderFails {
+					return nil, errors.New("unavailable")
+				}
+				return []*metapb.Store{storeMetaWithRange(1, 0, 2)}, nil
+			}}
+			updater := storeCacheUpdater{stores: cache}
+			updater.tick(context.Background(), time.Time{})
+			require.Equal(t, []bool{true, false}, calls)
+			want := uint32(2)
+			if leaderFails {
+				want = 1
+			}
+			require.Equal(t, want, store.getTxnProtocolVersionRange().Max)
+		})
+	}
 }
 
 func useTxnProtocolVersionForLocate(t *testing.T, version kvrpcpb.TxnProtocolVersion) {

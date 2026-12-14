@@ -365,7 +365,7 @@ func (s *Store) getTxnProtocolVersionRange() txnprotocol.StoreRange {
 //     value and never published: the last-known-good snapshot (or unknown when
 //     there was none) is kept.
 //
-// fetchedAt is captured before starting the leader-backed metadata lookup. A
+// fetchedAt is captured before starting the metadata lookup. A
 // response from an older lookup must not overwrite a newer publication.
 // No address, resolve-state, epoch or connection metadata is changed here.
 func (s *Store) publishTxnProtocolVersionRange(store *metapb.Store, fetchedAt time.Time) (txnprotocol.StoreRange, error) {
@@ -1467,13 +1467,20 @@ type storeCacheUpdater struct {
 }
 
 func (u *storeCacheUpdater) tick(ctx context.Context, now time.Time) bool {
-	// The list also refreshes transaction protocol admission ranges. Router
-	// snapshots must not undo a successful conditional leader reload.
+	// Router snapshots may lag behind the leader and temporarily replace a newer
+	// range. Conditional reloads still use the leader when the cached maximum is
+	// insufficient for the request.
 	fetchedAt := time.Now()
-	storeList, err := u.stores.fetchAllStores(ctx, opt.WithExcludeTombstone(), opt.WithPDLeaderHandleStoreRequestOnly())
+	storeList, err := u.stores.fetchAllStores(ctx, opt.WithExcludeTombstone(), opt.WithAllowRouterServiceHandleStoreRequest())
 	if err != nil {
 		logutil.Logger(ctx).Info("refresh full store list failed", zap.Error(err))
-		return false
+		// Order publication by the start of the successful leader lookup.
+		fetchedAt = time.Now()
+		storeList, err = u.stores.fetchAllStores(ctx, opt.WithExcludeTombstone(), opt.WithPDLeaderHandleStoreRequestOnly())
+		if err != nil {
+			logutil.Logger(ctx).Info("refresh full store list with PD leader handle request only failed", zap.Error(err))
+			return false
+		}
 	}
 	u.refreshStores(ctx, fetchedAt, storeList)
 	u.cleanUpStaleStoreMetrics(ctx, storeList, now)
