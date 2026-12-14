@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dgryski/go-farm"
 	"github.com/opentracing/opentracing-go"
 	"github.com/opentracing/opentracing-go/mocktracer"
 	"github.com/pingcap/kvproto/pkg/errorpb"
@@ -110,6 +111,14 @@ type recorderStore struct {
 	*mockStore
 	getTimestampWithRetry func(*retry.Backoffer, string) (uint64, error)
 	waitGroup             sync.WaitGroup
+	ctx                   context.Context
+}
+
+func (m *recorderStore) Ctx() context.Context {
+	if m.ctx != nil {
+		return m.ctx
+	}
+	return context.Background()
 }
 
 func (m *recorderStore) SendReq(bo *retry.Backoffer, req *tikvrpc.Request, regionID locate.RegionVerID, timeout time.Duration) (*tikvrpc.Response, error) {
@@ -219,13 +228,314 @@ func TestPessimisticRollbackIgnoresKillSignal(t *testing.T) {
 				txn.SetVars(vars)
 
 				if async {
-					txn.asyncPessimisticRollback(context.Background(), [][]byte{key}, 0).Wait()
+					<-txn.asyncPessimisticRollback(context.Background(), [][]byte{key}, 0)
 				} else {
 					require.NoError(t, txn.Rollback())
 				}
 				require.Equal(t, 2, rollbackRequests)
 			})
 		}
+	}
+}
+
+// stopRecordingContext is a context that is never done and records whether the callback registered on it through
+// context.AfterFunc is stopped.
+type stopRecordingContext struct {
+	context.Context
+	done       chan struct{}
+	registered int
+	stopped    int
+}
+
+func newStopRecordingContext() *stopRecordingContext {
+	return &stopRecordingContext{Context: context.Background(), done: make(chan struct{})}
+}
+
+func (c *stopRecordingContext) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *stopRecordingContext) AfterFunc(func()) func() bool {
+	c.registered++
+	return func() bool {
+		c.stopped++
+		return true
+	}
+}
+
+func TestNewAsyncCleanupContext(t *testing.T) {
+	type ctxKey struct{}
+
+	waitDone := func(t *testing.T, ctx context.Context) {
+		select {
+		case <-ctx.Done():
+		case <-time.After(3 * time.Second):
+			require.FailNow(t, "context is not canceled")
+		}
+	}
+
+	t.Run("keeps request values but not request cancellation or deadline", func(t *testing.T) {
+		reqCtx, cancelReq := context.WithTimeout(context.WithValue(context.Background(), ctxKey{}, "value"), time.Hour)
+		ctx, cancel := newAsyncCleanupContext(context.Background(), reqCtx)
+		defer cancel()
+
+		cancelReq()
+		require.Error(t, reqCtx.Err())
+		require.NoError(t, ctx.Err())
+		_, hasDeadline := ctx.Deadline()
+		require.False(t, hasDeadline)
+		require.Equal(t, "value", ctx.Value(ctxKey{}))
+	})
+
+	t.Run("is canceled when the store context is canceled", func(t *testing.T) {
+		storeCtx, closeStore := context.WithCancel(context.Background())
+		ctx, cancel := newAsyncCleanupContext(storeCtx, context.Background())
+		defer cancel()
+
+		require.NoError(t, ctx.Err())
+		closeStore()
+		waitDone(t, ctx)
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+	})
+
+	t.Run("is canceled when the store context is already canceled", func(t *testing.T) {
+		storeCtx, closeStore := context.WithCancel(context.Background())
+		closeStore()
+		ctx, cancel := newAsyncCleanupContext(storeCtx, context.Background())
+		defer cancel()
+
+		waitDone(t, ctx)
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+	})
+
+	t.Run("cancel cancels the context and stops the store context callback", func(t *testing.T) {
+		storeCtx := newStopRecordingContext()
+		ctx, cancel := newAsyncCleanupContext(storeCtx, context.Background())
+		require.Equal(t, 1, storeCtx.registered)
+		require.Equal(t, 0, storeCtx.stopped)
+
+		cancel()
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+		require.Equal(t, 1, storeCtx.stopped)
+	})
+}
+
+func TestWaitAsyncPessimisticRollback(t *testing.T) {
+	t.Run("returns nil when the rollback finishes", func(t *testing.T) {
+		done := make(chan struct{})
+		close(done)
+		require.NoError(t, waitAsyncPessimisticRollback(context.Background(), done))
+	})
+
+	t.Run("returns the context error when the context is canceled before the rollback finishes", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.ErrorIs(t, waitAsyncPessimisticRollback(ctx, make(chan struct{})), context.Canceled)
+	})
+
+	t.Run("returns the context error when the context exceeds its deadline before the rollback finishes", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+		defer cancel()
+		require.ErrorIs(t, waitAsyncPessimisticRollback(ctx, make(chan struct{})), context.DeadlineExceeded)
+	})
+}
+
+func TestAsyncPessimisticRollbackIgnoresRequestCancellation(t *testing.T) {
+	type ctxKey struct{}
+	key := []byte("key")
+
+	newTxn := func(t *testing.T, storeCtx context.Context) (*testTxn, *recorderStore) {
+		txn := newTestTxn(t, 1)
+		store := &recorderStore{mockStore: txn.store, ctx: storeCtx}
+		txn.KVTxn.store = store
+		txn.SetPessimistic(true)
+		txn.store.client.onSend = func(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+			if req.Type != tikvrpc.CmdPessimisticLock {
+				return nil, errors.Errorf("unexpected RPC command: %s", req.Type)
+			}
+			return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{}}, nil
+		}
+		lockCtx := kv.NewLockCtx(2, kv.LockNoWait, time.Now())
+		require.NoError(t, txn.lockKeys(context.Background(), lockCtx, nil, key))
+		// Stop the TTL heartbeat that locking the key started; the store of these tests cannot serve it.
+		txn.committer.close()
+		return txn, store
+	}
+	notLeader := func() (*tikvrpc.Response, error) {
+		return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticRollbackResponse{
+			RegionError: &errorpb.Error{NotLeader: &errorpb.NotLeader{RegionId: 1}},
+		}}, nil
+	}
+
+	t.Run("sends and retries the rollback when the request context is already canceled", func(t *testing.T) {
+		txn, _ := newTxn(t, context.Background())
+		rollbackRequests := 0
+		var ctxErrs []error
+		var ctxValues []any
+		txn.store.client.onSend = func(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+			if req.Type != tikvrpc.CmdPessimisticRollback {
+				return nil, errors.Errorf("unexpected RPC command: %s", req.Type)
+			}
+			rollbackRequests++
+			ctxErrs = append(ctxErrs, ctx.Err())
+			ctxValues = append(ctxValues, ctx.Value(ctxKey{}))
+			if rollbackRequests == 1 {
+				return notLeader()
+			}
+			return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticRollbackResponse{}}, nil
+		}
+
+		reqCtx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "value"))
+		cancel()
+		<-txn.asyncPessimisticRollback(reqCtx, [][]byte{key}, 0)
+		require.Equal(t, 2, rollbackRequests)
+		require.Equal(t, []error{nil, nil}, ctxErrs)
+		require.Equal(t, []any{"value", "value"}, ctxValues)
+	})
+
+	t.Run("stops retrying the rollback when the store context is canceled", func(t *testing.T) {
+		storeCtx, closeStore := context.WithCancel(context.Background())
+		defer closeStore()
+		txn, _ := newTxn(t, storeCtx)
+		rollbackRequests := 0
+		canceled := false
+		txn.store.client.onSend = func(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+			if req.Type != tikvrpc.CmdPessimisticRollback {
+				return nil, errors.Errorf("unexpected RPC command: %s", req.Type)
+			}
+			rollbackRequests++
+			closeStore()
+			select {
+			case <-ctx.Done():
+				canceled = true
+				// The error is retryable, so there is a second request if the cancellation does not stop the retry.
+				return notLeader()
+			case <-time.After(3 * time.Second):
+				return nil, errors.New("rollback context is not canceled")
+			}
+		}
+
+		<-txn.asyncPessimisticRollback(context.Background(), [][]byte{key}, 0)
+		require.True(t, canceled, "rollback context is not canceled after the store context is canceled")
+		require.Equal(t, 1, rollbackRequests)
+	})
+
+	// On a retryable deadlock the statement waits for the rollback before it is retried.
+	deadlockKey := []byte("deadlock-key")
+	deadlock := func() (*tikvrpc.Response, error) {
+		return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{
+			Errors: []*kvrpcpb.KeyError{{Deadlock: &kvrpcpb.Deadlock{
+				LockTs:          2,
+				LockKey:         deadlockKey,
+				DeadlockKeyHash: farm.Fingerprint64(deadlockKey),
+			}}},
+		}}, nil
+	}
+
+	t.Run("returns the context error without waiting for the rollback when the statement is canceled on a retryable deadlock", func(t *testing.T) {
+		txn, store := newTxn(t, context.Background())
+		reqCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		releaseRollback := make(chan struct{})
+		var rollbackRequests atomic.Int32
+		txn.store.client.onSend = func(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+			switch req.Type {
+			case tikvrpc.CmdPessimisticLock:
+				cancel()
+				return deadlock()
+			case tikvrpc.CmdPessimisticRollback:
+				rollbackRequests.Add(1)
+				<-releaseRollback
+				return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticRollbackResponse{}}, nil
+			default:
+				return nil, errors.Errorf("unexpected RPC command: %s", req.Type)
+			}
+		}
+
+		lockErr := make(chan error, 1)
+		go func() {
+			lockCtx := kv.NewLockCtx(2, kv.LockNoWait, time.Now())
+			lockErr <- txn.lockKeys(reqCtx, lockCtx, nil, deadlockKey)
+		}()
+		select {
+		case err := <-lockErr:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(3 * time.Second):
+			close(releaseRollback)
+			require.FailNow(t, "lockKeys waits for the rollback after the statement is canceled")
+		}
+
+		// The rollback is not abandoned: it still completes in the background.
+		close(releaseRollback)
+		store.WaitGroup().Wait()
+		require.Equal(t, int32(1), rollbackRequests.Load())
+	})
+
+	t.Run("waits for the rollback and returns the retryable deadlock when the statement is not canceled", func(t *testing.T) {
+		txn, _ := newTxn(t, context.Background())
+		rollbackFinished := false
+		txn.store.client.onSend = func(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+			switch req.Type {
+			case tikvrpc.CmdPessimisticLock:
+				return deadlock()
+			case tikvrpc.CmdPessimisticRollback:
+				time.Sleep(50 * time.Millisecond)
+				rollbackFinished = true
+				return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticRollbackResponse{}}, nil
+			default:
+				return nil, errors.Errorf("unexpected RPC command: %s", req.Type)
+			}
+		}
+
+		lockCtx := kv.NewLockCtx(2, kv.LockNoWait, time.Now())
+		err := txn.lockKeys(context.Background(), lockCtx, nil, deadlockKey)
+		var dl *tikverr.ErrDeadlock
+		require.ErrorAs(t, err, &dl)
+		require.True(t, dl.IsRetryable)
+		require.True(t, rollbackFinished, "lockKeys returns before the rollback finishes")
+	})
+
+	// The rollback context must not outlive the rollback, whether it succeeds or fails: it is canceled and its
+	// callback on the store context is stopped.
+	for _, testCase := range []struct {
+		name     string
+		response func() (*tikvrpc.Response, error)
+	}{
+		{
+			name: "releases the rollback context after the rollback succeeds",
+			response: func() (*tikvrpc.Response, error) {
+				return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticRollbackResponse{}}, nil
+			},
+		},
+		{
+			name: "releases the rollback context after the rollback fails",
+			response: func() (*tikvrpc.Response, error) {
+				return nil, errors.New("rollback failed")
+			},
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			storeCtx := newStopRecordingContext()
+			txn, store := newTxn(t, storeCtx)
+			rollbackRequests := 0
+			var rollbackCtx context.Context
+			txn.store.client.onSend = func(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+				if req.Type != tikvrpc.CmdPessimisticRollback {
+					return nil, errors.Errorf("unexpected RPC command: %s", req.Type)
+				}
+				rollbackRequests++
+				rollbackCtx = ctx
+				return testCase.response()
+			}
+
+			<-txn.asyncPessimisticRollback(context.Background(), [][]byte{key}, 0)
+			// The context is released when the goroutine exits, which the store's wait group tracks.
+			store.WaitGroup().Wait()
+			require.Equal(t, 1, rollbackRequests)
+			require.ErrorIs(t, rollbackCtx.Err(), context.Canceled)
+			require.Equal(t, 1, storeCtx.registered)
+			require.Equal(t, 1, storeCtx.stopped)
+		})
 	}
 }
 
@@ -1520,4 +1830,31 @@ func TestCommitRUReplicaFactor(t *testing.T) {
 	require.EqualValues(t, 1, txnFileReplicaCount(region))
 	require.EqualValues(t, 1, locate.ResourceControlReplicaCount(nil))
 	require.EqualValues(t, 1, txnFileReplicaCount(nil))
+}
+
+func TestAsyncPessimisticRollbackReadsVarsBeforeReturning(t *testing.T) {
+	key := []byte("key")
+	txn := newTestTxn(t, 1)
+	txn.KVTxn.store = &recorderStore{mockStore: txn.store, ctx: context.Background()}
+	txn.SetPessimistic(true)
+	txn.store.client.onSend = func(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+		switch req.Type {
+		case tikvrpc.CmdPessimisticLock:
+			return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{}}, nil
+		case tikvrpc.CmdPessimisticRollback:
+			return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticRollbackResponse{}}, nil
+		default:
+			return nil, errors.Errorf("unexpected RPC command: %s", req.Type)
+		}
+	}
+	lockCtx := kv.NewLockCtx(2, kv.LockNoWait, time.Now())
+	require.NoError(t, txn.lockKeys(context.Background(), lockCtx, nil, key))
+	txn.committer.close()
+
+	// The caller does not always wait for the rollback, so it can change the variables while the rollback is still
+	// running. The race detector reports the rollback goroutine if it reads them.
+	done := txn.asyncPessimisticRollback(context.Background(), [][]byte{key}, 0)
+	killed := uint32(0)
+	txn.SetVars(kv.NewVariables(&killed))
+	<-done
 }

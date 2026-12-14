@@ -1530,12 +1530,15 @@ func (txn *KVTxn) lockPessimisticKeyGroup(
 			if lockCtx.MaxLockedWithConflictTS > rollbackForUpdateTS {
 				rollbackForUpdateTS = lockCtx.MaxLockedWithConflictTS
 			}
-			wg := txn.asyncPessimisticRollback(ctx, keys, rollbackForUpdateTS)
+			rollbackDone := txn.asyncPessimisticRollback(ctx, keys, rollbackForUpdateTS)
 
 			if isDeadlock {
 				logutil.Logger(ctx).Debug("deadlock error received", zap.Uint64("startTS", txn.startTS), zap.Stringer("deadlockInfo", dl))
 				if dl.IsRetryable {
-					wg.Wait()
+					// The statement is not retried if it is canceled while waiting for the rollback.
+					if waitErr := waitAsyncPessimisticRollback(ctx, rollbackDone); waitErr != nil {
+						return 0, waitErr
+					}
 					time.Sleep(time.Millisecond * 5)
 					if _, err := util.EvalFailpoint("SingleStmtDeadLockRetrySleep"); err == nil {
 						time.Sleep(300 * time.Millisecond)
@@ -1928,7 +1931,7 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 				if lockCtx.MaxLockedWithConflictTS > rollbackForUpdateTS {
 					rollbackForUpdateTS = lockCtx.MaxLockedWithConflictTS
 				}
-				wg := txn.asyncPessimisticRollback(ctx, allKeys, rollbackForUpdateTS)
+				rollbackDone := txn.asyncPessimisticRollback(ctx, allKeys, rollbackForUpdateTS)
 				txn.lockedCnt -= len(allKeys) - len(keys)
 				if txn.IsInAggressiveLockingMode() {
 					for _, k := range allKeys {
@@ -1940,11 +1943,15 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 					logutil.Logger(ctx).Debug("deadlock error received", zap.Uint64("startTS", txn.startTS), zap.Stringer("deadlockInfo", dl))
 					if dl.IsRetryable {
 						// Wait for the pessimistic rollback to finish before we retry the statement.
-						wg.Wait()
-						// Sleep a little, wait for the other transaction that blocked by this transaction to acquire the lock.
-						time.Sleep(time.Millisecond * 5)
-						if _, err := util.EvalFailpoint("SingleStmtDeadLockRetrySleep"); err == nil {
-							time.Sleep(300 * time.Millisecond)
+						if waitErr := waitAsyncPessimisticRollback(ctx, rollbackDone); waitErr != nil {
+							// The statement is canceled, so it is not retried.
+							err = waitErr
+						} else {
+							// Sleep a little, wait for the other transaction that blocked by this transaction to acquire the lock.
+							time.Sleep(time.Millisecond * 5)
+							if _, err := util.EvalFailpoint("SingleStmtDeadLockRetrySleep"); err == nil {
+								time.Sleep(300 * time.Millisecond)
+							}
 						}
 					}
 				}
@@ -2158,10 +2165,23 @@ func newCleanupBackoffer(ctx context.Context, maxSleep int, vars *tikv.Variables
 	return retry.NewBackofferWithVars(ctx, maxSleep, &cleanupVars)
 }
 
+// newAsyncCleanupContext returns a context for cleanup that runs in the background after the request that needs it
+// has returned. It keeps the values of reqCtx, but not its cancellation or deadline, and is canceled when storeCtx is
+// done, so that cleanup still stops when the store is closed.
+func newAsyncCleanupContext(storeCtx, reqCtx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(reqCtx))
+	stop := context.AfterFunc(storeCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 // asyncPessimisticRollback rollbacks pessimistic locks of the current transaction on the specified keys asynchronously.
 // Pessimistic locks on specified keys with its forUpdateTS <= specifiedForUpdateTS will be unlocked. If 0 is passed
 // to specifiedForUpdateTS, the current forUpdateTS of the current transaction will be used.
-func (txn *KVTxn) asyncPessimisticRollback(ctx context.Context, keys [][]byte, specifiedForUpdateTS uint64) *sync.WaitGroup {
+// The returned channel is closed when the rollback finishes.
+func (txn *KVTxn) asyncPessimisticRollback(ctx context.Context, keys [][]byte, specifiedForUpdateTS uint64) <-chan struct{} {
 	// Clone a new committer for execute in background.
 	committer := &twoPhaseCommitter{
 		store:       txn.committer.store,
@@ -2174,18 +2194,23 @@ func (txn *KVTxn) asyncPessimisticRollback(ctx context.Context, keys [][]byte, s
 	if specifiedForUpdateTS > committer.forUpdateTS {
 		committer.forUpdateTS = specifiedForUpdateTS
 	}
-	wg := new(sync.WaitGroup)
-	wg.Add(1)
+	// The caller's context is often already canceled when the locks need to be rolled back, e.g. the statement that
+	// requested the locks was killed. Do not let that cancellation abort the rollback.
+	ctx, cancel := newAsyncCleanupContext(txn.store.Ctx(), ctx)
+	// Read txn.vars here, not in the goroutine: the caller may return and change them before the goroutine runs.
+	bo := newCleanupBackoffer(ctx, pessimisticRollbackMaxBackoff, txn.vars)
+	done := make(chan struct{})
 	txn.store.WaitGroup().Add(1)
 	go func() {
 		defer txn.store.WaitGroup().Done()
+		defer cancel()
+		defer close(done)
 		if val, err := util.EvalFailpoint("beforeAsyncPessimisticRollback"); err == nil {
 			if s, ok := val.(string); ok {
 				switch s {
 				case "skip":
 					logutil.Logger(ctx).Info("[failpoint] injected skip async pessimistic rollback",
 						zap.Uint64("txnStartTS", txn.startTS))
-					wg.Done()
 					return
 				case "delay":
 					duration := time.Duration(rand.Int63n(int64(time.Second) * 2))
@@ -2196,13 +2221,23 @@ func (txn *KVTxn) asyncPessimisticRollback(ctx context.Context, keys [][]byte, s
 			}
 		}
 
-		err := committer.pessimisticRollbackMutations(newCleanupBackoffer(ctx, pessimisticRollbackMaxBackoff, txn.vars), &PlainMutations{keys: keys})
+		err := committer.pessimisticRollbackMutations(bo, &PlainMutations{keys: keys})
 		if err != nil {
 			logutil.Logger(ctx).Warn("[kv] pessimisticRollback failed.", zap.Error(err))
 		}
-		wg.Done()
 	}()
-	return wg
+	return done
+}
+
+// waitAsyncPessimisticRollback waits for the rollback to finish. It stops waiting and returns the context's error
+// when ctx is done; the rollback continues in the background.
+func waitAsyncPessimisticRollback(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return errors.WithStack(ctx.Err())
+	}
 }
 
 func hashInKeys(deadlockKeyHash uint64, keys [][]byte) bool {
