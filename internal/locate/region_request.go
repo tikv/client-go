@@ -1939,6 +1939,9 @@ func isRPCError(err error) bool {
 }
 
 func isIncompatibleRequestError(err error) bool {
+	if err == nil {
+		return false
+	}
 	var incompatible *tikverr.ErrIncompatibleRequest
 	return errors.As(err, &incompatible)
 }
