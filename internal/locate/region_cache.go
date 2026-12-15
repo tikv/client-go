@@ -60,6 +60,7 @@ import (
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/apicodec"
 	"github.com/tikv/client-go/v2/internal/client"
+	"github.com/tikv/client-go/v2/internal/hack"
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/metrics"
@@ -1371,29 +1372,40 @@ func (c *RegionCache) BatchLocateKeyRanges(bo *retry.Backoffer, keyRanges []kv.K
 	merger := newBatchLocateRegionMerger(cachedRegions, len(cachedRegions)+len(uncachedRanges))
 
 	// 2. load remaining regions from pd client
-	for len(uncachedRanges) > 0 {
-		// If we send too many ranges to PD, it may exceed the size of grpc limitation or cause a timeout error.
-		// So we limit the number of ranges per batch to avoid this issue.
-		maxRangesPerBatch := 16 * defaultRegionsPerBatch
-		var toBeSentRanges []pd.KeyRange
-		if len(uncachedRanges) > maxRangesPerBatch {
-			toBeSentRanges = uncachedRanges[:maxRangesPerBatch]
-		} else {
-			toBeSentRanges = uncachedRanges
-		}
-		regions, err := c.BatchLoadRegionsWithKeyRanges(bo, toBeSentRanges, defaultRegionsPerBatch, opts...)
-		if err != nil {
-			return nil, err
-		}
-		if len(regions) == 0 {
-			return nil, errors.Errorf("BatchLoadRegionsWithKeyRanges return empty batchedRegions without err")
-		}
+	if len(uncachedRanges) > 0 {
+		var loadErr error
+		hack.Cold(func() {
+			remaining := uncachedRanges
+			for len(remaining) > 0 {
+				// If we send too many ranges to PD, it may exceed the size of grpc limitation or cause a timeout error.
+				// So we limit the number of ranges per batch to avoid this issue.
+				maxRangesPerBatch := 16 * defaultRegionsPerBatch
+				var toBeSentRanges []pd.KeyRange
+				if len(remaining) > maxRangesPerBatch {
+					toBeSentRanges = remaining[:maxRangesPerBatch]
+				} else {
+					toBeSentRanges = remaining
+				}
+				regions, err := c.BatchLoadRegionsWithKeyRanges(bo, toBeSentRanges, defaultRegionsPerBatch, opts...)
+				if err != nil {
+					loadErr = err
+					return
+				}
+				if len(regions) == 0 {
+					loadErr = errors.Errorf("BatchLoadRegionsWithKeyRanges return empty batchedRegions without err")
+					return
+				}
 
-		for _, r := range regions {
-			merger.appendRegion(r)
+				for _, r := range regions {
+					merger.appendRegion(r)
+				}
+				// if the regions are not loaded completely, split remaining and load the rest.
+				remaining = rangesAfterKey(remaining, regions[len(regions)-1].EndKey())
+			}
+		})
+		if loadErr != nil {
+			return nil, loadErr
 		}
-		// if the regions are not loaded completely, split uncachedRanges and load the rest.
-		uncachedRanges = rangesAfterKey(uncachedRanges, regions[len(regions)-1].EndKey())
 	}
 	return merger.build(), nil
 }
