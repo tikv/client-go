@@ -338,8 +338,8 @@ func (c *RPCClient) recycleIdleConnArray() {
 	metrics.TiKVBatchClientRecycle.Observe(time.Since(start).Seconds())
 }
 
-// PrepareContextForTransport validates the selected declaration against the
-// current payload and returns the request-private protobuf context to attach.
+// PrepareContextForTransport returns a request-private protobuf context,
+// checking the payload only if the sender has not validated the version.
 func PrepareContextForTransport(ctx context.Context, req *tikvrpc.Request) (kvrpcpb.Context, error) {
 	version, err := txnprotocol.VersionForTransport(ctx, req)
 	if err != nil {

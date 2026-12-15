@@ -36,6 +36,21 @@ const (
 // declaration (version zero) from no selection.
 type Declaration struct {
 	Version uint32
+	// Validated means the sender checked this version against the payload.
+	// The send pipeline must preserve the request's protocol requirement.
+	Validated bool
+}
+
+// Requirement is the protocol requirement derived from a request payload.
+type Requirement struct {
+	Version   uint32
+	Protected bool
+}
+
+// RequestRequirement derives the requirement once for an immutable request.
+func RequestRequirement(req *tikvrpc.Request) Requirement {
+	required, protected := requiredTxnProtocolVersion(req)
+	return Requirement{Version: required, Protected: protected}
 }
 
 type declarationContextKey struct{}
@@ -43,13 +58,19 @@ type declarationContextKey struct{}
 // WithDeclaration returns a child context carrying the selected declaration
 // for a physical RPC attempt.
 func WithDeclaration(ctx context.Context, declaration Declaration) context.Context {
-	return context.WithValue(ctx, declarationContextKey{}, declaration)
+	// Pack the flag into the low bit so current versions use Go's preboxed
+	// small integers when stored in the context. Preserve all 32 version bits.
+	value := uint64(declaration.Version) << 1
+	if declaration.Validated {
+		value |= 1
+	}
+	return context.WithValue(ctx, declarationContextKey{}, value)
 }
 
 // DeclarationFrom returns the selected declaration, when present.
 func DeclarationFrom(ctx context.Context) (Declaration, bool) {
-	declaration, ok := ctx.Value(declarationContextKey{}).(Declaration)
-	return declaration, ok
+	value, ok := ctx.Value(declarationContextKey{}).(uint64)
+	return Declaration{Version: uint32(value >> 1), Validated: value&1 != 0}, ok
 }
 
 // StoreRange is the immutable Store metadata snapshot used by the internal
@@ -133,13 +154,13 @@ func requiredTxnProtocolVersion(req *tikvrpc.Request) (required uint32, protecte
 	return legacyVersion, true
 }
 
-// Prepare selects a declaration for one controlled physical attempt.
+// Prepare selects a declaration for one controlled physical attempt using an
+// immutable payload's requirement.
 // storeID is diagnostic only; StoreRange must belong to the execution Store.
-func Prepare(req *tikvrpc.Request, storeID uint64, storeRange StoreRange) (Selection, error) {
-	required, protected := requiredTxnProtocolVersion(req)
+func Prepare(requirement Requirement, storeID uint64, storeRange StoreRange) (Selection, error) {
 	selection := Selection{
-		Protected:      protected,
-		Required:       required,
+		Protected:      requirement.Protected,
+		Required:       requirement.Version,
 		ProcessDefault: uint32(tikvrpc.GetDefaultTxnProtocolVersion()),
 		StoreRange:     storeRange,
 	}
@@ -159,14 +180,18 @@ func Prepare(req *tikvrpc.Request, storeID uint64, storeRange StoreRange) (Selec
 	return selection, newLocalSelectionError(storeID, storeRange, selection.ProcessDefault, selection.Required, selected)
 }
 
-// VersionForTransport validates the declaration in ctx against the current
-// payload. A missing declaration is treated as the unknown [0, 0] Store range.
+// VersionForTransport reuses a sender-validated version or checks the payload
+// when the sender has not validated it.
+// A missing declaration is treated as the unknown [0, 0] Store range.
 func VersionForTransport(ctx context.Context, req *tikvrpc.Request) (uint32, error) {
+	declaration, ok := DeclarationFrom(ctx)
+	if ok && declaration.Validated {
+		return declaration.Version, nil
+	}
 	required, protected := requiredTxnProtocolVersion(req)
 	if !protected {
 		return legacyVersion, nil
 	}
-	declaration, ok := DeclarationFrom(ctx)
 	if !ok {
 		if required == legacyVersion {
 			return legacyVersion, nil

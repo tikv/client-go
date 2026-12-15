@@ -128,10 +128,10 @@ func (s *testRegionRequestToSingleStoreSuite) TestTransportIncompatibilityIsTerm
 	for _, useAsync := range []bool{false, true} {
 		for _, priorFailure := range []bool{false, true} {
 			s.Run(fmt.Sprintf("async=%t/prior_rpc_failure=%t", useAsync, priorFailure), func() {
-				var wireCalls, releases atomic.Int32
+				var attempts, releases atomic.Int32
 				transport := &fnClient{fn: func(context.Context, string, *tikvrpc.Request, time.Duration) (*tikvrpc.Response, error) {
-					wireCalls.Add(1)
-					return &tikvrpc.Response{Resp: &kvrpcpb.PrewriteResponse{}}, nil
+					attempts.Add(1)
+					return nil, tikverr.NewErrIncompatibleRequest(&errorpb.IncompatibleRequest{ProvidedTxnProtocolVersion: 1})
 				}}
 				sender := NewRegionRequestSender(s.cache, transport, oracle.NoopReadTSValidator{})
 				if priorFailure {
@@ -140,7 +140,6 @@ func (s *testRegionRequestToSingleStoreSuite) TestTransportIncompatibilityIsTerm
 				priorErr := sender.GetRPCError()
 				req := txnVersionTestWritePrewriteRequest()
 				req.RequestAttemptLimiter = func(context.Context, uint64) (func(), error) {
-					req.Prewrite().Mutations[0].Op = kvrpcpb.Op_SharedLock
 					return func() { releases.Add(1) }, nil
 				}
 				bo := retry.NewBackoffer(context.Background(), 1000)
@@ -163,7 +162,7 @@ func (s *testRegionRequestToSingleStoreSuite) TestTransportIncompatibilityIsTerm
 				s.Require().ErrorAs(sendErr, &incompatible)
 				s.Equal(uint32(1), incompatible.GetProvidedTxnProtocolVersion())
 				s.Equal(priorErr, sender.GetRPCError(), "a local rejection must neither introduce nor erase RPC uncertainty")
-				s.Zero(wireCalls.Load())
+				s.Equal(int32(1), attempts.Load())
 				s.Equal(int32(1), releases.Load())
 				s.Zero(bo.GetTotalSleep())
 				s.Equal(fetches, control.fetchCalls())

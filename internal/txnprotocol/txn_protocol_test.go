@@ -46,7 +46,7 @@ func TestPrepareSelectsAndFailsClosed(t *testing.T) {
 	useDefaultVersion(t, kvrpcpb.TxnProtocolVersion_TXN_VER_SUPPORT_SHARED_LOCK)
 
 	ordinary := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{})
-	selection, err := Prepare(ordinary, 1, StoreRange{Present: true, Min: 0, Max: 1})
+	selection, err := Prepare(RequestRequirement(ordinary), 1, StoreRange{Present: true, Min: 0, Max: 1})
 	require.NoError(t, err)
 	require.Equal(t, uint32(1), selection.Selected)
 	require.False(t, selection.NeedStoreReload())
@@ -54,7 +54,7 @@ func TestPrepareSelectsAndFailsClosed(t *testing.T) {
 	shared := tikvrpc.NewRequest(tikvrpc.CmdPrewrite, &kvrpcpb.PrewriteRequest{
 		Mutations: []*kvrpcpb.Mutation{{Op: kvrpcpb.Op_SharedLock}},
 	})
-	selection, err = Prepare(shared, 7, StoreRange{Present: true, Min: 0, Max: 1})
+	selection, err = Prepare(RequestRequirement(shared), 7, StoreRange{Present: true, Min: 0, Max: 1})
 	require.Error(t, err)
 	require.True(t, selection.NeedStoreReload())
 	var incompatible interface {
@@ -81,4 +81,19 @@ func TestVersionForTransportValidatesCurrentPayload(t *testing.T) {
 
 	_, err = VersionForTransport(context.Background(), req)
 	require.Error(t, err)
+}
+
+func TestValidatedDeclarationForTransport(t *testing.T) {
+	for _, version := range []uint32{0, 1, 2, ^uint32(0)} {
+		declaration := Declaration{Version: version, Validated: true}
+		ctx := WithDeclaration(context.Background(), declaration)
+		got, ok := DeclarationFrom(ctx)
+		require.True(t, ok)
+		require.Equal(t, declaration, got)
+
+		// A nil payload makes an accidental rescan return the legacy version.
+		selected, err := VersionForTransport(ctx, nil)
+		require.NoError(t, err)
+		require.Equal(t, version, selected)
+	}
 }

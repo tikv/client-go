@@ -465,6 +465,7 @@ func (s *RegionRequestSender) SendReq(
 
 // SendReqAsync likes SendReq but sends a request asynchronously. It only tries async api once and will fallback to sync
 // api if retry is needed.
+// The request command and payload must not be modified until the callback completes.
 func (s *RegionRequestSender) SendReqAsync(
 	bo *retry.Backoffer,
 	req *tikvrpc.Request,
@@ -612,7 +613,7 @@ func (s *RegionRequestSender) SendReqAsync(
 			cancels = append(cancels, cancel)
 		}
 		if state.vars.txnVersionSelected {
-			ctx = txnprotocol.WithDeclaration(ctx, txnprotocol.Declaration{Version: state.vars.txnVersion})
+			ctx = txnprotocol.WithDeclaration(ctx, txnprotocol.Declaration{Version: state.vars.txnVersion, Validated: true})
 		}
 
 		sendToAddr := state.vars.rpcCtx.Addr
@@ -963,6 +964,8 @@ type sendReqState struct {
 		txnVersion           uint32
 		txnVersionSelected   bool
 		txnVersionResendUsed bool
+		txnRequirement       txnprotocol.Requirement
+		txnRequirementSet    bool
 		// Whether rpcCtx.Store blamed the request's group when the attempt was
 		// sent. Kept so a blame withdrawn or expired while the RPC was in
 		// flight still keeps that attempt's latency out of the slow score.
@@ -1003,6 +1006,10 @@ func (s *sendReqState) acquireRequestAttemptToken() (release func(), err error) 
 // never affect the declaration.
 func (s *sendReqState) selectTxnProtocolVersion() (txnprotocol.Selection, error) {
 	req := s.args.req
+	if !s.vars.txnRequirementSet {
+		s.vars.txnRequirement = txnprotocol.RequestRequirement(req)
+		s.vars.txnRequirementSet = true
+	}
 	s.vars.txnVersion = 0
 	s.vars.txnVersionSelected = false
 	var storeID uint64
@@ -1011,7 +1018,7 @@ func (s *sendReqState) selectTxnProtocolVersion() (txnprotocol.Selection, error)
 	if store != nil {
 		storeID, storeRange = store.StoreID(), store.getTxnProtocolVersionRange()
 	}
-	selection, err := txnprotocol.Prepare(req, storeID, storeRange)
+	selection, err := txnprotocol.Prepare(s.vars.txnRequirement, storeID, storeRange)
 	if err == nil && selection.Protected {
 		s.vars.txnVersion, s.vars.txnVersionSelected = selection.Selected, true
 	}
@@ -1331,7 +1338,7 @@ func (s *sendReqState) send() (canceled bool) {
 
 	if !injectFailOnSend {
 		if s.vars.txnVersionSelected {
-			ctx = txnprotocol.WithDeclaration(ctx, txnprotocol.Declaration{Version: s.vars.txnVersion})
+			ctx = txnprotocol.WithDeclaration(ctx, txnprotocol.Declaration{Version: s.vars.txnVersion, Validated: true})
 		}
 		// Emit kv.request.send trace event before sending
 		if trace.IsCategoryEnabled(trace.CategoryKVRequest) {
@@ -1688,6 +1695,7 @@ func (s *sendReqState) toResponseExt() (*tikvrpc.ResponseExt, error) {
 }
 
 // SendReqCtx sends a request to tikv server and return response and RPCCtx of this RPC.
+// The request command and payload must not be modified until this call returns.
 func (s *RegionRequestSender) SendReqCtx(
 	bo *retry.Backoffer,
 	req *tikvrpc.Request,
@@ -2264,7 +2272,11 @@ func (s *sendReqState) onIncompatibleRequest(
 
 	store := ctx.Store
 	responseRange := txnprotocol.StoreRange{Present: true, Min: returnedMin, Max: returnedMax}
-	selection, selectionErr := txnprotocol.Prepare(req, store.StoreID(), responseRange)
+	requirement := s.vars.txnRequirement
+	if !s.vars.txnRequirementSet {
+		requirement = txnprotocol.RequestRequirement(req)
+	}
+	selection, selectionErr := txnprotocol.Prepare(requirement, store.StoreID(), responseRange)
 	if selectionErr != nil || !selection.Protected {
 		return nil, originalErr
 	}
