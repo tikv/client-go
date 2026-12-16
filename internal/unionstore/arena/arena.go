@@ -37,6 +37,7 @@ package arena
 import (
 	"encoding/binary"
 	"math"
+	"unsafe"
 
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/kv"
@@ -49,8 +50,14 @@ const (
 
 	nullBlockOffset = math.MaxUint32
 	maxBlockSize    = 128 << 20
-	initBlockSize   = 4 * 1024
+	initBlockSize   = 512
 )
+
+// MemChangeCallback is a zero-allocation callback descriptor invoked when MemdbArena capacity changes.
+type MemChangeCallback struct {
+	Fn  func(unsafe.Pointer)
+	Arg unsafe.Pointer
+}
 
 var (
 	Tombstone          = []byte{}
@@ -95,12 +102,14 @@ func (addr *MemdbArenaAddr) load(src []byte) {
 }
 
 type MemdbArena struct {
-	blockSize int
-	blocks    []memdbArenaBlock
+	blockSize    int
+	blocks       []memdbArenaBlock
+	inlineBlocks [2]memdbArenaBlock
 	// the total size of all blocks, also the approximate memory footprint of the arena.
 	capacity uint64
 	// when it enlarges or shrinks, call this function with the current memory footprint (in bytes)
 	memChangeHook atomic.Pointer[func()]
+	memChangeCB   atomic.Pointer[MemChangeCallback]
 }
 
 func (a *MemdbArena) Alloc(size int, align bool) (MemdbArenaAddr, []byte) {
@@ -130,6 +139,9 @@ func (a *MemdbArena) enlarge(allocSize, blockSize int) {
 	if a.blockSize > maxBlockSize {
 		a.blockSize = maxBlockSize
 	}
+	if a.blocks == nil {
+		a.blocks = a.inlineBlocks[:0]
+	}
 	a.blocks = append(a.blocks, memdbArenaBlock{
 		buf: make([]byte, a.blockSize),
 	})
@@ -151,14 +163,23 @@ func (a *MemdbArena) SetMemChangeHook(hook func()) {
 	a.memChangeHook.Store(&hook)
 }
 
+// SetMemChangeCallback sets a zero-allocation callback invoked when the memory footprint changes.
+func (a *MemdbArena) SetMemChangeCallback(cb *MemChangeCallback) {
+	a.memChangeCB.Store(cb)
+}
+
 // MemHookSet returns whether the memory change hook is set.
 func (a *MemdbArena) MemHookSet() bool {
-	return a.memChangeHook.Load() != nil
+	return a.memChangeHook.Load() != nil || a.memChangeCB.Load() != nil
 }
 
 // OnMemChange should only be called right before exiting memdb.
 // This is because the hook can lead to a panic, and leave memdb in an inconsistent state.
 func (a *MemdbArena) OnMemChange() {
+	if cb := a.memChangeCB.Load(); cb != nil && cb.Fn != nil {
+		cb.Fn(cb.Arg)
+		return
+	}
 	hook := a.memChangeHook.Load()
 	if hook != nil {
 		(*hook)()
@@ -183,7 +204,7 @@ func (a *MemdbArena) Reset() {
 	for i := range a.blocks {
 		a.blocks[i].reset()
 	}
-	a.blocks = a.blocks[:0]
+	a.blocks = a.inlineBlocks[:0]
 	a.blockSize = 0
 	a.capacity = 0
 	a.OnMemChange()
