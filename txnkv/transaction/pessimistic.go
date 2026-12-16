@@ -172,19 +172,22 @@ func (action actionPessimisticLock) handleSingleBatch(
 
 	m := batch.mutations
 	mutations := convertMutationsToPb(m)
+	// Force Lock also returns a value on conflict, even without ReturnValues.
+	mayReturnValue := action.ReturnValues || action.wakeUpMode == kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeForceLock
 	req := tikvrpc.NewRequest(
 		tikvrpc.CmdPessimisticLock, &kvrpcpb.PessimisticLockRequest{
-			Mutations:        mutations,
-			PrimaryLock:      c.primary(),
-			StartVersion:     c.startTS,
-			ForUpdateTs:      c.forUpdateTS,
-			IsFirstLock:      c.isFirstLock,
-			WaitTimeout:      action.LockWaitTime(),
-			ReturnValues:     action.ReturnValues,
-			CheckExistence:   action.CheckExistence,
-			MinCommitTs:      c.forUpdateTS + 1,
-			WakeUpMode:       action.wakeUpMode,
-			LockOnlyIfExists: action.LockOnlyIfExists,
+			Mutations:           mutations,
+			PrimaryLock:         c.primary(),
+			StartVersion:        c.startTS,
+			ForUpdateTs:         c.forUpdateTS,
+			IsFirstLock:         c.isFirstLock,
+			WaitTimeout:         action.LockWaitTime(),
+			ReturnValues:        action.ReturnValues,
+			ReturnValueCommitTs: c.txn.rowVersions != nil && mayReturnValue,
+			CheckExistence:      action.CheckExistence,
+			MinCommitTs:         c.forUpdateTS + 1,
+			WakeUpMode:          action.wakeUpMode,
+			LockOnlyIfExists:    action.LockOnlyIfExists,
 		}, kvrpcpb.Context{
 			Priority:               c.priority,
 			SyncLog:                c.syncLog,

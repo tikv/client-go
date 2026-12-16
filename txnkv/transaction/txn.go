@@ -166,6 +166,7 @@ type KVTxn struct {
 	lockedCnt int
 
 	rowVersions *RowVersions
+	memHook     func(uint64)
 
 	valid bool
 
@@ -1624,6 +1625,11 @@ func (txn *KVTxn) lockKeysWithSharedLockUpgrade(
 }
 
 func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func(), keysInput ...[]byte) error {
+	// Region workers update the lock history concurrently. Publish its size
+	// on the caller goroutine after they have returned.
+	if txn.rowVersions != nil {
+		defer txn.notifyMemoryChange()
+	}
 	if txn.interceptor != nil {
 		// User has called txn.SetRPCInterceptor() to explicitly set an interceptor, we
 		// need to bind it to ctx so that the internal client can perceive and execute
@@ -2253,14 +2259,26 @@ func (txn *KVTxn) GetClusterID() uint64 {
 	return txn.store.GetClusterID()
 }
 
-// SetMemoryFootprintChangeHook sets the hook function that is triggered when memdb grows
+// SetMemoryFootprintChangeHook reports the combined buffer and row version footprint.
 func (txn *KVTxn) SetMemoryFootprintChangeHook(hook func(uint64)) {
-	txn.us.GetMemBuffer().SetMemoryFootprintChangeHook(hook)
+	txn.memHook = hook
+	buf := txn.us.GetMemBuffer()
+	if r := txn.rowVersions; r != nil && hook != nil {
+		buf.SetMemoryFootprintChangeHook(func(mem uint64) { hook(mem + r.mem()) })
+	} else {
+		buf.SetMemoryFootprintChangeHook(hook)
+	}
+}
+
+func (txn *KVTxn) notifyMemoryChange() {
+	if txn.memHook != nil {
+		txn.memHook(txn.Mem())
+	}
 }
 
 // Mem returns the current memory footprint
 func (txn *KVTxn) Mem() uint64 {
-	return txn.us.GetMemBuffer().Mem()
+	return txn.us.GetMemBuffer().Mem() + txn.rowVersions.mem()
 }
 
 // SetRequestSourceInternal sets the scope of the request source.

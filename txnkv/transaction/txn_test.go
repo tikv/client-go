@@ -1263,3 +1263,136 @@ func TestRowVersionRetry(t *testing.T) {
 	require.False(t, r.mutation(b, true).SkipIfLocked)
 	require.Error(t, r.Observe(a, 110))
 }
+
+func TestRowVersionMemory(t *testing.T) {
+	txn := newTestTxn(t, 120)
+	var tracked uint64
+	txn.SetMemoryFootprintChangeHook(func(mem uint64) { tracked = mem })
+	r := new(RowVersions)
+	txn.SetRowVersions(r)
+	key := []byte("a")
+	base := txn.Mem()
+	require.NoError(t, r.Observe(key, 90))
+	one := txn.Mem()
+	require.Greater(t, one, base)
+	require.Equal(t, one, tracked)
+	require.NoError(t, r.Observe(key, 90))
+	require.Equal(t, one, txn.Mem())
+	r.FinishStatement(true, nil)
+	saved := r.Savepoint()
+	require.NoError(t, r.Observe([]byte("b"), 0))
+	r.FinishStatement(false, nil)
+	require.Equal(t, one, tracked)
+	require.NoError(t, r.Observe([]byte("b"), 0))
+	r.FinishStatement(true, func([]byte) bool { return false })
+	require.Equal(t, one, tracked)
+	require.NoError(t, r.Observe([]byte("b"), 0))
+	r.FinishStatement(true, nil)
+	require.Greater(t, tracked, one)
+	r.Restore(saved)
+	require.Equal(t, one, tracked)
+	r.Restore(nil)
+	require.Equal(t, base, tracked)
+}
+
+func TestPipelinedRowVersions(t *testing.T) {
+	txn := newTestTxnWithOptions(t, 120, &TxnOptions{
+		PipelinedTxn: PipelinedTxnOptions{Enable: true, FlushConcurrency: 1, ResolveLockConcurrency: 1},
+	})
+	defer txn.pipelinedCancel()
+	defer txn.committer.close()
+	r := new(RowVersions)
+	txn.SetRowVersions(r)
+	var tracked uint64
+	txn.SetMemoryFootprintChangeHook(func(mem uint64) { tracked = mem })
+	buf := txn.GetMemBuffer()
+	a, b := []byte("a"), []byte("b")
+	// b is read ahead. Its absence must survive the first flush.
+	require.NoError(t, r.Observe(a, 90))
+	require.NoError(t, r.Observe(b, 0))
+	require.NoError(t, buf.Set(a, []byte("first")))
+	requests := make(chan *kvrpcpb.FlushRequest, 4)
+	resume := make(chan struct{})
+	var attempts atomic.Int32
+	txn.store.client.onSend = func(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+		f := req.Req.(*kvrpcpb.FlushRequest)
+		requests <- f
+		if attempts.Add(1) == 1 {
+			<-resume
+			return &tikvrpc.Response{Resp: &kvrpcpb.FlushResponse{
+				RegionError: &errorpb.Error{EpochNotMatch: &errorpb.EpochNotMatch{}},
+			}}, nil
+		}
+		return &tikvrpc.Response{Resp: &kvrpcpb.FlushResponse{}}, nil
+	}
+	flush := func() {
+		ok, err := buf.Flush(true)
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	flush()
+	var first *kvrpcpb.FlushRequest
+	select {
+	case first = <-requests:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first flush was not sent")
+	}
+	// The next generation records another input while the first RPC is
+	// pending. Its version must not be used by the retry.
+	require.NoError(t, r.Observe(a, 110))
+	require.NoError(t, buf.Set(a, []byte("second")))
+	require.NoError(t, buf.Set(b, []byte("insert")))
+	close(resume)
+	require.NoError(t, buf.FlushWait())
+	require.Equal(t, &kvrpcpb.ExpectedRowVersion{CommitTs: 90}, first.Mutations[0].ExpectedRowVersion)
+	require.Len(t, requests, 1)
+	retried := <-requests
+	require.Equal(t, first.Generation, retried.Generation)
+	require.Equal(t, uint64(90), retried.Mutations[0].ExpectedRowVersion.CommitTs)
+	require.Greater(t, txn.Mem(), buf.Mem())
+	require.Equal(t, txn.Mem(), tracked)
+	r.FinishStatement(true, nil)
+	flush()
+	require.NoError(t, buf.FlushWait())
+	require.Len(t, requests, 1)
+	second := <-requests
+	require.Len(t, second.Mutations, 2)
+	require.Equal(t, &kvrpcpb.ExpectedRowVersion{CommitTs: 110}, second.Mutations[0].ExpectedRowVersion)
+	require.Equal(t, &kvrpcpb.ExpectedRowVersion{}, second.Mutations[1].ExpectedRowVersion)
+	require.Empty(t, r.Savepoint())
+	require.Zero(t, txn.Mem())
+	require.Zero(t, tracked)
+}
+
+func TestLockValueCommitTSOptIn(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		txn := newTestTxn(t, 120)
+		txn.SetPessimistic(true)
+		if enabled {
+			txn.SetRowVersions(new(RowVersions))
+		}
+		var tracked uint64
+		txn.SetMemoryFootprintChangeHook(func(mem uint64) { tracked = mem })
+		txn.store.client.onSend = func(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+			lock := req.PessimisticLock()
+			require.Equal(t, enabled, lock.ReturnValueCommitTs)
+			require.Nil(t, lock.Mutations[0].ExpectedRowVersion)
+			res := &kvrpcpb.PessimisticLockResponse{Values: [][]byte{[]byte("v")}, NotFounds: []bool{false}}
+			if lock.ReturnValueCommitTs {
+				res.ValueCommitTs = []uint64{90}
+			}
+			return &tikvrpc.Response{Resp: res}, nil
+		}
+		lockCtx := kv.NewLockCtx(120, kv.LockNoWait, time.Now())
+		lockCtx.InitReturnValues(1)
+		require.NoError(t, txn.LockKeys(context.Background(), lockCtx, []byte("k")))
+		if enabled {
+			require.Equal(t, txn.Mem(), tracked)
+			require.Equal(t, uint64(90), lockCtx.Values["k"].ValueCommitTS)
+			require.Greater(t, tracked, txn.GetMemBuffer().Mem())
+		} else {
+			require.Equal(t, uint64(0), lockCtx.Values["k"].ValueCommitTS)
+			require.Equal(t, txn.Mem(), txn.GetMemBuffer().Mem())
+		}
+	}
+}

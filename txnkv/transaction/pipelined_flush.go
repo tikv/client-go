@@ -78,7 +78,7 @@ func (c *twoPhaseCommitter) buildPipelinedFlushRequest(batch batchMutations, gen
 			Key:                m.GetKey(i),
 			Value:              m.GetValue(i),
 			Assertion:          assertion,
-			ExpectedRowVersion: c.txn.rowVersions.mutation(m.GetKey(i), false),
+			ExpectedRowVersion: c.txn.rowVersions.flushVersion(m.GetKey(i)),
 		}
 	}
 
