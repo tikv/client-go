@@ -684,6 +684,7 @@ func TestSharedLockUpgrade(t *testing.T) {
 		wg.Wait()
 		stored := txn.getSharedLockAbortErr()
 		require.True(t, stored == abortErrors[0] || stored == abortErrors[1])
+		require.False(t, txn.IsReadOnly())
 	})
 
 	t.Run("GateOffRejectsLocally", func(t *testing.T) {

@@ -2510,9 +2510,10 @@ func hashInKeys(deadlockKeyHash uint64, keys [][]byte) bool {
 	return false
 }
 
-// IsReadOnly checks if the transaction has only performed read operations.
+// IsReadOnly reports whether the caller can safely skip Commit.
 func (txn *KVTxn) IsReadOnly() bool {
-	return !txn.us.GetMemBuffer().Dirty() && !txn.aggressiveLockingDirty.Load()
+	return !txn.us.GetMemBuffer().Dirty() && !txn.aggressiveLockingDirty.Load() &&
+		txn.pendingRollbacksCount.Load() == 0 && txn.getSharedLockAbortErr() == nil
 }
 
 // StartTS returns the transaction start timestamp.

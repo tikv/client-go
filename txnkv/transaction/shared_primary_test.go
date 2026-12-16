@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pkg/errors"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/config/retry"
 	tikverr "github.com/tikv/client-go/v2/error"
@@ -1002,6 +1003,40 @@ func TestSharedReadWriteConflictWaitsForRollback(t *testing.T) {
 			require.False(t, gate.done.Load())
 			gate.unblock()
 		})
+	})
+}
+
+func TestSharedRollbackReadOnlyShortcut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		keyA, keyB := []byte("k1"), []byte("k2")
+		m := newTwoRegionMock(t, keyB)
+		m.onLock = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+			if bytes.Equal(req.PessimisticLock().Mutations[0].Key, keyB) {
+				return recentLockedResp(keyB, m.txn.StartTS()+1), nil
+			}
+			return lockResp(&kvrpcpb.PessimisticLockResponse{}), nil
+		}
+		gate := m.gateRollback(t, func(context.Context) (*tikvrpc.Response, error) {
+			return nil, context.Canceled
+		})
+
+		err := m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+1, kv.LockNoWait), keyA, keyB)
+		require.ErrorIs(t, err, tikverr.ErrLockAcquireFailAndNoWaitSet)
+		<-gate.started
+		require.Zero(t, m.txn.lockedCnt)
+		require.Equal(t, int32(1), m.txn.pendingRollbacksCount.Load())
+		assert.False(t, m.txn.IsReadOnly(), "rollback pending")
+
+		gate.unblock()
+		m.store.WaitGroup().Wait()
+		require.Zero(t, m.txn.lockedCnt)
+		abortErr := m.txn.getSharedLockAbortErr()
+		var lost *tikverr.ErrSharedLockLost
+		require.ErrorAs(t, abortErr, &lost)
+		assert.False(t, m.txn.IsReadOnly(), "rollback failed")
+		require.Same(t, abortErr, m.txn.Commit(ctx))
+		require.NotContains(t, m.recordedCalls(), tikvrpc.CmdPrewrite)
 	})
 }
 
