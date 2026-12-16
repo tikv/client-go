@@ -1371,6 +1371,18 @@ func (c *RegionCache) BatchLocateKeyRanges(bo *retry.Backoffer, keyRanges []kv.K
 	merger := newBatchLocateRegionMerger(cachedRegions, len(cachedRegions)+len(uncachedRanges))
 
 	// 2. load remaining regions from pd client
+	if len(uncachedRanges) > 0 {
+		if err := c.loadUncachedRanges(bo, uncachedRanges, merger, opts...); err != nil {
+			return nil, err
+		}
+	}
+	return merger.build(), nil
+}
+
+// Keep PD loading off the cache-hit stack without a closure capturing the ranges and options.
+//
+//go:noinline
+func (c *RegionCache) loadUncachedRanges(bo *retry.Backoffer, uncachedRanges []pd.KeyRange, merger *batchLocateRangesMerger, opts ...BatchLocateKeyRangesOpt) error {
 	for len(uncachedRanges) > 0 {
 		// If we send too many ranges to PD, it may exceed the size of grpc limitation or cause a timeout error.
 		// So we limit the number of ranges per batch to avoid this issue.
@@ -1383,10 +1395,10 @@ func (c *RegionCache) BatchLocateKeyRanges(bo *retry.Backoffer, keyRanges []kv.K
 		}
 		regions, err := c.BatchLoadRegionsWithKeyRanges(bo, toBeSentRanges, defaultRegionsPerBatch, opts...)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if len(regions) == 0 {
-			return nil, errors.Errorf("BatchLoadRegionsWithKeyRanges return empty batchedRegions without err")
+			return errors.Errorf("BatchLoadRegionsWithKeyRanges return empty batchedRegions without err")
 		}
 
 		for _, r := range regions {
@@ -1395,7 +1407,7 @@ func (c *RegionCache) BatchLocateKeyRanges(bo *retry.Backoffer, keyRanges []kv.K
 		// if the regions are not loaded completely, split uncachedRanges and load the rest.
 		uncachedRanges = rangesAfterKey(uncachedRanges, regions[len(regions)-1].EndKey())
 	}
-	return merger.build(), nil
+	return nil
 }
 
 type batchLocateRangesMerger struct {

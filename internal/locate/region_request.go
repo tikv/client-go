@@ -59,6 +59,7 @@ import (
 	"github.com/tikv/client-go/v2/config/retry"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/client"
+	"github.com/tikv/client-go/v2/internal/hack"
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/metrics"
@@ -748,52 +749,63 @@ func (s *RegionRequestSender) SendReqCtx(
 	err error,
 ) {
 	if span := opentracing.SpanFromContext(bo.GetCtx()); span != nil && span.Tracer() != nil {
-		span1 := span.Tracer().StartSpan("regionRequest.SendReqCtx", opentracing.ChildOf(span.Context()))
+		var span1 opentracing.Span
+		hack.Cold(func() {
+			span1 = span.Tracer().StartSpan("regionRequest.SendReqCtx", opentracing.ChildOf(span.Context()))
+			bo.SetCtx(opentracing.ContextWithSpan(bo.GetCtx(), span1))
+		})
 		defer span1.Finish()
-		bo.SetCtx(opentracing.ContextWithSpan(bo.GetCtx(), span1))
 	}
 
 	if val, err := util.EvalFailpoint("tikvStoreSendReqResult"); err == nil {
-		if s, ok := val.(string); ok {
-			switch s {
-			case "timeout":
-				return nil, nil, 0, errors.New("timeout")
-			case "GCNotLeader":
-				if req.Type == tikvrpc.CmdGC {
-					return &tikvrpc.Response{
-						Resp: &kvrpcpb.GCResponse{RegionError: &errorpb.Error{NotLeader: &errorpb.NotLeader{}}},
-					}, nil, 0, nil
-				}
-			case "PessimisticLockNotLeader":
-				if req.Type == tikvrpc.CmdPessimisticLock {
-					return &tikvrpc.Response{
-						Resp: &kvrpcpb.PessimisticLockResponse{RegionError: &errorpb.Error{NotLeader: &errorpb.NotLeader{}}},
-					}, nil, 0, nil
-				}
-			case "GCServerIsBusy":
-				if req.Type == tikvrpc.CmdGC {
-					return &tikvrpc.Response{
+		var errInjected error
+		hack.Cold(func() {
+			if s, ok := val.(string); ok {
+				switch s {
+				case "timeout":
+					errInjected = errors.New("timeout")
+				case "GCNotLeader":
+					if req.Type == tikvrpc.CmdGC {
+						resp = &tikvrpc.Response{
+							Resp: &kvrpcpb.GCResponse{RegionError: &errorpb.Error{NotLeader: &errorpb.NotLeader{}}},
+						}
+					}
+				case "PessimisticLockNotLeader":
+					if req.Type == tikvrpc.CmdPessimisticLock {
+						resp = &tikvrpc.Response{
+							Resp: &kvrpcpb.PessimisticLockResponse{RegionError: &errorpb.Error{NotLeader: &errorpb.NotLeader{}}},
+						}
+					}
+				case "GCServerIsBusy":
+					if req.Type == tikvrpc.CmdGC {
+						resp = &tikvrpc.Response{
+							Resp: &kvrpcpb.GCResponse{RegionError: &errorpb.Error{ServerIsBusy: &errorpb.ServerIsBusy{}}},
+						}
+					}
+				case "busy":
+					resp = &tikvrpc.Response{
 						Resp: &kvrpcpb.GCResponse{RegionError: &errorpb.Error{ServerIsBusy: &errorpb.ServerIsBusy{}}},
-					}, nil, 0, nil
-				}
-			case "busy":
-				return &tikvrpc.Response{
-					Resp: &kvrpcpb.GCResponse{RegionError: &errorpb.Error{ServerIsBusy: &errorpb.ServerIsBusy{}}},
-				}, nil, 0, nil
-			case "requestTiDBStoreError":
-				if et == tikvrpc.TiDB {
-					return nil, nil, 0, errors.WithStack(tikverr.ErrTiKVServerTimeout)
-				}
-			case "requestTiFlashError":
-				if et == tikvrpc.TiFlash {
-					return nil, nil, 0, errors.WithStack(tikverr.ErrTiFlashServerTimeout)
+					}
+				case "requestTiDBStoreError":
+					if et == tikvrpc.TiDB {
+						errInjected = errors.WithStack(tikverr.ErrTiKVServerTimeout)
+					}
+				case "requestTiFlashError":
+					if et == tikvrpc.TiFlash {
+						errInjected = errors.WithStack(tikverr.ErrTiFlashServerTimeout)
+					}
 				}
 			}
+		})
+		if resp != nil || errInjected != nil {
+			return resp, nil, 0, errInjected
 		}
 	}
 
 	if err = s.validateReadTS(bo.GetCtx(), req); err != nil {
-		logutil.Logger(bo.GetCtx()).Error("validate read ts failed for request", zap.Stringer("reqType", req.Type), zap.Stringer("req", req.Req.(fmt.Stringer)), zap.Stringer("context", &req.Context), zap.Stack("stack"), zap.Error(err))
+		hack.Cold(func() {
+			logutil.Logger(bo.GetCtx()).Error("validate read ts failed for request", zap.Stringer("reqType", req.Type), zap.Stringer("req", req.Req.(fmt.Stringer)), zap.Stringer("context", &req.Context), zap.Stack("stack"), zap.Error(err))
+		})
 		return nil, nil, 0, err
 	}
 
@@ -826,11 +838,13 @@ func (s *RegionRequestSender) SendReqCtx(
 	for {
 		if retryTimes > 0 {
 			if retryTimes%100 == 0 {
-				logutil.Logger(bo.GetCtx()).Warn(
-					"retry",
-					zap.Uint64("region", regionID.GetID()),
-					zap.Int("times", retryTimes),
-				)
+				hack.Cold(func() {
+					logutil.Logger(bo.GetCtx()).Warn(
+						"retry",
+						zap.Uint64("region", regionID.GetID()),
+						zap.Int("times", retryTimes),
+					)
+				})
 			}
 		}
 
@@ -974,6 +988,7 @@ func (s *RegionRequestSender) SendReqCtx(
 	}
 }
 
+//go:noinline
 func (s *RegionRequestSender) logSendReqError(bo *retry.Backoffer, msg string, regionID RegionVerID, retryTimes int, req *tikvrpc.Request, cost time.Duration, currentBackoffMs int, timeout time.Duration) {
 	var builder strings.Builder
 	// build the total round stats string.
@@ -1143,10 +1158,12 @@ func (s *RegionRequestSender) sendReqToRegion(
 		}
 
 		if inject {
-			logutil.Logger(ctx).Info(
-				"[failpoint] injected RPC error on send", zap.Stringer("type", req.Type),
-				zap.Stringer("req", req.Req.(fmt.Stringer)), zap.Stringer("ctx", &req.Context),
-			)
+			hack.Cold(func() {
+				logutil.Logger(ctx).Info(
+					"[failpoint] injected RPC error on send", zap.Stringer("type", req.Type),
+					zap.Stringer("req", req.Req.(fmt.Stringer)), zap.Stringer("ctx", &req.Context),
+				)
+			})
 			injectFailOnSend = true
 			err = errors.New("injected RPC error on send")
 		}
@@ -1190,11 +1207,13 @@ func (s *RegionRequestSender) sendReqToRegion(
 			}
 
 			if inject {
-				logutil.Logger(ctx).Info(
-					"[failpoint] injected RPC error on recv", zap.Stringer("type", req.Type),
-					zap.Stringer("req", req.Req.(fmt.Stringer)), zap.Stringer("ctx", &req.Context),
-					zap.Error(err), zap.String("extra response info", fetchRespInfo(resp)),
-				)
+				hack.Cold(func() {
+					logutil.Logger(ctx).Info(
+						"[failpoint] injected RPC error on recv", zap.Stringer("type", req.Type),
+						zap.Stringer("req", req.Req.(fmt.Stringer)), zap.Stringer("ctx", &req.Context),
+						zap.Error(err), zap.String("extra response info", fetchRespInfo(resp)),
+					)
+				})
 				err = errors.New("injected RPC error on recv")
 				resp = nil
 			}
