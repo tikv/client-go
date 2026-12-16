@@ -753,6 +753,24 @@ func (s *KVSnapshot) batchGetSingleRegion(bo *retry.Backoffer, batch batchKeys, 
 
 const getMaxBackoff = 20000
 
+type snapshotGetCtx struct {
+	context.Context
+	txnStart         uint64
+	requestSource    util.RequestSource
+	hasRequestSource bool
+	bo               retry.Backoffer
+}
+
+func (c *snapshotGetCtx) Value(key any) any {
+	if key == retry.TxnStartKey {
+		return c.txnStart
+	}
+	if c.hasRequestSource && key == util.RequestSourceKey {
+		return c.requestSource
+	}
+	return c.Context.Value(key)
+}
+
 // Get gets the value for key k from snapshot.
 func (s *KVSnapshot) Get(ctx context.Context, k []byte, options ...kv.GetOption) (entry kv.ValueEntry, err error) {
 	var opt kv.GetOptions
@@ -799,11 +817,16 @@ func (s *KVSnapshot) Get(ctx context.Context, k []byte, options ...kv.GetOption)
 			panic("cache miss")
 		}
 	}
-	ctx = context.WithValue(ctx, retry.TxnStartKey, s.version)
-	if ctx.Value(util.RequestSourceKey) == nil {
-		ctx = context.WithValue(ctx, util.RequestSourceKey, *s.RequestSource)
+	gctx := &snapshotGetCtx{
+		Context:  ctx,
+		txnStart: s.version,
 	}
-	bo := retry.NewBackofferWithVars(ctx, getMaxBackoff, s.vars)
+	if ctx.Value(util.RequestSourceKey) == nil {
+		gctx.requestSource = *s.RequestSource
+		gctx.hasRequestSource = true
+	}
+	ctx = gctx
+	bo := retry.InitBackofferWithVars(&gctx.bo, ctx, getMaxBackoff, s.vars)
 	if s.mu.interceptor != nil {
 		// User has called snapshot.SetRPCInterceptor() to explicitly set an interceptor, we
 		// need to bind it to ctx so that the internal client can perceive and execute
@@ -842,7 +865,7 @@ func (s *KVSnapshot) get(ctx context.Context, bo *retry.Backoffer, k []byte, opt
 	cli := NewClientHelper(s.store, &s.resolvedLocks, &s.committedLocks, true)
 	s.mu.RLock()
 	if s.mu.stats != nil {
-		cli.Stats = locate.NewRegionRequestRuntimeStats()
+		cli.Stats = &cli.statsStorage
 		defer func() {
 			s.mergeRegionRequestStats(cli.Stats)
 		}()
@@ -1326,8 +1349,7 @@ func (s *KVSnapshot) mergeRegionRequestStats(rpcStats *locate.RegionRequestRunti
 		return
 	}
 	if s.mu.stats.rpcStats == nil {
-		s.mu.stats.rpcStats = rpcStats
-		return
+		s.mu.stats.rpcStats = &s.mu.stats.rpcStatsStorage
 	}
 	s.mu.stats.rpcStats.Merge(rpcStats)
 }
@@ -1407,9 +1429,10 @@ func (s pointReadResponseExtraStats) buildPointResponseStats(scanDetail *util.Sc
 
 // SnapshotRuntimeStats records the runtime stats of snapshot.
 type SnapshotRuntimeStats struct {
-	rpcStats       *locate.RegionRequestRuntimeStats
-	backoffSleepMS map[string]int
-	backoffTimes   map[string]int
+	rpcStats        *locate.RegionRequestRuntimeStats
+	rpcStatsStorage locate.RegionRequestRuntimeStats
+	backoffSleepMS  map[string]int
+	backoffTimes    map[string]int
 	// scanDetail stores the aggregated storage scan details for this stats instance.
 	// Each instance represents either coprocessor or point-read (Get/BatchGet)
 	// responses, never a mixture of both.
@@ -1449,7 +1472,7 @@ func (rs *SnapshotRuntimeStats) Clone() *SnapshotRuntimeStats {
 func (rs *SnapshotRuntimeStats) Merge(other *SnapshotRuntimeStats) {
 	if other.rpcStats != nil {
 		if rs.rpcStats == nil {
-			rs.rpcStats = locate.NewRegionRequestRuntimeStats()
+			rs.rpcStats = &rs.rpcStatsStorage
 		}
 		rs.rpcStats.Merge(other.rpcStats)
 	}
