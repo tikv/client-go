@@ -591,27 +591,28 @@ func (a *batchConn) getClientAndSend() {
 	}
 
 	// Choose a connection by round-robbin.
-	var (
-		cli    *batchCommandsClient
-		target string
-	)
-
+	var cli *batchCommandsClient
 	hasHighPriorityTask := a.reqBuilder.hasHighPriorityTask()
 	for i := 0; i < len(a.batchCommandsClients); i++ {
 		a.index = (a.index + 1) % uint32(len(a.batchCommandsClients))
-		target = a.batchCommandsClients[a.index].target
 		// The lock protects the batchCommandsClient from been closed while it's in use.
 		c := a.batchCommandsClients[a.index]
-		if (hasHighPriorityTask || c.available() > 0) && c.tryLockForSend() {
-			cli = c
-			break
+		if hasHighPriorityTask || c.available() > 0 {
+			if c.tryLockForSend() {
+				cli = c
+				break
+			}
 		}
 	}
 	if cli == nil {
+		// Reasons are recomputed from the current state and are best-effort: with
+		// max-concurrency-request-limit set, a connection skipped for the limit may
+		// show as tryLockForSend fail if a response arrives in between.
 		hack.Cold(func() {
-			// Sample availability only for diagnostics after all attempts failed.
+			var target string
 			reasons := make([]string, 0, len(a.batchCommandsClients))
 			for _, c := range a.batchCommandsClients {
+				target = c.target
 				if hasHighPriorityTask || c.available() > 0 {
 					reasons = append(reasons, SendFailedReasonTryLockForSendFail)
 				} else {
