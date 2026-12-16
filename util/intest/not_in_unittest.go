@@ -16,5 +16,6 @@
 
 package intest
 
-// InTest checks if the code is running in test.
-var InTest = false
+// InTest reports whether the intest build tag is enabled.
+// Keep it constant so the compiler can remove test-only branches from production builds.
+const InTest = false
