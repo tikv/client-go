@@ -8,6 +8,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/util/intest"
 )
 
 func TestDeclarationContextPreservesExplicitLegacyVersion(t *testing.T) {
@@ -84,16 +85,34 @@ func TestVersionForTransportValidatesCurrentPayload(t *testing.T) {
 }
 
 func TestValidatedDeclarationForTransport(t *testing.T) {
+	req := tikvrpc.NewRequest(tikvrpc.CmdPrewrite, &kvrpcpb.PrewriteRequest{
+		Mutations: []*kvrpcpb.Mutation{{Op: kvrpcpb.Op_Put}},
+	})
 	for _, version := range []uint32{0, 1, 2, ^uint32(0)} {
-		declaration := Declaration{Version: version, Validated: true}
+		declaration := Declaration{Version: version, Validated: true, Requirement: RequestRequirement(req)}
 		ctx := WithDeclaration(context.Background(), declaration)
 		got, ok := DeclarationFrom(ctx)
 		require.True(t, ok)
-		require.Equal(t, declaration, got)
+		require.Equal(t, version, got.Version)
+		require.True(t, got.Validated)
 
-		// A nil payload makes an accidental rescan return the legacy version.
-		selected, err := VersionForTransport(ctx, nil)
+		selected, err := VersionForTransport(ctx, req)
 		require.NoError(t, err)
 		require.Equal(t, version, selected)
+	}
+
+	// An interceptor can change the requirement even when the selected
+	// version still supports both payloads.
+	ctx := WithDeclaration(context.Background(), Declaration{
+		Version: sharedLockVersion, Validated: true, Requirement: RequestRequirement(req),
+	})
+	req.Prewrite().Mutations[0].Op = kvrpcpb.Op_SharedLock
+	if intest.InTest {
+		require.Panics(t, func() { _, _ = VersionForTransport(ctx, req) })
+	} else {
+		// A nil payload would return the legacy version if rescanned.
+		selected, err := VersionForTransport(ctx, nil)
+		require.NoError(t, err)
+		require.Equal(t, sharedLockVersion, selected)
 	}
 }

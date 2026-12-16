@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/util/intest"
 )
 
 const (
@@ -39,6 +40,8 @@ type Declaration struct {
 	// Validated means the sender checked this version against the payload.
 	// The send pipeline must preserve the request's protocol requirement.
 	Validated bool
+	// Only intest builds retain the original requirement for comparison.
+	Requirement Requirement
 }
 
 // Requirement is the protocol requirement derived from a request payload.
@@ -58,6 +61,9 @@ type declarationContextKey struct{}
 // WithDeclaration returns a child context carrying the selected declaration
 // for a physical RPC attempt.
 func WithDeclaration(ctx context.Context, declaration Declaration) context.Context {
+	if intest.InTest {
+		return context.WithValue(ctx, declarationContextKey{}, declaration)
+	}
 	// Pack the flag into the low bit so current versions use Go's preboxed
 	// small integers when stored in the context. Preserve all 32 version bits.
 	value := uint64(declaration.Version) << 1
@@ -69,6 +75,10 @@ func WithDeclaration(ctx context.Context, declaration Declaration) context.Conte
 
 // DeclarationFrom returns the selected declaration, when present.
 func DeclarationFrom(ctx context.Context) (Declaration, bool) {
+	if intest.InTest {
+		declaration, ok := ctx.Value(declarationContextKey{}).(Declaration)
+		return declaration, ok
+	}
 	value, ok := ctx.Value(declarationContextKey{}).(uint64)
 	return Declaration{Version: uint32(value >> 1), Validated: value&1 != 0}, ok
 }
@@ -186,6 +196,12 @@ func Prepare(requirement Requirement, storeID uint64, storeRange StoreRange) (Se
 func VersionForTransport(ctx context.Context, req *tikvrpc.Request) (uint32, error) {
 	declaration, ok := DeclarationFrom(ctx)
 	if ok && declaration.Validated {
+		if intest.InTest {
+			actual := RequestRequirement(req)
+			if actual != declaration.Requirement || !actual.Protected || actual.Version > declaration.Version {
+				panic(fmt.Sprintf("txn protocol requirement mismatch: sender=%+v transport=%+v selected=%d", declaration.Requirement, actual, declaration.Version))
+			}
+		}
 		return declaration.Version, nil
 	}
 	required, protected := requiredTxnProtocolVersion(req)

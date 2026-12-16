@@ -216,12 +216,13 @@ func (s *testRegionRequestToSingleStoreSuite) TestTxnProtocolResendIgnoresChange
 		RegionRequestSender: sender,
 		args:                sendReqArgs{bo: s.bo, req: req, regionID: region.Region, timeout: time.Second},
 	}
-	state.vars.txnVersion, state.vars.txnVersionSelected = 2, true
+	state.vars.rpcCtx = rpcCtx
+	_, err = state.selectTxnProtocolVersion()
+	s.Require().NoError(err)
 	rejection := txnVersionTestStrictRejection(2, 0, 1)
 	// A concurrent publication must neither override the response-authorized
 	// resend nor be overwritten by it.
 	s.publishStoreTxnProtocolVersionRange(store, 0, 0, true)
-	state.vars.rpcCtx = rpcCtx
 	state.vars.regionErr = rejection
 	s.True(state.next())
 	s.NoError(state.vars.err)

@@ -613,7 +613,7 @@ func (s *RegionRequestSender) SendReqAsync(
 			cancels = append(cancels, cancel)
 		}
 		if state.vars.txnVersionSelected {
-			ctx = txnprotocol.WithDeclaration(ctx, txnprotocol.Declaration{Version: state.vars.txnVersion, Validated: true})
+			ctx = txnprotocol.WithDeclaration(ctx, state.txnDeclaration())
 		}
 
 		sendToAddr := state.vars.rpcCtx.Addr
@@ -1001,6 +1001,14 @@ func (s *sendReqState) acquireRequestAttemptToken() (release func(), err error) 
 	return release, err
 }
 
+func (s *sendReqState) txnDeclaration() txnprotocol.Declaration {
+	return txnprotocol.Declaration{
+		Version:     s.vars.txnVersion,
+		Validated:   true,
+		Requirement: s.vars.txnRequirement,
+	}
+}
+
 // selectTxnProtocolVersion selects from the current payload and execution Store
 // snapshot without I/O. Each physical attempt selects again; forwarding proxies
 // never affect the declaration.
@@ -1338,7 +1346,7 @@ func (s *sendReqState) send() (canceled bool) {
 
 	if !injectFailOnSend {
 		if s.vars.txnVersionSelected {
-			ctx = txnprotocol.WithDeclaration(ctx, txnprotocol.Declaration{Version: s.vars.txnVersion, Validated: true})
+			ctx = txnprotocol.WithDeclaration(ctx, s.txnDeclaration())
 		}
 		// Emit kv.request.send trace event before sending
 		if trace.IsCategoryEnabled(trace.CategoryKVRequest) {
