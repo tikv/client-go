@@ -112,6 +112,14 @@ func NewBackofferWithVars(ctx context.Context, maxSleep int, vars *kv.Variables)
 	return NewBackoffer(ctx, maxSleep).withVars(vars)
 }
 
+// InitBackofferWithVars initializes a caller-provided Backoffer with maximum sleep time(in ms) and kv.Variables.
+func InitBackofferWithVars(b *Backoffer, ctx context.Context, maxSleep int, vars *kv.Variables) *Backoffer {
+	b.ctx = ctx
+	b.maxSleep = maxSleep
+	b.vars = kv.DefaultVars
+	return b.withVars(vars)
+}
+
 // NewNoopBackoff create a Backoffer do nothing just return error directly
 func NewNoopBackoff(ctx context.Context) *Backoffer {
 	return &Backoffer{ctx: ctx, noop: true}

@@ -40,6 +40,7 @@ type ART struct {
 	allocator       artAllocator
 	root            artNode
 	stages          []arena.MemDBCheckpoint
+	inlineStages    [2]arena.MemDBCheckpoint
 	vlogInvalid     bool
 	dirty           bool
 	entrySizeLimit  uint64
@@ -66,16 +67,18 @@ type ART struct {
 	SnapshotSeqNo int
 }
 
-func New() *ART {
-	var t ART
+// Init initializes an ART instance in place without heap allocations for inline fields.
+func (t *ART) Init() {
 	t.root = nullArtNode
-	t.stages = make([]arena.MemDBCheckpoint, 0, 2)
+	t.stages = t.inlineStages[:0]
 	t.entrySizeLimit = math.MaxUint64
 	t.bufferSizeLimit = math.MaxUint64
-	t.allocator.nodeAllocator.freeNode4 = make([]arena.MemdbArenaAddr, 0, 1<<4)
-	t.allocator.nodeAllocator.freeNode16 = make([]arena.MemdbArenaAddr, 0, 1<<3)
-	t.allocator.nodeAllocator.freeNode48 = make([]arena.MemdbArenaAddr, 0, 1<<2)
 	t.lastTraversedNode.Store(arena.NullU64Addr)
+}
+
+func New() *ART {
+	var t ART
+	t.Init()
 	return &t
 }
 
@@ -387,7 +390,10 @@ func (t *ART) setValue(addr arena.MemdbArenaAddr, l *artLeaf, value []byte, ops 
 		t.size += int(l.keyLen)
 	}
 	if value != nil {
-		flags = kv.ApplyFlagsOps(flags, append([]kv.FlagsOp{kv.DelNeedConstraintCheckInPrewrite}, ops...)...)
+		flags = kv.ApplyFlagsOps(flags, kv.DelNeedConstraintCheckInPrewrite)
+		if len(ops) > 0 {
+			flags = kv.ApplyFlagsOps(flags, ops...)
+		}
 	} else {
 		// an UpdateFlag operation, do not delete the NeedConstraintCheckInPrewrite flag.
 		flags = kv.ApplyFlagsOps(flags, ops...)

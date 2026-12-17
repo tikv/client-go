@@ -95,8 +95,9 @@ func (addr *MemdbArenaAddr) load(src []byte) {
 }
 
 type MemdbArena struct {
-	blockSize int
-	blocks    []memdbArenaBlock
+	blockSize    int
+	blocks       []memdbArenaBlock
+	inlineBlocks [2]memdbArenaBlock
 	// the total size of all blocks, also the approximate memory footprint of the arena.
 	capacity uint64
 	// when it enlarges or shrinks, call this function with the current memory footprint (in bytes)
@@ -129,6 +130,9 @@ func (a *MemdbArena) enlarge(allocSize, blockSize int) {
 	// Size will never larger than maxBlockSize.
 	if a.blockSize > maxBlockSize {
 		a.blockSize = maxBlockSize
+	}
+	if a.blocks == nil {
+		a.blocks = a.inlineBlocks[:0]
 	}
 	a.blocks = append(a.blocks, memdbArenaBlock{
 		buf: make([]byte, a.blockSize),
@@ -183,7 +187,7 @@ func (a *MemdbArena) Reset() {
 	for i := range a.blocks {
 		a.blocks[i].reset()
 	}
-	a.blocks = a.blocks[:0]
+	a.blocks = a.inlineBlocks[:0]
 	a.blockSize = 0
 	a.capacity = 0
 	a.OnMemChange()

@@ -675,7 +675,11 @@ func storeBlamesRequestGroup(store *Store, req *tikvrpc.Request) bool {
 	if req == nil || store == nil {
 		return false
 	}
-	return store.noisyGroups.contains(req.GetResourceControlContext().GetResourceGroupName(), time.Now())
+	group := req.GetResourceControlContext().GetResourceGroupName()
+	if group == "" || store.noisyGroups.report.Load() == nil {
+		return false
+	}
+	return store.noisyGroups.contains(group, time.Now())
 }
 
 // Whether the store this attempt targeted blames the request's group. For a
