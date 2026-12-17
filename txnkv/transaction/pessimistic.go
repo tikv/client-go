@@ -65,7 +65,7 @@ const MaxExecTimeExceededSignal uint32 = 2
 // checkMaxExecutionTimeExceeded checks if the max_execution_time deadline has been exceeded.
 // Returns an error if exceeded, nil otherwise.
 func checkMaxExecutionTimeExceeded(lockCtx *kv.LockCtx, now time.Time) error {
-	if !lockCtx.MaxExecutionDeadline.IsZero() && now.After(lockCtx.MaxExecutionDeadline) {
+	if !lockCtx.MaxExecutionDeadline.IsZero() && !now.Before(lockCtx.MaxExecutionDeadline) {
 		return errors.WithStack(tikverr.ErrQueryInterruptedWithSignal{Signal: MaxExecTimeExceededSignal})
 	}
 	return nil
@@ -103,10 +103,38 @@ func calculateEffectiveWaitTime(lockCtx *kv.LockCtx, lockWaitTime int64, lockWai
 	return effectiveTimeout
 }
 
+// pessimisticLockAttemptTracker tracks RPC attempts within a pessimisticLockMutations call:
+// 0 means no RPC was sent, 1 means one clean RPC was sent, and >= 2 means multiple or ambiguous.
+type pessimisticLockAttemptTracker struct {
+	attempts atomic.Int32
+}
+
+func (t *pessimisticLockAttemptTracker) recordAttempt() {
+	if t != nil {
+		t.attempts.Add(1)
+	}
+}
+
+func (t *pessimisticLockAttemptTracker) markAmbiguous() {
+	if t != nil {
+		t.attempts.Add(2)
+	}
+}
+
+func (t *pessimisticLockAttemptTracker) provablyLockedZeroKeys(zeroLockErr bool) bool {
+	if t == nil {
+		return false
+	}
+	n := t.attempts.Load()
+	return n == 0 || (n == 1 && zeroLockErr)
+}
+
 type actionPessimisticLock struct {
 	*kv.LockCtx
-	wakeUpMode kvrpcpb.PessimisticLockWakeUpMode
-	isInternal bool
+	wakeUpMode          kvrpcpb.PessimisticLockWakeUpMode
+	isInternal          bool
+	isSharedLockUpgrade bool
+	tracker             *pessimisticLockAttemptTracker
 }
 type actionPessimisticRollback struct {
 	isInternal bool
@@ -173,17 +201,18 @@ func (action actionPessimisticLock) handleSingleBatch(
 	mutations := convertMutationsToPb(m)
 	req := tikvrpc.NewRequest(
 		tikvrpc.CmdPessimisticLock, &kvrpcpb.PessimisticLockRequest{
-			Mutations:        mutations,
-			PrimaryLock:      c.primary(),
-			StartVersion:     c.startTS,
-			ForUpdateTs:      c.forUpdateTS,
-			IsFirstLock:      c.isFirstLock,
-			WaitTimeout:      action.LockWaitTime(),
-			ReturnValues:     action.ReturnValues,
-			CheckExistence:   action.CheckExistence,
-			MinCommitTs:      c.forUpdateTS + 1,
-			WakeUpMode:       action.wakeUpMode,
-			LockOnlyIfExists: action.LockOnlyIfExists,
+			Mutations:           mutations,
+			PrimaryLock:         c.primary(),
+			StartVersion:        c.startTS,
+			ForUpdateTs:         c.forUpdateTS,
+			IsFirstLock:         c.isFirstLock,
+			WaitTimeout:         action.LockWaitTime(),
+			ReturnValues:        action.ReturnValues,
+			CheckExistence:      action.CheckExistence,
+			MinCommitTs:         c.forUpdateTS + 1,
+			WakeUpMode:          action.wakeUpMode,
+			LockOnlyIfExists:    action.LockOnlyIfExists,
+			IsSharedLockUpgrade: action.isSharedLockUpgrade,
 		}, kvrpcpb.Context{
 			Priority:               c.priority,
 			SyncLog:                c.syncLog,
@@ -204,6 +233,9 @@ func (action actionPessimisticLock) handleSingleBatch(
 		}
 	}()
 	for {
+		if err := bo.GetCtx().Err(); err != nil {
+			return err
+		}
 		now := time.Now()
 		if err := checkMaxExecutionTimeExceeded(action.LockCtx, now); err != nil {
 			return err
@@ -224,17 +256,25 @@ func (action actionPessimisticLock) handleSingleBatch(
 		}
 		req.PessimisticLock().LockTtl = ttl
 		if _, err := util.EvalFailpoint("PessimisticLockErrWriteConflict"); err == nil {
+			action.tracker.markAmbiguous()
 			time.Sleep(300 * time.Millisecond)
 			return errors.WithStack(tikverr.NewErrWriteConflict(nil))
 		}
 		sender := locate.NewRegionRequestSender(c.store.GetRegionCache(), c.store.GetTiKVClient(), c.store.GetOracle())
+		sender.ReturnOnSharedLockWaitQueueFull = action.LockWaitTime() != kv.LockAlwaysWait || !action.MaxExecutionDeadline.IsZero()
 		startTime := time.Now()
-		resp, _, err := sender.SendReq(bo, req, batch.region, client.ReadTimeoutShort)
+		resp, retryTimes, err := sender.SendReq(bo, req, batch.region, client.ReadTimeoutShort)
 		diagCtx.reqDuration = time.Since(startTime)
 		diagCtx.sender = sender
 		if action.Stats != nil {
 			atomic.AddInt64(&action.Stats.LockRPCTime, int64(diagCtx.reqDuration))
 			atomic.AddInt64(&action.Stats.LockRPCCount, 1)
+		}
+		if sender.RPCDispatched() {
+			action.tracker.recordAttempt()
+			if err != nil || retryTimes > 0 {
+				action.tracker.markAmbiguous()
+			}
 		}
 		if err != nil {
 			return err
@@ -262,8 +302,25 @@ func (action actionPessimisticLock) handleSingleBatch(
 }
 
 func (action actionPessimisticLock) handleRegionError(
-	c *twoPhaseCommitter, bo *retry.Backoffer, batch *batchMutations, regionErr *errorpb.Error,
+	c *twoPhaseCommitter, bo *retry.Backoffer, batch *batchMutations, regionErr *errorpb.Error, dispatched bool,
 ) (finished bool, err error) {
+	if busy := regionErr.GetServerIsBusy(); busy != nil && busy.GetReason() == locate.SharedLockWaitQueueFullReason {
+		if done, err := action.checkLockWaitBudget(); done {
+			return true, err
+		}
+		if dispatched {
+			action.tracker.markAmbiguous()
+		}
+		remaining := calculateEffectiveWaitTime(action.LockCtx, action.LockWaitTime(), action.WaitStartTime, time.Now())
+		if err := bo.BackoffWithCfgAndMaxSleep(retry.BoTiKVServerBusy, int(max(1, remaining)), errors.New(busy.String())); err != nil {
+			return true, err
+		}
+		return action.checkLockWaitBudget()
+	}
+	// A stale cache can produce a local region error before any RPC.
+	if dispatched {
+		action.tracker.markAmbiguous()
+	}
 	if err := retry.MayBackoffForRegionError(regionErr, bo); err != nil {
 		return true, err
 	}
@@ -274,7 +331,7 @@ func (action actionPessimisticLock) handleRegionError(
 	if same {
 		return false, nil
 	}
-	err = c.pessimisticLockMutations(bo, action.LockCtx, action.wakeUpMode, batch.mutations)
+	err = c.pessimisticLockMutations(bo, action.LockCtx, action.wakeUpMode, batch.mutations, action.isSharedLockUpgrade, action.tracker)
 	return true, err
 }
 
@@ -284,15 +341,15 @@ const skipResolveThresholdMs = 300
 
 func (action actionPessimisticLock) handleKeyErrorForResolve(
 	c *twoPhaseCommitter, keyErrs []*kvrpcpb.KeyError,
-) (locks []*txnlock.Lock, finished bool, err error) {
+) (locks []*txnlock.Lock, skippedLive bool, err error) {
 	for _, keyErr := range keyErrs {
 		// Check already exists error
 		if alreadyExist := keyErr.GetAlreadyExist(); alreadyExist != nil {
 			e := &tikverr.ErrKeyExist{AlreadyExist: alreadyExist}
-			return nil, true, c.extractKeyExistsErr(e)
+			return nil, false, c.extractKeyExistsErr(e)
 		}
 		if deadlock := keyErr.Deadlock; deadlock != nil {
-			return nil, true, errors.WithStack(&tikverr.ErrDeadlock{Deadlock: deadlock})
+			return nil, false, errors.WithStack(&tikverr.ErrDeadlock{Deadlock: deadlock})
 		}
 
 		// Do not resolve the lock if the lock was recently updated which indicates the txn holding the lock is
@@ -302,8 +359,13 @@ func (action actionPessimisticLock) handleKeyErrorForResolve(
 		if lockInfo != nil {
 			if sharedLockInfos := lockInfo.GetSharedLockInfos(); len(sharedLockInfos) > 0 {
 				for _, sharedLockInfo := range sharedLockInfos {
+					if action.isSharedLockUpgrade && sharedLockInfo.LockVersion == c.startTS {
+						// The upgrader keeps its own S while waiting for peers.
+						continue
+					}
 					if sharedLockInfo.DurationToLastUpdateMs > 0 &&
 						sharedLockInfo.DurationToLastUpdateMs < skipResolveThresholdMs {
+						skippedLive = true
 						continue
 					}
 					lock := txnlock.NewLock(sharedLockInfo)
@@ -314,6 +376,7 @@ func (action actionPessimisticLock) handleKeyErrorForResolve(
 			}
 			if lockInfo.DurationToLastUpdateMs > 0 &&
 				lockInfo.DurationToLastUpdateMs < skipResolveThresholdMs {
+				skippedLive = true
 				continue
 			}
 		}
@@ -321,14 +384,11 @@ func (action actionPessimisticLock) handleKeyErrorForResolve(
 		// Extract lock from key error
 		lock, err1 := txnlock.ExtractLockFromKeyErr(keyErr)
 		if err1 != nil {
-			return nil, true, err1
+			return nil, false, err1
 		}
 		locks = append(locks, lock)
 	}
-	if len(locks) == 0 {
-		return nil, false, nil
-	}
-	return locks, false, nil
+	return locks, skippedLive, nil
 }
 
 func (action actionPessimisticLock) handlePessimisticLockResponseNormalMode(
@@ -337,10 +397,13 @@ func (action actionPessimisticLock) handlePessimisticLockResponseNormalMode(
 ) (finished bool, err error) {
 	regionErr, err := resp.GetRegionError()
 	if err != nil {
+		if diagCtx.sender.RPCDispatched() {
+			action.tracker.markAmbiguous()
+		}
 		return true, err
 	}
 	if regionErr != nil {
-		return action.handleRegionError(c, bo, batch, regionErr)
+		return action.handleRegionError(c, bo, batch, regionErr, diagCtx.sender.RPCDispatched())
 	}
 	if resp.Resp == nil {
 		return true, errors.WithStack(tikverr.ErrBodyMissing)
@@ -391,12 +454,20 @@ func (action actionPessimisticLock) handlePessimisticLockResponseNormalMode(
 		return true, nil
 	}
 
-	locks, finished, err := action.handleKeyErrorForResolve(c, keyErrs)
+	locks, skippedLive, err := action.handleKeyErrorForResolve(c, keyErrs)
 	if err != nil {
-		return finished, err
+		return true, err
 	}
+	return action.resolveLocksAndCheckBudget(c, bo, locks, skippedLive, diagCtx)
+}
+
+func (action actionPessimisticLock) resolveLocksAndCheckBudget(
+	c *twoPhaseCommitter, bo *retry.Backoffer, locks []*txnlock.Lock, skippedLive bool, diagCtx *diagnosticContext,
+) (finished bool, err error) {
 	if len(locks) == 0 {
-		return false, nil
+		// All blockers were recently updated (or our own S). Skipping the
+		// resolver does not extend NOWAIT or the statement's lock wait budget.
+		return action.checkLockWaitBudget()
 	}
 	if err := checkMaxExecutionTimeExceeded(action.LockCtx, time.Now()); err != nil {
 		return true, err
@@ -425,24 +496,24 @@ func (action actionPessimisticLock) handlePessimisticLockResponseNormalMode(
 
 	// If msBeforeTxnExpired is not zero, it means there are still locks blocking us acquiring
 	// the pessimistic lock. We should return acquire fail with nowait set or timeout error if necessary.
-	if resolveLockRes.TTL > 0 {
-		// Check max_execution_time deadline first
-		if err := checkMaxExecutionTimeExceeded(action.LockCtx, time.Now()); err != nil {
-			return true, err
-		}
-
-		if action.LockWaitTime() == kv.LockNoWait {
-			return true, errors.WithStack(tikverr.ErrLockAcquireFailAndNoWaitSet)
-		} else if action.LockWaitTime() == kv.LockAlwaysWait {
-			// do nothing but keep wait
-		} else {
-			// the lockWaitTime is set, we should return wait timeout if we are still blocked by a lock
-			if time.Since(action.WaitStartTime).Milliseconds() >= action.LockWaitTime() {
-				return true, errors.WithStack(tikverr.ErrLockWaitTimeout)
-			}
-		}
+	if skippedLive || resolveLockRes.TTL > 0 {
+		return action.checkLockWaitBudget()
 	}
+	return false, nil
+}
 
+func (action actionPessimisticLock) checkLockWaitBudget() (bool, error) {
+	now := time.Now()
+	if err := checkMaxExecutionTimeExceeded(action.LockCtx, now); err != nil {
+		return true, err
+	}
+	budget := action.LockWaitTime()
+	if budget == kv.LockNoWait {
+		return true, errors.WithStack(tikverr.ErrLockAcquireFailAndNoWaitSet)
+	}
+	if budget != kv.LockAlwaysWait && (budget == 0 || now.Sub(action.WaitStartTime).Milliseconds() >= budget) {
+		return true, errors.WithStack(tikverr.ErrLockWaitTimeout)
+	}
 	return false, nil
 }
 
@@ -532,67 +603,17 @@ func (action actionPessimisticLock) handlePessimisticLockResponseForceLockMode(
 		}
 	}
 
-	locks, finished, err := action.handleKeyErrorForResolve(c, keyErrs)
+	locks, skippedLive, err := action.handleKeyErrorForResolve(c, keyErrs)
 	if err != nil {
-		return finished, err
+		return true, err
 	}
 
 	if regionErr != nil {
-		return action.handleRegionError(c, bo, batch, regionErr)
+		return action.handleRegionError(c, bo, batch, regionErr, diagCtx.sender.RPCDispatched())
 	}
 
 	if isMutationFailed {
-		if len(locks) > 0 {
-			if err := checkMaxExecutionTimeExceeded(action.LockCtx, time.Now()); err != nil {
-				return true, err
-			}
-
-			// Because we already waited on tikv, no need to Backoff here.
-			// tikv default will wait 3s(also the maximum wait value) when lock error occurs
-			if diagCtx.resolvingRecordToken == nil {
-				token := c.store.GetLockResolver().RecordResolvingLocks(locks, c.startTS)
-				diagCtx.resolvingRecordToken = &token
-			} else {
-				c.store.GetLockResolver().UpdateResolvingLocks(locks, c.startTS, *diagCtx.resolvingRecordToken)
-			}
-			resolveLockOpts := txnlock.ResolveLocksOptions{
-				CallerStartTS:            0,
-				Locks:                    locks,
-				PessimisticRegionResolve: true,
-			}
-			if action.Stats != nil {
-				resolveLockOpts.Detail = &action.Stats.ResolveLock
-			}
-			resolveLockRes, err := c.store.GetLockResolver().ResolveLocksWithOpts(bo, resolveLockOpts)
-			if err != nil {
-				return true, err
-			}
-
-			// If msBeforeTxnExpired is not zero, it means there are still locks blocking us acquiring
-			// the pessimistic lock. We should return acquire fail with nowait set or timeout error if necessary.
-			if resolveLockRes.TTL > 0 {
-				// Check max_execution_time deadline first
-				if err := checkMaxExecutionTimeExceeded(action.LockCtx, time.Now()); err != nil {
-					return true, err
-				}
-
-				if action.LockWaitTime() == kv.LockNoWait {
-					return true, errors.WithStack(tikverr.ErrLockAcquireFailAndNoWaitSet)
-				} else if action.LockWaitTime() == kv.LockAlwaysWait {
-					// do nothing but keep wait
-				} else {
-					// the lockWaitTime is set, we should return wait timeout if we are still blocked by a lock
-					if time.Since(action.WaitStartTime).Milliseconds() >= action.LockWaitTime() {
-						return true, errors.WithStack(tikverr.ErrLockWaitTimeout)
-					}
-				}
-			}
-			return false, nil
-		}
-
-		// This can be the situation where KeyIsLocked errors are generated by timeout,
-		// and we decide not to resolve them. Instead, just retry
-		return false, nil
+		return action.resolveLocksAndCheckBudget(c, bo, locks, skippedLive, diagCtx)
 	}
 
 	if len(locks) != 0 {
@@ -646,6 +667,12 @@ func (actionPessimisticRollback) handleSingleBatch(
 		}
 		return c.pessimisticRollbackMutations(bo, batch.mutations)
 	}
+	if resp.Resp == nil {
+		return errors.WithStack(tikverr.ErrBodyMissing)
+	}
+	if keyErrs := resp.Resp.(*kvrpcpb.PessimisticRollbackResponse).GetErrors(); len(keyErrs) != 0 {
+		return tikverr.ExtractKeyErr(keyErrs[0])
+	}
 	logutil.Logger(bo.GetCtx()).Debug("2PC pessimistic-rollback rpc finished",
 		zap.Uint64("txnStartTS", c.startTS),
 		zap.Uint64("forUpdateTS", forUpdateTS),
@@ -661,7 +688,7 @@ func (actionPessimisticRollback) isInterruptible() bool {
 
 func (c *twoPhaseCommitter) pessimisticLockMutations(
 	bo *retry.Backoffer, lockCtx *kv.LockCtx, lockWaitMode kvrpcpb.PessimisticLockWakeUpMode,
-	mutations CommitterMutations,
+	mutations CommitterMutations, isSharedLockUpgrade bool, tracker *pessimisticLockAttemptTracker,
 ) error {
 	if c.sessionID > 0 {
 		if val, err := util.EvalFailpoint("beforePessimisticLock"); err == nil {
@@ -690,7 +717,13 @@ func (c *twoPhaseCommitter) pessimisticLockMutations(
 	}
 	return c.doActionOnMutations(
 		bo,
-		actionPessimisticLock{LockCtx: lockCtx, wakeUpMode: lockWaitMode, isInternal: c.txn.isInternal()},
+		actionPessimisticLock{
+			LockCtx:             lockCtx,
+			wakeUpMode:          lockWaitMode,
+			isInternal:          c.txn.isInternal(),
+			isSharedLockUpgrade: isSharedLockUpgrade,
+			tracker:             tracker,
+		},
 		mutations,
 	)
 }

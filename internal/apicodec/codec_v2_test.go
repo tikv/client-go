@@ -71,6 +71,23 @@ func (suite *testCodecV2Suite) TestEncodeRequest() {
 			},
 		},
 		{
+			name: "CmdPessimisticLockUpgrade",
+			req: &tikvrpc.Request{
+				Type: tikvrpc.CmdPessimisticLock,
+				Req: &kvrpcpb.PessimisticLockRequest{
+					IsSharedLockUpgrade: true,
+					PrimaryLock:         []byte("primary"),
+					Mutations:           []*kvrpcpb.Mutation{{Op: kvrpcpb.Op_PessimisticLock, Key: []byte("secondary")}},
+				},
+			},
+			validate: func(encoded *tikvrpc.Request) {
+				lock := encoded.PessimisticLock()
+				re.True(lock.IsSharedLockUpgrade)
+				re.Equal(append(keyspacePrefix, []byte("primary")...), lock.PrimaryLock)
+				re.Equal([]*kvrpcpb.Mutation{{Op: kvrpcpb.Op_PessimisticLock, Key: append(keyspacePrefix, []byte("secondary")...)}}, lock.Mutations)
+			},
+		},
+		{
 			name: "CmdCommitWithOutPrimaryKey",
 			req: &tikvrpc.Request{
 				Type: tikvrpc.CmdCommit,

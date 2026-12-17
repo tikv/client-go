@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/kvproto/pkg/deadlock"
 	"github.com/pingcap/kvproto/pkg/errorpb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -35,6 +36,69 @@ func TestRedactKeyErrSharedLockLostAndLockUpgradeConflict(t *testing.T) {
 	RedactKeyErrIfNecessary(redacted)
 	require.Equal(t, []byte("?"), redacted.SharedLockLost.Key)
 	require.Equal(t, []byte("?"), redacted.LockUpgradeConflict.Key)
+}
+
+func TestRedactKeyErrSharedLockInfos(t *testing.T) {
+	secrets := []string{
+		"wrapper-primary", "wrapper-key", "wrapper-sec",
+		"member1-primary", "member1-key", "member1-sec-a", "member1-sec-b",
+		"mismatch-wrapper-primary", "mismatch-wrapper-key",
+		"mismatch-member-primary", "mismatch-member-key", "mismatch-member-sec",
+		"lock-not-found-key",
+	}
+	makeLock := func(prefix string, ver uint64, typ kvrpcpb.Op, secs []string, shared ...*kvrpcpb.LockInfo) *kvrpcpb.LockInfo {
+		lock := &kvrpcpb.LockInfo{
+			PrimaryLock:     []byte(prefix + "-primary"),
+			Key:             []byte(prefix + "-key"),
+			LockVersion:     ver,
+			LockType:        typ,
+			SharedLockInfos: shared,
+		}
+		for _, s := range secs {
+			lock.Secondaries = append(lock.Secondaries, []byte(prefix+"-"+s))
+		}
+		return lock
+	}
+	newSharedKeyErr := func() *kvrpcpb.KeyError {
+		return &kvrpcpb.KeyError{
+			Locked: makeLock("wrapper", 0, kvrpcpb.Op_SharedLock, []string{"sec"},
+				makeLock("member1", 101, kvrpcpb.Op_SharedPessimisticLock, []string{"sec-a", "sec-b"}),
+				nil,
+			),
+			PrimaryMismatch: &kvrpcpb.PrimaryMismatch{
+				LockInfo: makeLock("mismatch-wrapper", 0, kvrpcpb.Op_SharedLock, nil,
+					makeLock("mismatch-member", 404, 0, []string{"sec"}),
+				),
+			},
+			TxnLockNotFound: &kvrpcpb.TxnLockNotFound{Key: []byte("lock-not-found-key")},
+		}
+	}
+
+	withRedactMode(t, errors.RedactLogDisable)
+	unredacted := newSharedKeyErr()
+	RedactKeyErrIfNecessary(unredacted)
+	for _, secret := range secrets {
+		require.Contains(t, unredacted.String(), secret)
+	}
+
+	for _, mode := range []string{errors.RedactLogEnable, errors.RedactLogMarker} {
+		withRedactMode(t, mode)
+		redacted := newSharedKeyErr()
+		RedactKeyErrIfNecessary(redacted)
+		require.Equal(t, uint64(101), redacted.Locked.SharedLockInfos[0].LockVersion)
+		require.Nil(t, redacted.Locked.SharedLockInfos[1])
+		require.Equal(t, uint64(404), redacted.PrimaryMismatch.LockInfo.SharedLockInfos[0].LockVersion)
+		for _, secret := range secrets {
+			require.NotContains(t, redacted.String(), secret, "mode=%q leaked %q", mode, secret)
+		}
+	}
+
+	require.NotPanics(t, func() {
+		RedactKeyErrIfNecessary(nil)
+		RedactKeyErrIfNecessary(&kvrpcpb.KeyError{})
+		RedactKeyErrIfNecessary(&kvrpcpb.KeyError{PrimaryMismatch: &kvrpcpb.PrimaryMismatch{}})
+		RedactKeyErrIfNecessary(&kvrpcpb.KeyError{Deadlock: &kvrpcpb.Deadlock{WaitChain: []*deadlock.WaitForEntry{nil}}})
+	})
 }
 
 const (
