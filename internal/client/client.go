@@ -59,6 +59,7 @@ import (
 	"github.com/tikv/client-go/v2/config"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/apicodec"
+	"github.com/tikv/client-go/v2/internal/hack"
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/metrics"
 	"github.com/tikv/client-go/v2/tikvrpc"
@@ -574,9 +575,15 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 
 	var spanRPC opentracing.Span
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
-		spanRPC = span.Tracer().StartSpan(fmt.Sprintf("rpcClient.SendRequest, region ID: %d, type: %s", req.RegionId, req.Type), opentracing.ChildOf(span.Context()))
+		var s opentracing.Span
+		var spanCtx context.Context
+		hack.Cold(func() {
+			s = span.Tracer().StartSpan(fmt.Sprintf("rpcClient.SendRequest, region ID: %d, type: %s", req.RegionId, req.Type), opentracing.ChildOf(span.Context()))
+			spanCtx = opentracing.ContextWithSpan(ctx, s)
+		})
+		spanRPC = s
 		defer spanRPC.Finish()
-		ctx = opentracing.ContextWithSpan(ctx, spanRPC)
+		ctx = spanCtx
 	}
 
 	if atomic.CompareAndSwapUint32(&c.idleNotify, 1, 0) {
@@ -589,10 +596,6 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	connArray, err := c.getConnArray(addr, enableBatch)
 	if err != nil {
 		return nil, err
-	}
-
-	wrapErrConn := func(resp *tikvrpc.Response, err error) (*tikvrpc.Response, error) {
-		return resp, WrapErrConn(err, connArray)
 	}
 
 	start := time.Now()
@@ -610,9 +613,11 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 		}
 
 		if spanRPC != nil && util.TraceExecDetailsEnabled(ctx) {
-			if si := buildSpanInfoFromResp(resp); si != nil {
-				si.addTo(spanRPC, start)
-			}
+			hack.Cold(func() {
+				if si := buildSpanInfoFromResp(resp); si != nil {
+					si.addTo(spanRPC, start)
+				}
+			})
 		}
 	}()
 
@@ -622,10 +627,23 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	if config.GetGlobalConfig().TiKVClient.MaxBatchSize > 0 && enableBatch {
 		if batchReq := req.ToBatchCommandsRequest(); batchReq != nil {
 			defer trace.StartRegion(ctx, req.Type.String()).End()
-			return wrapErrConn(sendBatchRequest(ctx, addr, req.ForwardedHost, connArray.batchConn, batchReq, timeout, pri))
+			resp, err = sendBatchRequest(ctx, addr, req.ForwardedHost, connArray.batchConn, batchReq, timeout, pri)
+			return resp, WrapErrConn(err, connArray)
 		}
 	}
 
+	resp, err = c.sendRequestNonBatch(ctx, addr, req, timeout, connArray)
+	return resp, WrapErrConn(err, connArray)
+}
+
+// sendRequestNonBatch handles non-batch unary and streaming RPCs in a separate
+// frame instead of inline in sendRequest or via hack.Cold: keeping it as a named
+// `//go:noinline` helper isolates gRPC client/context locals off sendRequest's
+// batch-RPC hot path while returning (*tikvrpc.Response, error) directly without
+// capturing or writing outer return variables through a closure.
+//
+//go:noinline
+func (c *RPCClient) sendRequestNonBatch(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration, connArray *connArray) (*tikvrpc.Response, error) {
 	clientConn := connArray.Get()
 	if state := clientConn.GetState(); state == connectivity.TransientFailure {
 		storeID := strconv.FormatUint(req.Context.GetPeer().GetStoreId(), 10)
@@ -636,7 +654,7 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 		client := debugpb.NewDebugClient(clientConn)
 		ctx1, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		return wrapErrConn(tikvrpc.CallDebugRPC(ctx1, client, req))
+		return tikvrpc.CallDebugRPC(ctx1, client, req)
 	}
 
 	client := tikvpb.NewTikvClient(clientConn)
@@ -647,16 +665,16 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	}
 	switch req.Type {
 	case tikvrpc.CmdBatchCop:
-		return wrapErrConn(c.getBatchCopStreamResponse(ctx, client, req, timeout, connArray))
+		return c.getBatchCopStreamResponse(ctx, client, req, timeout, connArray)
 	case tikvrpc.CmdCopStream:
-		return wrapErrConn(c.getCopStreamResponse(ctx, client, req, timeout, connArray))
+		return c.getCopStreamResponse(ctx, client, req, timeout, connArray)
 	case tikvrpc.CmdMPPConn:
-		return wrapErrConn(c.getMPPStreamResponse(ctx, client, req, timeout, connArray))
+		return c.getMPPStreamResponse(ctx, client, req, timeout, connArray)
 	}
 	// Or else it's a unary call.
 	ctx1, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return wrapErrConn(tikvrpc.CallRPC(ctx1, client, req))
+	return tikvrpc.CallRPC(ctx1, client, req)
 }
 
 // SendRequest sends a Request to server and receives Response.
