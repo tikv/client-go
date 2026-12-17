@@ -127,8 +127,12 @@ func (a *connPool) Init(addr string, security config.Security, idleNotify *uint3
 			callOptions = append(callOptions, grpc.UseCompressor(gzip.Name))
 		}
 
+		var codecPool mem.BufferPool
+		if cfg.TiKVClient.GrpcSharedBufferPool {
+			codecPool = mem.DefaultBufferPool()
+		}
 		// Don't remove this until we no longer use sharedBytes in tipb and kvproto.
-		callOptions = append(callOptions, grpc.ForceCodec(&legacyCodec{}))
+		callOptions = append(callOptions, grpc.ForceCodecV2(&legacyCodec{pool: codecPool}))
 
 		opts = append([]grpc.DialOption{
 			opt,
