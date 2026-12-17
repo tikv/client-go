@@ -41,6 +41,9 @@ type batchConn struct {
 	tikvTransportLayerLoad uint64
 	closed                 chan struct{}
 
+	// Allow one graceful reconnect per TiKV connection pool, including the drain.
+	gracefulInFlight atomic.Bool
+
 	reqBuilder *batchCommandsBuilder
 
 	// Notify rpcClient to check the idle flag
@@ -284,19 +287,19 @@ func (a *batchConn) getClientAndSend() {
 	hasHighPriorityTask := a.reqBuilder.hasHighPriorityTask()
 	for i := 0; i < len(a.batchCommandsClients); i++ {
 		a.index = (a.index + 1) % uint32(len(a.batchCommandsClients))
-		// The lock protects the batchCommandsClient from been closed while it's in use.
+		// Keep the selected streams stable for the entire send.
 		c := a.batchCommandsClients[a.index]
 		if hasHighPriorityTask || c.available() > 0 {
-			if c.tryLockForSend() {
+			if c.tryLockUnlessRecreating() {
 				cli = c
 				break
 			}
 		}
 	}
 	if cli == nil {
-		// Reasons are recomputed from the current state and are best-effort: with
-		// max-concurrency-request-limit set, a connection skipped for the limit may
-		// show as tryLockForSend fail if a response arrives in between.
+		// We recompute the reasons from the current state. If a response frees
+		// capacity after we skip a connection at its concurrency limit, we may
+		// report a lock failure for that connection.
 		hack.Cold(func() {
 			var target string
 			reasons := make([]string, 0, len(a.batchCommandsClients))
@@ -319,7 +322,7 @@ func (a *batchConn) getClientAndSend() {
 		})
 		return
 	}
-	defer cli.unlockForSend()
+	defer cli.unlock()
 	available := cli.available()
 	batch := 0
 	req, forwardingReqs := a.reqBuilder.buildWithLimit(available, nil)

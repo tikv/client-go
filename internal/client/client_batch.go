@@ -547,6 +547,7 @@ const (
 	batchRequestInspectInterval = time.Minute
 	batchRequestSlowThreshold   = 30 * time.Second
 	batchRequestHangThreshold   = 90 * time.Second
+	batchStreamDrainTimeout     = 2 * time.Minute
 )
 
 type pendingBatchRequestStats struct {
@@ -855,7 +856,9 @@ type tryLock struct {
 	reCreating bool
 }
 
-func (l *tryLock) tryLockForSend() bool {
+// tryLockUnlessRecreating serializes sends and stream switches. It waits for the
+// mutex, but returns false if a reconnect is in progress.
+func (l *tryLock) tryLockUnlessRecreating() bool {
 	l.L.Lock()
 	if l.reCreating {
 		l.L.Unlock()
@@ -864,7 +867,13 @@ func (l *tryLock) tryLockForSend() bool {
 	return true
 }
 
-func (l *tryLock) unlockForSend() {
+func (l *tryLock) withLock(fn func()) {
+	l.L.Lock()
+	defer l.L.Unlock()
+	fn()
+}
+
+func (l *tryLock) unlock() {
 	l.L.Unlock()
 }
 
@@ -890,6 +899,7 @@ type batchCommandsStream struct {
 	connIdx       string
 	keyspaceID    apicodec.KeyspaceID
 	maxRespReqID  atomic.Uint64
+	cancel        context.CancelFunc
 }
 
 func (s *batchCommandsStream) recv() (resp *tikvpb.BatchCommandsResponse, err error) {
@@ -913,7 +923,7 @@ func (s *batchCommandsStream) recv() (resp *tikvpb.BatchCommandsResponse, err er
 // recreate creates a new BatchCommands stream. The conn should be ready for work.
 func (s *batchCommandsStream) recreate(conn *grpc.ClientConn) error {
 	tikvClient := tikvpb.NewTikvClient(conn)
-	ctx := context.TODO()
+	ctx, cancel := context.WithCancel(context.Background())
 	if s.forwardedHost != "" {
 		ctx = metadata.AppendToOutgoingContext(ctx, forwardMetadataKey, s.forwardedHost)
 	}
@@ -927,8 +937,13 @@ func (s *batchCommandsStream) recreate(conn *grpc.ClientConn) error {
 	}
 	streamClient, err := tikvClient.BatchCommands(ctx)
 	if err != nil {
+		cancel()
 		return errors.WithStack(err)
 	}
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.cancel = cancel
 	s.Tikv_BatchCommandsClient = streamClient
 	s.maxRespReqID.Store(0)
 	return nil
@@ -955,9 +970,10 @@ type batchCommandsClient struct {
 	forwardedClients map[string]*batchCommandsStream
 	batched          sync.Map
 
-	tikvClientCfg config.TiKVClient
-	tikvLoad      *uint64
-	dialTimeout   time.Duration
+	tikvClientCfg    config.TiKVClient
+	tikvLoad         *uint64
+	gracefulInFlight *atomic.Bool
+	dialTimeout      time.Duration
 
 	// Increased in each reconnection.
 	// It's used to prevent the connection from reconnecting multiple times
@@ -1055,36 +1071,28 @@ func (c *batchCommandsClient) send(forwardedHost string, grp *batchCommandsReque
 	grp.state.sentAfterSendStartNS.CompareAndSwap(0, max(time.Since(sendStartAt).Nanoseconds(), int64(1)))
 }
 
-// `failPendingRequests` must be called in locked contexts in order to avoid double closing channels.
-// when enable-forwarding is true, the `forwardedHost` maybe not empty.
-// failPendingRequests fails all pending requests which req.forwardedHost equals to forwardedHost parameter.
-// Why need check `forwardedHost`? Here is an example, when enable-forwarding is true, and this client has network issue with store1:
-//   - some requests are sent to store1 with forwarding, such as forwardedHost is store2, those requests will succeed.
-//   - some requests are sent to store1 without forwarding, and may fail then `failPendingRequests` would be called,
-//     if we don't check `forwardedHost` and fail all pending requests, the requests with forwarding will be failed too. this may cause some issue:
-//     1. data race. see https://github.com/tikv/client-go/issues/1222 and TestRandomRestartStoreAndForwarding.
-//     2. panic which cause by `send on closed channel`, since failPendingRequests will close the entry.res channel,
-//     but in another batchRecvLoop goroutine,  it may receive the response from forwardedHost store2 and try to send the response to entry.res channel,
-//     then panic by send on closed channel.
-func (c *batchCommandsClient) failPendingRequests(err error, forwardedHost string) {
+// Fail only requests sent on this stream. During a graceful reconnect, two
+// receive loops can serve the same forwarded host. The caller must ensure
+// that no more requests can be sent on the failing stream.
+func (c *batchCommandsClient) failPendingRequests(err error, stream *batchCommandsStream) {
 	util.EvalFailpoint("panicInFailPendingRequests")
 	c.batched.Range(func(key, value interface{}) bool {
 		id, _ := key.(uint64)
 		entry, _ := value.(*batchCommandsEntry)
-		if entry.forwardedHost == forwardedHost {
+		if entry.batchState.Load().stream == stream {
 			c.failRequest(err, id, entry)
 		}
 		return true
 	})
 }
 
-// failAsyncRequestsOnClose fails all async requests when the client is closed.
-func (c *batchCommandsClient) failAsyncRequestsOnClose() {
+// failAsyncRequestsOnClose fails this stream's async requests when the client is closed.
+func (c *batchCommandsClient) failAsyncRequestsOnClose(stream *batchCommandsStream) {
 	err := errors.New("batch client closed")
 	c.batched.Range(func(key, value interface{}) bool {
 		id, _ := key.(uint64)
 		entry, _ := value.(*batchCommandsEntry)
-		if entry.async() {
+		if entry.async() && entry.batchState.Load().stream == stream {
 			c.failRequest(err, id, entry)
 		}
 		return true
@@ -1226,7 +1234,10 @@ func (c *batchCommandsClient) batchRecvLoop(cfg config.TiKVClient, tikvTransport
 				go c.batchRecvLoop(cfg, tikvTransportLayerLoad, streamClient)
 			})
 		} else {
-			c.failAsyncRequestsOnClose()
+			streamClient.cancel()
+			if c.isStopped() {
+				c.failAsyncRequestsOnClose(streamClient)
+			}
 		}
 	}()
 
@@ -1277,6 +1288,14 @@ func (c *batchCommandsClient) batchRecvLoop(cfg config.TiKVClient, tikvTransport
 				return
 			}
 			continue
+		}
+
+		reconnect := resp.GetGracefulReconnect()
+		if val, err := util.EvalFailpoint("gracefulReconnect"); err == nil {
+			reconnect = val == true
+		}
+		if reconnect {
+			c.gracefulRecreate(streamClient)
 		}
 
 		if resp.GetHealthFeedback() != nil {
@@ -1373,10 +1392,25 @@ func (c *batchCommandsClient) onHealthFeedback(feedback *kvrpcpb.HealthFeedback)
 }
 
 func (c *batchCommandsClient) recreateStreamingClient(err error, streamClient *batchCommandsStream, epoch *uint64) (stopped bool) {
-	// Forbids the batchSendLoop using the old client and
-	// blocks other streams trying to recreate.
+	// A draining stream can exit without making the client unavailable to sends.
+	notCurrentStream := false
+	c.withLock(func() {
+		notCurrentStream = c.stream(streamClient.forwardedHost) != streamClient
+	})
+
+	if notCurrentStream {
+		c.failPendingRequests(err, streamClient)
+		return true
+	}
+
 	c.lockForRecreate()
 	defer c.unlockForRecreate()
+
+	// A graceful switch may have completed since the first check.
+	if c.stream(streamClient.forwardedHost) != streamClient {
+		c.failPendingRequests(err, streamClient)
+		return true
+	}
 
 	// Each batchCommandsStream has a batchRecvLoop. There is only one stream waiting for
 	// the connection ready in every epoch to prevent the connection from reconnecting
@@ -1409,7 +1443,7 @@ func (c *batchCommandsClient) recreateStreamingClient(err error, streamClient *b
 	}
 	*epoch++
 
-	c.failPendingRequests(err, streamClient.forwardedHost) // fail all pending requests.
+	c.failPendingRequests(err, streamClient)
 	b := retry.NewBackofferWithVars(context.Background(), math.MaxInt32, nil)
 	for { // try to re-create the streaming in the loop.
 		if c.isStopped() {
@@ -1452,13 +1486,81 @@ func (c *batchCommandsClient) initBatchClient(forwardedHost string) error {
 	if err != nil {
 		return err
 	}
-	if forwardedHost == "" {
-		c.client = streamClient
-	} else {
-		c.forwardedClients[forwardedHost] = streamClient
-	}
-	go c.batchRecvLoop(c.tikvClientCfg, c.tikvLoad, streamClient)
+	c.startBatchStream(streamClient)
 	return nil
+}
+
+// startBatchStream publishes the stream while holding the client lock.
+func (c *batchCommandsClient) startBatchStream(stream *batchCommandsStream) {
+	if stream.forwardedHost == "" {
+		c.client = stream
+	} else {
+		c.forwardedClients[stream.forwardedHost] = stream
+	}
+	go c.batchRecvLoop(c.tikvClientCfg, c.tikvLoad, stream)
+}
+
+// trySwitchBatchStream installs next only if neither the stream nor its
+// underlying gRPC client was replaced while next was being opened.
+func (c *batchCommandsClient) trySwitchBatchStream(old, next *batchCommandsStream, client tikvpb.Tikv_BatchCommandsClient) bool {
+	if !c.tryLockUnlessRecreating() {
+		return false
+	}
+	defer c.unlock()
+	if c.isStopped() || c.stream(old.forwardedHost) != old || old.Tikv_BatchCommandsClient != client {
+		return false
+	}
+	c.startBatchStream(next)
+	return true
+}
+
+// gracefulRecreate is called by the stream's receive loop. Keep sending and
+// receiving on the old stream while opening its replacement in the background.
+func (c *batchCommandsClient) gracefulRecreate(old *batchCommandsStream) {
+	if !c.gracefulInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	oldClient := old.Tikv_BatchCommandsClient
+	go util.WithRecovery(func() {
+		defer c.gracefulInFlight.Store(false)
+		logger := logutil.BgLogger().With(
+			zap.String("target", c.target),
+			zap.String("index", c.connIdx),
+			zap.String("forwardedHost", old.forwardedHost),
+		)
+		logger.Info("BatchCommands graceful reconnect started")
+		next, err := c.newBatchStream(old.forwardedHost)
+		if err != nil {
+			logger.Warn("failed to open a replacement BatchCommands stream", zap.Error(err))
+			return
+		}
+		if c.trySwitchBatchStream(old, next, oldClient) {
+			logger.Info("switched to a new BatchCommands stream")
+			if err := oldClient.CloseSend(); err != nil {
+				logger.Info("failed to close the send side of the old BatchCommands stream", zap.Error(err))
+			}
+			// Let the old receive loop drain until the server closes the stream or the timeout expires.
+			timer := time.NewTimer(batchStreamDrainTimeout)
+			defer timer.Stop()
+			select {
+			case <-oldClient.Context().Done():
+			case <-timer.C:
+				old.cancel()
+				logger.Info(
+					"canceled the old BatchCommands stream after the drain timeout",
+					zap.Duration("timeout", batchStreamDrainTimeout),
+				)
+			}
+			logger.Info("BatchCommands graceful reconnect finished")
+			return
+		}
+		next.cancel()
+		logger.Info("BatchCommands graceful reconnect aborted before switching streams")
+	}, func(r any) {
+		if r != nil {
+			metrics.TiKVPanicCounter.WithLabelValues(metrics.LabelBatchRecvLoop).Inc()
+		}
+	})
 }
 
 func sendBatchRequest(
