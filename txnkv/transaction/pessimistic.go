@@ -233,6 +233,9 @@ func (action actionPessimisticLock) handleSingleBatch(
 		}
 	}()
 	for {
+		if err := bo.GetCtx().Err(); err != nil {
+			return err
+		}
 		now := time.Now()
 		if err := checkMaxExecutionTimeExceeded(action.LockCtx, now); err != nil {
 			return err

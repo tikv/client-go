@@ -2391,6 +2391,11 @@ func (batchExe *batchExecutor) process(batches []batchMutations) error {
 	}
 	lockAction, isLock := batchExe.action.(actionPessimisticLock)
 	preferDeadlock := isLock && batchExe.committer.txn.deadlockAbortsSharedTxn(lockAction.LockCtx)
+	var cancelLocks context.CancelFunc
+	if preferDeadlock {
+		batchExe.backoffer, cancelLocks = batchExe.backoffer.Fork()
+		defer cancelLocks()
+	}
 	var assertionFailedErr error = nil
 	errIsDeadlock := false
 	// concurrently do the work for each batch.
@@ -2425,6 +2430,9 @@ func (batchExe *batchExecutor) process(batches []batchMutations) error {
 				if err == nil || (preferDeadlock && deadlock && !errIsDeadlock) {
 					err = e
 					errIsDeadlock = deadlock
+					if preferDeadlock && deadlock {
+						cancelLocks()
+					}
 				}
 			}
 		}

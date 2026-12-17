@@ -1586,17 +1586,19 @@ func (txn *KVTxn) handlePessimisticLockError(
 		return err
 	}
 
-	keyMayBeLocked := !tikverr.IsErrWriteConflict(err) && !tikverr.IsErrKeyExist(err)
+	writeConflict := tikverr.IsErrWriteConflict(err)
+	keyMayBeLocked := !writeConflict && !tikverr.IsErrKeyExist(err)
 	isZeroLockErr := !keyMayBeLocked ||
 		errors.Is(err, tikverr.ErrLockAcquireFailAndNoWaitSet) ||
 		errors.Is(err, tikverr.ErrLockWaitTimeout)
+	normalMode := lockWakeUpMode == kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeNormal
 	provablyNoLock := len(allKeys) == len(keys) &&
 		!txn.IsInAggressiveLockingMode() &&
-		lockWakeUpMode == kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeNormal &&
+		normalMode &&
 		lockTracker.provablyLockedZeroKeys(isZeroLockErr)
-	// If there is only 1 key and lock fails, or a single clean RPC provably locked no keys,
-	// no need to do pessimistic rollback.
-	if (len(keys) > 1 || keyMayBeLocked) && !provablyNoLock {
+	// A retried shared read can report a write conflict while an earlier attempt
+	// is still in flight, even for a single key.
+	if !provablyNoLock && (len(keys) > 1 || keyMayBeLocked || (abortSharedOnErr && normalMode && writeConflict)) {
 		dl, isDeadlock := errors.Cause(err).(*tikverr.ErrDeadlock)
 		if isDeadlock {
 			txn.onLockDeadlock(lockCtx, dl, keys)
@@ -1621,7 +1623,7 @@ func (txn *KVTxn) handlePessimisticLockError(
 			logutil.Logger(ctx).Debug("deadlock error received", zap.Uint64("startTS", txn.startTS), zap.Stringer("deadlockInfo", dl))
 			if dl.IsRetryable {
 				// Wait for the pessimistic rollback to finish before we retry the statement.
-				if waitErr := txn.waitForRollback(ctx, lockCtx, rollback, false); waitErr != nil {
+				if waitErr := txn.waitForRollback(ctx, lockCtx, rollback, false, false); waitErr != nil {
 					err = waitErr
 				} else {
 					// Sleep a little, wait for the other transaction that blocked by this transaction to acquire the lock.
@@ -1631,8 +1633,8 @@ func (txn *KVTxn) handlePessimisticLockError(
 					}
 				}
 			}
-		} else if tikverr.IsErrWriteConflict(err) && abortSharedOnErr {
-			if waitErr := txn.waitForRollback(ctx, lockCtx, rollback, true); waitErr != nil {
+		} else if writeConflict && abortSharedOnErr {
+			if waitErr := txn.waitForRollback(ctx, lockCtx, rollback, true, false); waitErr != nil {
 				err = waitErr
 			}
 		}
@@ -2265,52 +2267,92 @@ func (txn *KVTxn) rollbackDoneErr(rollback *pessimisticRollbackResult, abortShar
 	return rollback.err
 }
 
-func (txn *KVTxn) waitRollbackResult(
-	ctx context.Context,
-	lockCtx *tikv.LockCtx,
-	deadlineCh <-chan time.Time,
-	rollback *pessimisticRollbackResult,
-	abortSharedOnErr bool,
-) error {
-	select {
-	case <-rollback.done:
-		return txn.rollbackDoneErr(rollback, abortSharedOnErr)
-	default:
-	}
-	select {
-	case <-rollback.done:
-		return txn.rollbackDoneErr(rollback, abortSharedOnErr)
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-deadlineCh:
-		if err := checkMaxExecutionTimeExceeded(lockCtx, time.Now()); err != nil {
-			return err
-		}
-		return errors.WithStack(tikverr.ErrQueryInterrupted)
-	}
-}
-
 func (txn *KVTxn) waitForRollback(
 	ctx context.Context,
 	lockCtx *tikv.LockCtx,
 	rollback *pessimisticRollbackResult,
-	abortSharedOnErr bool,
+	abortSharedOnErr, respectLockWaitBudget bool,
 ) error {
 	select {
 	case <-rollback.done:
 		return txn.rollbackDoneErr(rollback, abortSharedOnErr)
 	default:
 	}
-	if err := checkMaxExecutionTimeExceeded(lockCtx, time.Now()); err != nil {
-		return err
+
+	// Commit only observes its context. Statement cleanup observes execution
+	// deadlines and kill signals, but only a new lock consumes the lock budget.
+	var deadline time.Time
+	now := time.Now()
+	if lockCtx != nil {
+		deadline = lockCtx.MaxExecutionDeadline
+		if err := checkMaxExecutionTimeExceeded(lockCtx, now); err != nil {
+			return err
+		}
+	}
+	if respectLockWaitBudget {
+		wait := lockCtx.LockWaitTime()
+		if wait == tikv.LockNoWait {
+			return errors.WithStack(tikverr.ErrLockAcquireFailAndNoWaitSet)
+		}
+		if wait != tikv.LockAlwaysWait {
+			if lockCtx.WaitStartTime.IsZero() {
+				lockCtx.WaitStartTime = now
+			}
+			lockDeadline := lockCtx.WaitStartTime.Add(time.Duration(wait) * time.Millisecond)
+			if wait == 0 || !now.Before(lockDeadline) {
+				return errors.WithStack(tikverr.ErrLockWaitTimeout)
+			}
+			if deadline.IsZero() || lockDeadline.Before(deadline) {
+				deadline = lockDeadline
+			}
+		}
 	}
 	var deadlineCh <-chan time.Time
-	if !lockCtx.MaxExecutionDeadline.IsZero() {
-		timer := time.NewTimer(time.Until(lockCtx.MaxExecutionDeadline))
+	if !deadline.IsZero() {
+		timer := time.NewTimer(time.Until(deadline))
 		defer timer.Stop()
 		deadlineCh = timer.C
 	}
-	return txn.waitRollbackResult(ctx, lockCtx, deadlineCh, rollback, abortSharedOnErr)
+	var killBo *retry.Backoffer
+	var killCh <-chan time.Time
+	if lockCtx != nil && txn.vars != nil && (txn.vars.Killed != nil || txn.vars.KillSignalHandler != nil) {
+		killBo = retry.NewBackofferWithVars(ctx, 0, txn.vars)
+		if err := killBo.CheckKilled(); err != nil {
+			return err
+		}
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		killCh = ticker.C
+	}
+	for {
+		select {
+		case <-rollback.done:
+			if deadline.IsZero() || time.Now().Before(deadline) {
+				return txn.rollbackDoneErr(rollback, abortSharedOnErr)
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-killCh:
+			if err := killBo.CheckKilled(); err != nil {
+				return err
+			}
+			continue
+		case <-deadlineCh:
+		}
+		// Both channels may be ready. A published rollback failure takes
+		// precedence over timeout, but a successful rollback cannot extend the budget.
+		select {
+		case <-rollback.done:
+			if err := txn.rollbackDoneErr(rollback, abortSharedOnErr); err != nil {
+				return err
+			}
+		default:
+		}
+		if err := checkMaxExecutionTimeExceeded(lockCtx, deadline); err != nil {
+			return err
+		}
+		return errors.WithStack(tikverr.ErrLockWaitTimeout)
+	}
 }
 
 // Wait for any in-flight asynchronous pessimistic rollbacks (from either normal
@@ -2336,7 +2378,21 @@ func (txn *KVTxn) waitForPendingRollbacks(ctx context.Context, lockCtx *tikv.Loc
 			if _, overlaps := rolledBackKeys[string(key)]; !overlaps {
 				continue
 			}
-			err = txn.waitForRollback(ctx, lockCtx, batch, abortSharedOnErr || batch.abortSharedOnErr)
+			if !batch.isShared && !batch.abortSharedOnErr {
+				// A newer unconditional exclusive lock supersedes the rollback
+				// on this key only. Other keys in the batch can still overlap.
+				memBuf := txn.us.GetMemBuffer()
+				memBuf.RLock()
+				flags, flagErr := memBuf.GetFlags(key)
+				memBuf.RUnlock()
+				if flagErr == nil && flags.HasLocked() && !flags.HasLockedInShareMode() {
+					continue
+				}
+			}
+			err = txn.waitForRollback(ctx, lockCtx, batch, abortSharedOnErr || batch.abortSharedOnErr, true)
+			if err == nil {
+				err = txn.getTxnStateErr()
+			}
 			break
 		}
 		return err == nil
@@ -2382,7 +2438,7 @@ func (txn *KVTxn) waitCommitPendingRollbacks(ctx context.Context, mutations Comm
 				forUpdateTS > 0 && batch.forUpdateTS > 0 && forUpdateTS > batch.forUpdateTS {
 				continue
 			}
-			err = txn.waitRollbackResult(ctx, nil, nil, batch, txn.usesSharedLockPrimary || batch.abortSharedOnErr)
+			err = txn.waitForRollback(ctx, nil, batch, txn.usesSharedLockPrimary || batch.abortSharedOnErr, false)
 			break
 		}
 		return err == nil
