@@ -55,6 +55,7 @@ import (
 	"github.com/tikv/client-go/v2/config/retry"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/apicodec"
+	"github.com/tikv/client-go/v2/internal/hack"
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/metrics"
 	"github.com/tikv/client-go/v2/tikvrpc"
@@ -1008,15 +1009,17 @@ func (c *batchCommandsClient) send(forwardedHost string, grp *batchCommandsReque
 
 	err := c.initBatchClient(forwardedHost)
 	if err != nil {
-		logutil.BgLogger().Warn(
-			"init create streaming fail",
-			zap.String("target", c.target),
-			zap.String("forwardedHost", forwardedHost),
-			zap.Error(err),
-		)
-		for _, entry := range grp.entries {
-			entry.error(err)
-		}
+		hack.Cold(func() {
+			logutil.BgLogger().Warn(
+				"init create streaming fail",
+				zap.String("target", c.target),
+				zap.String("forwardedHost", forwardedHost),
+				zap.Error(err),
+			)
+			for _, entry := range grp.entries {
+				entry.error(err)
+			}
+		})
 		return
 	}
 	client := c.stream(forwardedHost)
@@ -1037,14 +1040,16 @@ func (c *batchCommandsClient) send(forwardedHost string, grp *batchCommandsReque
 	}
 
 	if err := client.Send(grp.req); err != nil {
-		logutil.BgLogger().Info(
-			"sending batch commands meets error",
-			zap.String("target", c.target),
-			zap.String("forwardedHost", forwardedHost),
-			zap.Uint64s("requestIDs", grp.req.RequestIds),
-			zap.Error(err),
-		)
-		c.failRequestsByIDs(err, grp.req.RequestIds) // fast fail requests.
+		hack.Cold(func() {
+			logutil.BgLogger().Info(
+				"sending batch commands meets error",
+				zap.String("target", c.target),
+				zap.String("forwardedHost", forwardedHost),
+				zap.Uint64s("requestIDs", grp.req.RequestIds),
+				zap.Error(err),
+			)
+			c.failRequestsByIDs(err, grp.req.RequestIds) // fast fail requests.
+		})
 		return
 	}
 	grp.state.sentAfterSendStartNS.CompareAndSwap(0, max(time.Since(sendStartAt).Nanoseconds(), int64(1)))
@@ -1212,12 +1217,14 @@ func (c *batchCommandsClient) logPendingBatchRequests(checkTime time.Time) {
 func (c *batchCommandsClient) batchRecvLoop(cfg config.TiKVClient, tikvTransportLayerLoad *uint64, streamClient *batchCommandsStream) {
 	defer func() {
 		if r := recover(); r != nil {
-			metrics.TiKVPanicCounter.WithLabelValues(metrics.LabelBatchRecvLoop).Inc()
-			logutil.BgLogger().Error("batchRecvLoop",
-				zap.Any("r", r),
-				zap.Stack("stack"))
-			logutil.BgLogger().Info("restart batchRecvLoop")
-			go c.batchRecvLoop(cfg, tikvTransportLayerLoad, streamClient)
+			hack.Cold(func() {
+				metrics.TiKVPanicCounter.WithLabelValues(metrics.LabelBatchRecvLoop).Inc()
+				logutil.BgLogger().Error("batchRecvLoop",
+					zap.Any("r", r),
+					zap.Stack("stack"))
+				logutil.BgLogger().Info("restart batchRecvLoop")
+				go c.batchRecvLoop(cfg, tikvTransportLayerLoad, streamClient)
+			})
 		} else {
 			c.failAsyncRequestsOnClose()
 		}
@@ -1256,23 +1263,31 @@ func (c *batchCommandsClient) batchRecvLoop(cfg config.TiKVClient, tikvTransport
 			if c.isStopped() {
 				return
 			}
-			logger.Debug("batchRecvLoop fails when receiving, needs to reconnect", zap.Error(err))
+			var stopped bool
+			hack.Cold(func() {
+				logger.Debug("batchRecvLoop fails when receiving, needs to reconnect", zap.Error(err))
 
-			now := time.Now()
-			if stopped := c.recreateStreamingClient(err, streamClient, &epoch); stopped {
+				now := time.Now()
+				if stopped = c.recreateStreamingClient(err, streamClient, &epoch); stopped {
+					return
+				}
+				metrics.TiKVBatchClientUnavailable.Observe(time.Since(now).Seconds())
+			})
+			if stopped {
 				return
 			}
-			metrics.TiKVBatchClientUnavailable.Observe(time.Since(now).Seconds())
 			continue
 		}
 
 		if resp.GetHealthFeedback() != nil {
 			if val, err := util.EvalFailpoint("injectHealthFeedbackSlowScore"); err == nil {
-				v, ok := val.(int)
-				if !ok || v < 0 || v > 100 {
-					panic(fmt.Sprintf("invalid injection in failpoint injectHealthFeedbackSlowScore: %d", v))
-				}
-				resp.GetHealthFeedback().SlowScore = int32(v)
+				hack.Cold(func() {
+					v, ok := val.(int)
+					if !ok || v < 0 || v > 100 {
+						panic(fmt.Sprintf("invalid injection in failpoint injectHealthFeedbackSlowScore: %d", v))
+					}
+					resp.GetHealthFeedback().SlowScore = int32(v)
+				})
 			}
 			c.onHealthFeedback(resp.GetHealthFeedback())
 		}
@@ -1287,11 +1302,13 @@ func (c *batchCommandsClient) batchRecvLoop(cfg config.TiKVClient, tikvTransport
 			if !ok {
 				// this maybe caused by batchCommandsClient#send meets ambiguous error that request has be sent to TiKV but still report a error.
 				// then TiKV will send response back though stream and reach here.
-				outdatedRespCount.Inc()
-				logger.Warn("batchRecvLoop receives outdated response",
-					zap.Uint64("requestID", requestID),
-					zap.Duration("estimatedOneWayDelay", estimatedOneWayDelay),
-				)
+				hack.Cold(func() {
+					outdatedRespCount.Inc()
+					logger.Warn("batchRecvLoop receives outdated response",
+						zap.Uint64("requestID", requestID),
+						zap.Duration("estimatedOneWayDelay", estimatedOneWayDelay),
+					)
+				})
 				continue
 			}
 			completedRespCount.Inc()
@@ -1307,23 +1324,25 @@ func (c *batchCommandsClient) batchRecvLoop(cfg config.TiKVClient, tikvTransport
 				// Put the response only if the request is not canceled.
 				entry.response(responses[i])
 			} else {
-				batchedNS, _, _, recvNS := loadBatchRequestProgress(entry)
-				canceledEntryTailLat.Observe(float64(time.Duration(max(recvNS-batchedNS, int64(1)))) / 1e9)
-				if respRecvTime.Sub(lastCanceledEntryLogTime) > time.Second {
-					tidbDetails := writeBatchCommandsEntryProgress(nil, entry, respRecvTime).String()
-					tikvDetails := ""
-					resp, _ := tikvrpc.FromBatchCommandsResponse(responses[i])
-					if details := resp.GetExecDetailsV2().GetTimeDetailV2(); details != nil {
-						tikvDetails = details.String()
+				hack.Cold(func() {
+					batchedNS, _, _, recvNS := loadBatchRequestProgress(entry)
+					canceledEntryTailLat.Observe(float64(time.Duration(max(recvNS-batchedNS, int64(1)))) / 1e9)
+					if respRecvTime.Sub(lastCanceledEntryLogTime) > time.Second {
+						tidbDetails := writeBatchCommandsEntryProgress(nil, entry, respRecvTime).String()
+						tikvDetails := ""
+						resp, _ := tikvrpc.FromBatchCommandsResponse(responses[i])
+						if details := resp.GetExecDetailsV2().GetTimeDetailV2(); details != nil {
+							tikvDetails = details.String()
+						}
+						logger.Warn("batchRecvLoop receives response for canceled request",
+							zap.Uint64("requestID", requestID),
+							zap.Duration("estimatedOneWayDelay", estimatedOneWayDelay),
+							zap.String("tidbDetails", tidbDetails),
+							zap.String("tikvDetails", tikvDetails),
+						)
+						lastCanceledEntryLogTime = respRecvTime
 					}
-					logger.Warn("batchRecvLoop receives response for canceled request",
-						zap.Uint64("requestID", requestID),
-						zap.Duration("estimatedOneWayDelay", estimatedOneWayDelay),
-						zap.String("tidbDetails", tidbDetails),
-						zap.String("tikvDetails", tikvDetails),
-					)
-					lastCanceledEntryLogTime = respRecvTime
-				}
+				})
 			}
 			c.batched.Delete(requestID)
 			c.sent.Add(-1)
@@ -1475,11 +1494,15 @@ func sendBatchRequest(
 	select {
 	case batchConn.batchCommandsCh <- entry:
 	case <-ctx.Done():
-		logutil.Logger(ctx).Debug("send request is cancelled",
-			zap.String("to", addr), zap.String("cause", ctx.Err().Error()))
+		hack.Cold(func() {
+			logutil.Logger(ctx).Debug("send request is cancelled",
+				zap.String("to", addr), zap.String("cause", ctx.Err().Error()))
+		})
 		return nil, errors.WithStack(ctx.Err())
 	case <-batchConn.closed:
-		logutil.Logger(ctx).Debug("send request is cancelled (batchConn closed)", zap.String("to", addr))
+		hack.Cold(func() {
+			logutil.Logger(ctx).Debug("send request is cancelled (batchConn closed)", zap.String("to", addr))
+		})
 		return nil, errors.New("batchConn closed")
 	case <-timer.C:
 		return nil, errors.WithMessage(context.DeadlineExceeded, "wait sendLoop")
@@ -1493,15 +1516,23 @@ func sendBatchRequest(
 		return tikvrpc.FromBatchCommandsResponse(res)
 	case <-ctx.Done():
 		atomic.StoreInt32(&entry.canceled, 1)
-		logutil.Logger(ctx).Debug("wait response is cancelled",
-			zap.String("to", addr), zap.String("cause", ctx.Err().Error()))
+		hack.Cold(func() {
+			logutil.Logger(ctx).Debug("wait response is cancelled",
+				zap.String("to", addr), zap.String("cause", ctx.Err().Error()))
+		})
 		return nil, errors.WithStack(ctx.Err())
 	case <-batchConn.closed:
 		atomic.StoreInt32(&entry.canceled, 1)
-		logutil.Logger(ctx).Debug("wait response is cancelled (batchConn closed)", zap.String("to", addr))
+		hack.Cold(func() {
+			logutil.Logger(ctx).Debug("wait response is cancelled (batchConn closed)", zap.String("to", addr))
+		})
 		return nil, errors.New("batchConn closed")
 	case <-timer.C:
 		atomic.StoreInt32(&entry.canceled, 1)
-		return nil, errors.WithMessage(context.DeadlineExceeded, formatBatchRequestTimeoutReason(entry, timeout, time.Now()))
+		var timeoutErr error
+		hack.Cold(func() {
+			timeoutErr = errors.WithMessage(context.DeadlineExceeded, formatBatchRequestTimeoutReason(entry, timeout, time.Now()))
+		})
+		return nil, timeoutErr
 	}
 }
