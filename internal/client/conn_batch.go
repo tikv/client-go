@@ -41,6 +41,9 @@ type batchConn struct {
 	tikvTransportLayerLoad uint64
 	closed                 chan struct{}
 
+	// Allow one graceful reconnect per TiKV connection pool, including the drain.
+	gracefulInFlight atomic.Bool
+
 	reqBuilder *batchCommandsBuilder
 
 	// Notify rpcClient to check the idle flag
@@ -284,7 +287,7 @@ func (a *batchConn) getClientAndSend() {
 	hasHighPriorityTask := a.reqBuilder.hasHighPriorityTask()
 	for i := 0; i < len(a.batchCommandsClients); i++ {
 		a.index = (a.index + 1) % uint32(len(a.batchCommandsClients))
-		// The lock protects the batchCommandsClient from been closed while it's in use.
+		// Keep the selected streams stable for the entire send.
 		c := a.batchCommandsClients[a.index]
 		if hasHighPriorityTask || c.available() > 0 {
 			if c.tryLockForSend() {
