@@ -1596,9 +1596,9 @@ func (txn *KVTxn) handlePessimisticLockError(
 		!txn.IsInAggressiveLockingMode() &&
 		normalMode &&
 		lockTracker.provablyLockedZeroKeys(isZeroLockErr)
-	// A retried shared read can report a write conflict while an earlier attempt
-	// is still in flight, even for a single key.
-	if !provablyNoLock && (len(keys) > 1 || keyMayBeLocked || (abortSharedOnErr && normalMode && writeConflict)) {
+	// After a retry, neither WriteConflict nor KeyExist rules out a lock
+	// from an earlier attempt, even for a single key.
+	if !provablyNoLock && (len(keys) > 1 || keyMayBeLocked || (abortSharedOnErr && normalMode)) {
 		dl, isDeadlock := errors.Cause(err).(*tikverr.ErrDeadlock)
 		if isDeadlock {
 			txn.onLockDeadlock(lockCtx, dl, keys)

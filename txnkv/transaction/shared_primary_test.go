@@ -1117,6 +1117,32 @@ func TestSharedSingleKeyWriteConflictRollback(t *testing.T) {
 	}
 }
 
+func TestSharedPrimaryKeyExistRollback(t *testing.T) {
+	for _, retryRequest := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			m := newSharedPrimaryMock(t)
+			ctx, key := context.Background(), []byte("insert")
+			require.NoError(t, m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+1), []byte("read")))
+			m.txn.GetMemBuffer().UpdateFlags(key, kv.SetPresumeKeyNotExists)
+			m.onLock = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+				mutation := req.PessimisticLock().Mutations[0]
+				assert.Equal(t, kvrpcpb.Op_PessimisticLock, mutation.Op)
+				assert.Equal(t, kvrpcpb.Assertion_NotExist, mutation.Assertion)
+				if retryRequest && m.lockCalls.Load() == 2 {
+					return tikvrpc.GenRegionErrorResp(req, &errorpb.Error{ServerIsBusy: &errorpb.ServerIsBusy{Reason: "scheduler is too busy"}})
+				}
+				return lockResp(&kvrpcpb.PessimisticLockResponse{
+					Errors: []*kvrpcpb.KeyError{{AlreadyExist: &kvrpcpb.AlreadyExist{Key: key}}},
+				}), nil
+			}
+			err := m.txn.LockKeys(ctx, xLockCtx(m.txn.StartTS()+2, kv.LockNoWait), key)
+			require.True(t, tikverr.IsErrKeyExist(err))
+			m.store.WaitGroup().Wait()
+			require.Equal(t, retryRequest, slices.Contains(m.recordedCalls(), tikvrpc.CmdPessimisticRollback))
+		})
+	}
+}
+
 // Multi-region SFS WriteConflict waits for required rollback before returning, honors cancel/deadline,
 // and poisons the shared txn with ErrSharedLockLost on rollback failure without blocking ordinary exclusive locks.
 func TestSharedReadWriteConflictWaitsForRollback(t *testing.T) {
