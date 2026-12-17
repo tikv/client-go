@@ -1209,14 +1209,14 @@ func TestBatchClientRecoverAfterServerRestart(t *testing.T) {
 		require.NotNil(t, grpcConn)
 		var cli *batchCommandsClient
 		for i := range conn.batchCommandsClients {
-			if conn.batchConn.batchCommandsClients[i].tryLockForSend() {
+			if conn.batchConn.batchCommandsClients[i].tryLockUnlessRecreating() {
 				cli = conn.batchCommandsClients[i]
 				break
 			}
 		}
 		// Wait for the connection to be ready,
 		if cli != nil {
-			cli.unlockForSend()
+			cli.unlock()
 			break
 		}
 		if time.Since(start) > time.Second*10 {
