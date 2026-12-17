@@ -132,7 +132,8 @@ func (s *RegionRequestSender) String() string {
 // RegionRequestRuntimeStats records the runtime stats of send region requests.
 type RegionRequestRuntimeStats struct {
 	// RPCStatsList uses to record RPC requests stats, since in most cases, only one kind of rpc request is sent at a time, use slice instead of map for performance.
-	RPCStatsList []RPCRuntimeStats
+	RPCStatsList   []RPCRuntimeStats
+	inlineRPCStats [1]RPCRuntimeStats
 	RequestErrorStats
 }
 
@@ -146,9 +147,9 @@ type RequestErrorStats struct {
 
 // NewRegionRequestRuntimeStats returns a new RegionRequestRuntimeStats.
 func NewRegionRequestRuntimeStats() *RegionRequestRuntimeStats {
-	return &RegionRequestRuntimeStats{
-		RPCStatsList: make([]RPCRuntimeStats, 0, 1),
-	}
+	r := &RegionRequestRuntimeStats{}
+	r.RPCStatsList = r.inlineRPCStats[:0]
+	return r
 }
 
 // RPCRuntimeStats indicates the RPC request count and consume time.
@@ -161,6 +162,9 @@ type RPCRuntimeStats struct {
 
 // RecordRPCRuntimeStats uses to record the rpc count and duration stats.
 func (r *RegionRequestRuntimeStats) RecordRPCRuntimeStats(cmd tikvrpc.CmdType, d time.Duration) {
+	if r.RPCStatsList == nil {
+		r.RPCStatsList = r.inlineRPCStats[:0]
+	}
 	for i := range r.RPCStatsList {
 		if r.RPCStatsList[i].Cmd == cmd {
 			r.RPCStatsList[i].Count++
@@ -264,9 +268,13 @@ func (r *RequestErrorStats) String() string {
 
 // Clone returns a copy of itself.
 func (r *RegionRequestRuntimeStats) Clone() *RegionRequestRuntimeStats {
-	newRs := NewRegionRequestRuntimeStats()
-	newRs.RPCStatsList = make([]RPCRuntimeStats, 0, len(r.RPCStatsList))
-	newRs.RPCStatsList = append(newRs.RPCStatsList, r.RPCStatsList...)
+	newRs := &RegionRequestRuntimeStats{}
+	if len(r.RPCStatsList) <= len(newRs.inlineRPCStats) {
+		newRs.RPCStatsList = newRs.inlineRPCStats[:len(r.RPCStatsList)]
+	} else {
+		newRs.RPCStatsList = make([]RPCRuntimeStats, len(r.RPCStatsList))
+	}
+	copy(newRs.RPCStatsList, r.RPCStatsList)
 	if len(r.ErrStats) > 0 {
 		newRs.ErrStats = make(map[string]int)
 		maps.Copy(newRs.ErrStats, r.ErrStats)
@@ -295,6 +303,9 @@ func (r *RegionRequestRuntimeStats) Merge(rs *RegionRequestRuntimeStats) {
 }
 
 func (r *RegionRequestRuntimeStats) mergeRPCRuntimeStats(rs RPCRuntimeStats) {
+	if r.RPCStatsList == nil {
+		r.RPCStatsList = r.inlineRPCStats[:0]
+	}
 	for i := range r.RPCStatsList {
 		if r.RPCStatsList[i].Cmd == rs.Cmd {
 			r.RPCStatsList[i].Count += rs.Count
@@ -1065,7 +1076,9 @@ func (s *sendReqState) next() (done bool) {
 	// should reset the access location after shifting to the next store.
 	s.setReqAccessLocation(req)
 
-	logutil.Eventf(bo.GetCtx(), "send %s request to region %d at %s", req.Type, s.args.regionID.id, s.vars.rpcCtx.Addr)
+	if trace.MayHaveOpenTracingSpan() {
+		logutil.Eventf(bo.GetCtx(), "send %s request to region %d at %s", req.Type, s.args.regionID.id, s.vars.rpcCtx.Addr)
+	}
 	s.storeAddr = s.vars.rpcCtx.Addr
 
 	// Extract trace ID from context and propagate to TiKV
