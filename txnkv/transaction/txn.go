@@ -1557,7 +1557,6 @@ func (txn *KVTxn) handlePessimisticLockError(
 	lockWakeUpMode kvrpcpb.PessimisticLockWakeUpMode,
 	lockTracker *pessimisticLockAttemptTracker,
 	isUpgrade bool,
-	abortSharedOnErr bool,
 	err error,
 ) error {
 	var unmarkKeys [][]byte
@@ -1586,6 +1585,7 @@ func (txn *KVTxn) handlePessimisticLockError(
 		return err
 	}
 
+	abortSharedOnErr := txn.deadlockAbortsSharedTxn(lockCtx)
 	writeConflict := tikverr.IsErrWriteConflict(err)
 	keyMayBeLocked := !writeConflict && !tikverr.IsErrKeyExist(err)
 	isZeroLockErr := !keyMayBeLocked ||
@@ -1623,7 +1623,7 @@ func (txn *KVTxn) handlePessimisticLockError(
 			logutil.Logger(ctx).Debug("deadlock error received", zap.Uint64("startTS", txn.startTS), zap.Stringer("deadlockInfo", dl))
 			if dl.IsRetryable {
 				// Wait for the pessimistic rollback to finish before we retry the statement.
-				if waitErr := txn.waitForRollback(ctx, lockCtx, rollback, false, false); waitErr != nil {
+				if waitErr := txn.waitForRollback(ctx, lockCtx, rollback, rollback.soleKey, false, false); waitErr != nil {
 					err = waitErr
 				} else {
 					// Sleep a little, wait for the other transaction that blocked by this transaction to acquire the lock.
@@ -1634,7 +1634,7 @@ func (txn *KVTxn) handlePessimisticLockError(
 				}
 			}
 		} else if writeConflict && abortSharedOnErr {
-			if waitErr := txn.waitForRollback(ctx, lockCtx, rollback, true, false); waitErr != nil {
+			if waitErr := txn.waitForRollback(ctx, lockCtx, rollback, rollback.soleKey, true, false); waitErr != nil {
 				err = waitErr
 			}
 		}
@@ -1661,7 +1661,7 @@ func (txn *KVTxn) lockPessimisticKeyGroup(
 	if err != nil {
 		return 0, txn.handlePessimisticLockError(
 			ctx, lockCtx, keys, keys, kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeNormal,
-			lockTracker, isUpgrade, txn.usesSharedLockPrimary, err,
+			lockTracker, isUpgrade, err,
 		)
 	}
 
@@ -2022,7 +2022,7 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 		if err != nil {
 			err = txn.handlePessimisticLockError(
 				ctx, lockCtx, keys, allKeys, lockWakeUpMode,
-				lockTracker, false, nativeSharedRead || txn.usesSharedLockPrimary, err,
+				lockTracker, false, err,
 			)
 			if assignedPrimaryKey {
 				// unset the primary key and stop heartbeat if we assigned primary key when failed to lock it.
@@ -2174,7 +2174,7 @@ func (txn *KVTxn) selectPrimaryForPessimisticLock(sortedKeys [][]byte) {
 			txn.aggressiveLockingContext.primaryKey = sortedKeys[0]
 		}
 	} else {
-		txn.committer.primaryKey = sortedKeys[0]
+		txn.committer.primaryKey = bytes.Clone(sortedKeys[0])
 	}
 }
 
@@ -2241,28 +2241,33 @@ func newCleanupBackoffer(ctx context.Context, maxSleep int, vars *tikv.Variables
 
 type pessimisticRollbackResult struct {
 	done             chan struct{}
-	err              error // published by closing done
-	firstKey         []byte
+	err              error  // published by closing done
+	soleKey          []byte // Only a single-key rollback identifies a key without an overlap.
 	forUpdateTS      uint64
 	isShared         bool
 	abortSharedOnErr bool
 }
 
-func (r *pessimisticRollbackResult) sharedLockAbortErr(startTS uint64) error {
-	return tikverr.ExtractKeyErr(&kvrpcpb.KeyError{
+func (r *pessimisticRollbackResult) sharedLockAbortErr(startTS uint64, key []byte) error {
+	lost := tikverr.ExtractKeyErr(&kvrpcpb.KeyError{
 		SharedLockLost: &kvrpcpb.SharedLockLost{
 			StartTs: startTS,
-			Key:     r.firstKey,
+			Key:     bytes.Clone(key),
 		},
 	})
+	// Wrap only the lost lock so a retryable rollback error cannot trigger a retry.
+	if redact.NeedRedact() {
+		return errors.WithMessagef(lost, "pessimistic rollback failed (%T)", errors.Cause(r.err))
+	}
+	return errors.WithMessagef(lost, "pessimistic rollback failed (%v)", r.err)
 }
 
-func (txn *KVTxn) rollbackDoneErr(rollback *pessimisticRollbackResult, abortSharedOnErr bool) error {
+func (txn *KVTxn) rollbackDoneErr(rollback *pessimisticRollbackResult, key []byte, abortSharedOnErr bool) error {
 	if rollback.err == nil {
 		return nil
 	}
 	if abortSharedOnErr {
-		return txn.setSharedLockAbort(rollback.sharedLockAbortErr(txn.startTS))
+		return txn.setSharedLockAbort(rollback.sharedLockAbortErr(txn.startTS, key))
 	}
 	return rollback.err
 }
@@ -2271,11 +2276,12 @@ func (txn *KVTxn) waitForRollback(
 	ctx context.Context,
 	lockCtx *tikv.LockCtx,
 	rollback *pessimisticRollbackResult,
+	key []byte,
 	abortSharedOnErr, respectLockWaitBudget bool,
 ) error {
 	select {
 	case <-rollback.done:
-		return txn.rollbackDoneErr(rollback, abortSharedOnErr)
+		return txn.rollbackDoneErr(rollback, key, abortSharedOnErr)
 	default:
 	}
 
@@ -2328,7 +2334,7 @@ func (txn *KVTxn) waitForRollback(
 		select {
 		case <-rollback.done:
 			if deadline.IsZero() || time.Now().Before(deadline) {
-				return txn.rollbackDoneErr(rollback, abortSharedOnErr)
+				return txn.rollbackDoneErr(rollback, key, abortSharedOnErr)
 			}
 		case <-ctx.Done():
 			return ctx.Err()
@@ -2343,7 +2349,7 @@ func (txn *KVTxn) waitForRollback(
 		// precedence over timeout, but a successful rollback cannot extend the budget.
 		select {
 		case <-rollback.done:
-			if err := txn.rollbackDoneErr(rollback, abortSharedOnErr); err != nil {
+			if err := txn.rollbackDoneErr(rollback, key, abortSharedOnErr); err != nil {
 				return err
 			}
 		default:
@@ -2389,7 +2395,7 @@ func (txn *KVTxn) waitForPendingRollbacks(ctx context.Context, lockCtx *tikv.Loc
 					continue
 				}
 			}
-			err = txn.waitForRollback(ctx, lockCtx, batch, abortSharedOnErr || batch.abortSharedOnErr, true)
+			err = txn.waitForRollback(ctx, lockCtx, batch, key, abortSharedOnErr || batch.abortSharedOnErr, true)
 			if err == nil {
 				err = txn.getTxnStateErr()
 			}
@@ -2427,7 +2433,8 @@ func (txn *KVTxn) waitCommitPendingRollbacks(ctx context.Context, mutations Comm
 		batch := batchVal.(*pessimisticRollbackResult)
 		rolledBackKeys := keySet.(map[string]struct{})
 		for i := 0; i < mutations.Len(); i++ {
-			if _, overlaps := rolledBackKeys[string(mutations.GetKey(i))]; !overlaps {
+			key := mutations.GetKey(i)
+			if _, overlaps := rolledBackKeys[string(key)]; !overlaps {
 				continue
 			}
 			// A newer exclusive pessimistic lock already superseded an older
@@ -2438,7 +2445,7 @@ func (txn *KVTxn) waitCommitPendingRollbacks(ctx context.Context, mutations Comm
 				forUpdateTS > 0 && batch.forUpdateTS > 0 && forUpdateTS > batch.forUpdateTS {
 				continue
 			}
-			err = txn.waitForRollback(ctx, nil, batch, txn.usesSharedLockPrimary || batch.abortSharedOnErr, false)
+			err = txn.waitForRollback(ctx, nil, batch, key, txn.usesSharedLockPrimary || batch.abortSharedOnErr, false)
 			break
 		}
 		return err == nil
@@ -2493,10 +2500,12 @@ func (txn *KVTxn) startAsyncPessimisticRollback(
 	}
 	result := &pessimisticRollbackResult{
 		done:             make(chan struct{}),
-		firstKey:         rollbackKeys[0],
 		forUpdateTS:      committer.forUpdateTS,
 		isShared:         isShared,
 		abortSharedOnErr: abortSharedOnErr,
+	}
+	if len(rollbackKeys) == 1 {
+		result.soleKey = rollbackKeys[0]
 	}
 	txn.pendingRollbacks.Store(result, keySet)
 	txn.pendingRollbacksCount.Add(1)
@@ -2529,7 +2538,7 @@ func (txn *KVTxn) startAsyncPessimisticRollback(
 					txn.pendingRollbacksCount.Add(-1)
 				}
 			} else if abortSharedOnErr {
-				txn.setSharedLockAbort(result.sharedLockAbortErr(txn.startTS))
+				txn.setSharedLockAbort(result.sharedLockAbortErr(txn.startTS, result.soleKey))
 			}
 			close(result.done)
 		}()
@@ -2551,7 +2560,7 @@ func (txn *KVTxn) startAsyncPessimisticRollback(
 
 		result.err = committer.pessimisticRollbackMutations(newCleanupBackoffer(cleanupCtx, pessimisticRollbackMaxBackoff, txn.vars), &PlainMutations{keys: rollbackKeys})
 		if result.err != nil {
-			logutil.Logger(cleanupCtx).Warn("[kv] pessimisticRollback failed.", zap.Error(result.err))
+			logutil.Logger(cleanupCtx).Warn("[kv] pessimisticRollback failed.", zap.Uint64("startTS", txn.startTS), zap.Error(result.err))
 		}
 	}()
 	return result

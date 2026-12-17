@@ -262,7 +262,6 @@ func (action actionPessimisticLock) handleSingleBatch(
 		}
 		sender := locate.NewRegionRequestSender(c.store.GetRegionCache(), c.store.GetTiKVClient(), c.store.GetOracle())
 		sender.ReturnOnSharedLockWaitQueueFull = action.LockWaitTime() != kv.LockAlwaysWait || !action.MaxExecutionDeadline.IsZero()
-		action.tracker.recordAttempt()
 		startTime := time.Now()
 		resp, retryTimes, err := sender.SendReq(bo, req, batch.region, client.ReadTimeoutShort)
 		diagCtx.reqDuration = time.Since(startTime)
@@ -271,12 +270,14 @@ func (action actionPessimisticLock) handleSingleBatch(
 			atomic.AddInt64(&action.Stats.LockRPCTime, int64(diagCtx.reqDuration))
 			atomic.AddInt64(&action.Stats.LockRPCCount, 1)
 		}
-		if err != nil {
-			action.tracker.markAmbiguous()
-			return err
+		if sender.RPCDispatched() {
+			action.tracker.recordAttempt()
+			if err != nil || retryTimes > 0 {
+				action.tracker.markAmbiguous()
+			}
 		}
-		if retryTimes > 0 {
-			action.tracker.markAmbiguous()
+		if err != nil {
+			return err
 		}
 
 		switch action.wakeUpMode {
@@ -301,20 +302,25 @@ func (action actionPessimisticLock) handleSingleBatch(
 }
 
 func (action actionPessimisticLock) handleRegionError(
-	c *twoPhaseCommitter, bo *retry.Backoffer, batch *batchMutations, regionErr *errorpb.Error,
+	c *twoPhaseCommitter, bo *retry.Backoffer, batch *batchMutations, regionErr *errorpb.Error, dispatched bool,
 ) (finished bool, err error) {
 	if busy := regionErr.GetServerIsBusy(); busy != nil && busy.GetReason() == locate.SharedLockWaitQueueFullReason {
 		if done, err := action.checkLockWaitBudget(); done {
 			return true, err
 		}
-		action.tracker.markAmbiguous()
+		if dispatched {
+			action.tracker.markAmbiguous()
+		}
 		remaining := calculateEffectiveWaitTime(action.LockCtx, action.LockWaitTime(), action.WaitStartTime, time.Now())
 		if err := bo.BackoffWithCfgAndMaxSleep(retry.BoTiKVServerBusy, int(max(1, remaining)), errors.New(busy.String())); err != nil {
 			return true, err
 		}
 		return action.checkLockWaitBudget()
 	}
-	action.tracker.markAmbiguous()
+	// A stale cache can produce a local region error before any RPC.
+	if dispatched {
+		action.tracker.markAmbiguous()
+	}
 	if err := retry.MayBackoffForRegionError(regionErr, bo); err != nil {
 		return true, err
 	}
@@ -391,11 +397,13 @@ func (action actionPessimisticLock) handlePessimisticLockResponseNormalMode(
 ) (finished bool, err error) {
 	regionErr, err := resp.GetRegionError()
 	if err != nil {
-		action.tracker.markAmbiguous()
+		if diagCtx.sender.RPCDispatched() {
+			action.tracker.markAmbiguous()
+		}
 		return true, err
 	}
 	if regionErr != nil {
-		return action.handleRegionError(c, bo, batch, regionErr)
+		return action.handleRegionError(c, bo, batch, regionErr, diagCtx.sender.RPCDispatched())
 	}
 	if resp.Resp == nil {
 		return true, errors.WithStack(tikverr.ErrBodyMissing)
@@ -601,7 +609,7 @@ func (action actionPessimisticLock) handlePessimisticLockResponseForceLockMode(
 	}
 
 	if regionErr != nil {
-		return action.handleRegionError(c, bo, batch, regionErr)
+		return action.handleRegionError(c, bo, batch, regionErr, diagCtx.sender.RPCDispatched())
 	}
 
 	if isMutationFailed {

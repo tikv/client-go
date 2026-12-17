@@ -119,6 +119,7 @@ type RegionRequestSender struct {
 	readTSValidator   oracle.ReadTSValidator
 	storeAddr         string
 	rpcError          error
+	rpcDispatched     bool
 	replicaSelector   *replicaSelector
 	failStoreIDs      map[uint64]struct{}
 	failProxyStoreIDs map[uint64]struct{}
@@ -448,6 +449,12 @@ func (s *RegionRequestSender) SetStoreAddr(addr string) {
 // GetStoreAddr returns the dest store address.
 func (s *RegionRequestSender) GetStoreAddr() string {
 	return s.storeAddr
+}
+
+// RPCDispatched reports whether any attempt in the last SendReqCtx reached
+// the client. A later local rejection does not rule out an earlier send.
+func (s *RegionRequestSender) RPCDispatched() bool {
+	return s.rpcDispatched
 }
 
 // GetRPCError returns the RPC error.
@@ -1242,6 +1249,10 @@ func (s *sendReqState) send() (canceled bool) {
 
 		s.vars.blamedAtSend = storeBlamesRequestGroup(rpcCtx.Store, req)
 		start := time.Now()
+		// An async retry can run after SendReqCtx has returned its result.
+		if !s.rpcDispatched {
+			s.rpcDispatched = true
+		}
 		s.vars.resp, s.vars.err = s.client.SendRequest(ctx, sendToAddr, req, s.args.timeout)
 		rpcDuration := time.Since(start)
 
@@ -1561,8 +1572,11 @@ func (s *RegionRequestSender) SendReqCtx(
 	retryTimes int,
 	err error,
 ) {
+	s.rpcDispatched = false
 	if et == tikvrpc.TiKV {
 		if _, fpErr := util.EvalFailpoint("useSendReqAsync"); fpErr == nil {
+			// The async attempt may outlive the caller.
+			s.rpcDispatched = true
 			var asyncResp *tikvrpc.Response
 			var asyncErr error
 			hack.Cold(func() {

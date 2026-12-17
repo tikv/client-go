@@ -17,6 +17,7 @@ package transaction
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -454,6 +455,21 @@ func TestAggressiveStageAfterSharedRead(t *testing.T) {
 	})
 }
 
+func TestSharedPrimaryOwnsKey(t *testing.T) {
+	m := newSharedPrimaryMock(t)
+	ctx, key := context.Background(), []byte("a")
+	require.NoError(t, m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+1), key))
+	key[0] = 'b'
+	m.onLock = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+		lock := req.PessimisticLock()
+		require.True(t, lock.IsSharedLockUpgrade)
+		require.Equal(t, []byte("a"), lock.PrimaryLock)
+		return lockResp(&kvrpcpb.PessimisticLockResponse{}), nil
+	}
+	require.NoError(t, m.txn.LockKeys(ctx, xLockCtx(m.txn.StartTS()+2, kv.LockNoWait), []byte("a")))
+	require.Equal(t, int32(2), m.lockCalls.Load())
+}
+
 // LockOnlyIfExists upgrade miss preserves the shared flag and prewrites Op_SharedLock.
 func TestConditionalUpgradeMissKeepsSharedPrewrite(t *testing.T) {
 	m := newSharedPrimaryMock(t)
@@ -619,8 +635,32 @@ func TestPendingRollbackSerialization(t *testing.T) {
 		require.NoError(t, m3.txn.LockKeys(ctx, xLockCtx(xTS3+1, kv.LockNoWait), keyA))
 		err = m3.txn.LockKeys(ctx, sharedReadCtx(xTS3+2), keyA, keyB)
 		require.ErrorAs(t, err, &lost)
+		require.Equal(t, keyB, lost.Key)
+		require.ErrorContains(t, err, context.Canceled.Error())
+		require.NotErrorIs(t, err, context.Canceled)
 		require.Equal(t, int32(2), m3.lockCalls.Load())
 		require.Same(t, err, m3.txn.Commit(ctx))
+
+		// A commit overlapping only keyB must also identify keyB.
+		m4, xTS4 := setupFailedX(t)
+		require.NoError(t, m4.txn.LockKeys(ctx, sharedReadCtx(xTS4+1), []byte("other")))
+		require.NoError(t, m4.txn.Set(keyB, []byte("val")))
+		require.ErrorAs(t, m4.txn.Commit(ctx), &lost)
+		require.Equal(t, keyB, lost.Key)
+
+		t.Run("redact overlap and rollback cause", func(t *testing.T) {
+			orig := pingcaperrors.RedactLogEnabled.Load()
+			pingcaperrors.RedactLogEnabled.Store(pingcaperrors.RedactLogEnable)
+			t.Cleanup(func() { pingcaperrors.RedactLogEnabled.Store(orig) })
+			m, ts := setupFailedX(t)
+			err := m.txn.LockKeys(ctx, sharedReadCtx(ts+1), keyB)
+			var lost *tikverr.ErrSharedLockLost
+			require.ErrorAs(t, err, &lost)
+			require.Equal(t, []byte{'?'}, lost.Key)
+			require.ErrorContains(t, err, fmt.Sprintf("%T", context.Canceled))
+			require.NotContains(t, err.Error(), context.Canceled.Error())
+			require.NotContains(t, err.Error(), string(keyB))
+		})
 	})
 
 	t.Run("failed shared rollback blocks newer exclusive lock", func(t *testing.T) {
@@ -733,14 +773,14 @@ func TestSharedRollbackCompletionAtDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for _, failure := range []error{nil, context.Canceled} {
 			txn := &KVTxn{vars: kv.NewVariables(nil)}
-			rollback := &pessimisticRollbackResult{done: make(chan struct{}), firstKey: []byte("key"), err: failure}
+			rollback := &pessimisticRollbackResult{done: make(chan struct{}), err: failure}
 			// Hold the waiter at the kill check until both channels are ready.
 			txn.vars.KillSignalHandler = testKillSignalHandler(func() error {
 				close(rollback.done)
 				time.Sleep(20 * time.Millisecond)
 				return nil
 			})
-			err := txn.waitForRollback(context.Background(), sharedReadCtx(1, 20), rollback, true, true)
+			err := txn.waitForRollback(context.Background(), sharedReadCtx(1, 20), rollback, []byte("key"), true, true)
 			if failure == nil {
 				require.ErrorIs(t, err, tikverr.ErrLockWaitTimeout)
 				require.NoError(t, txn.getSharedLockAbortErr())
@@ -981,6 +1021,89 @@ func TestAsyncPessimisticRollbackCancellation(t *testing.T) {
 	}
 }
 
+// Route rollback through the same store token check as the lock request.
+type tokenLimitedStore struct{ *sharedPrimaryCommitStore }
+
+func (s tokenLimitedStore) SendReq(bo *retry.Backoffer, req *tikvrpc.Request, region locate.RegionVerID, timeout time.Duration) (*tikvrpc.Response, error) {
+	sender := locate.NewRegionRequestSender(s.cache, &s.client, s.oracle)
+	resp, _, err := sender.SendReq(bo, req, region, timeout)
+	return resp, err
+}
+
+func TestPessimisticLockStoreLimit(t *testing.T) {
+	ctx, key := context.Background(), []byte("key")
+	conditional := func(ts uint64) *kv.LockCtx {
+		lock := xLockCtx(ts, kv.LockNoWait)
+		lock.LockOnlyIfExists = true
+		lock.InitReturnValues(1)
+		return lock
+	}
+	for _, tc := range []struct {
+		name          string
+		shared, retry bool
+	}{
+		{name: "conditional retry"},
+		{name: "shared read then commit", shared: true},
+		{name: "rejected after dispatch", retry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newSharedPrimaryMock(t)
+			m.txn.KVTxn.store = tokenLimitedStore{m.store}
+			defer kv.StoreLimit.Store(kv.StoreLimit.Load())
+			kv.StoreLimit.Store(1)
+			ts := m.txn.StartTS() + 1
+			lock := conditional(ts)
+			if tc.shared {
+				lock = sharedReadCtx(ts)
+			}
+			m.onLock = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+				if tc.retry {
+					kv.StoreLimit.Store(1)
+					return tikvrpc.GenRegionErrorResp(req, &errorpb.Error{StaleCommand: &errorpb.StaleCommand{}})
+				}
+				return lockResp(&kvrpcpb.PessimisticLockResponse{Values: [][]byte{[]byte("v")}, NotFounds: []bool{false}}), nil
+			}
+			// Hold one token until any compensating rollback has finished.
+			if tc.retry {
+				kv.StoreLimit.Store(2) // Admit only the first lock attempt.
+			}
+			var lockErr error
+			holder := &fnClient{onSend: func(context.Context, string, *tikvrpc.Request, time.Duration) (*tikvrpc.Response, error) {
+				lockErr = m.txn.LockKeys(ctx, lock, key)
+				m.store.WaitGroup().Wait()
+				return &tikvrpc.Response{Resp: &kvrpcpb.GetResponse{}}, nil
+			}}
+			bo := retry.NewBackoffer(ctx, 1000)
+			loc, err := m.store.cache.LocateKey(bo, key)
+			require.NoError(t, err)
+			sender := locate.NewRegionRequestSender(m.store.cache, holder, m.store.oracle)
+			_, _, err = sender.SendReq(bo, tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: key, Version: ts}), loc.Region, time.Second)
+			require.NoError(t, err)
+			var limit *tikverr.ErrTokenLimit
+			require.ErrorAs(t, lockErr, &limit)
+			if tc.retry {
+				require.Equal(t, int64(1), lock.Stats.LockRPCCount)
+				require.Equal(t, []tikvrpc.CmdType{tikvrpc.CmdPessimisticLock}, m.recordedCalls())
+				require.EqualValues(t, 1, m.txn.pendingRollbacksCount.Load())
+				return
+			}
+			assert.Empty(t, m.recordedCalls())
+			assert.Zero(t, m.txn.pendingRollbacksCount.Load())
+			if tc.shared {
+				m.onPre = func(*kvrpcpb.PrewriteRequest) (*tikvrpc.Response, error) {
+					return &tikvrpc.Response{Resp: &kvrpcpb.PrewriteResponse{}}, nil
+				}
+				require.NoError(t, m.txn.Set(key, []byte("v")))
+				require.NoError(t, m.txn.Commit(ctx))
+				require.Contains(t, m.recordedCalls(), tikvrpc.CmdCommit)
+			} else {
+				require.NoError(t, m.txn.LockKeys(ctx, conditional(ts+1), key))
+				require.Equal(t, int32(1), m.lockCalls.Load())
+			}
+		})
+	}
+}
+
 // Clean single-attempt WriteConflict/NOWAIT/LockWaitTimeout skips no-op rollback,
 // while region splits and SendReq retries still roll back.
 func TestWriteConflictAndNoWaitRollbackDecision(t *testing.T) {
@@ -1201,7 +1324,7 @@ func TestSharedReadWriteConflictWaitsForRollback(t *testing.T) {
 				err := m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+1), keyA, keyB)
 				var lost *tikverr.ErrSharedLockLost
 				require.ErrorAs(t, err, &lost)
-				require.Equal(t, keyA, lost.Key)
+				require.Empty(t, lost.Key)
 				require.Nil(t, m.txn.committer.primaryKey)
 				require.Same(t, err, m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+2), keyA))
 				require.Same(t, err, m.txn.Commit(ctx))
@@ -1211,22 +1334,6 @@ func TestSharedReadWriteConflictWaitsForRollback(t *testing.T) {
 			})
 		})
 	}
-
-	t.Run("rollback error redacts key when log redaction is enabled", func(t *testing.T) {
-		orig := pingcaperrors.RedactLogEnabled.Load()
-		pingcaperrors.RedactLogEnabled.Store(pingcaperrors.RedactLogEnable)
-		t.Cleanup(func() { pingcaperrors.RedactLogEnabled.Store(orig) })
-		m := setupTwoRegion(t)
-		m.onRoll = func(context.Context, *tikvrpc.Request) (*tikvrpc.Response, error) {
-			return rollbackAbortResp("rollback failed"), nil
-		}
-		err := m.txn.LockKeys(context.Background(), sharedReadCtx(m.txn.StartTS()+1), keyA, keyB)
-		var lost *tikverr.ErrSharedLockLost
-		require.ErrorAs(t, err, &lost)
-		require.Equal(t, []byte{'?'}, lost.Key)
-		require.NotContains(t, err.Error(), string(keyA))
-		m.store.WaitGroup().Wait()
-	})
 
 	t.Run("respects MaxExecutionDeadline", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -1254,7 +1361,7 @@ func TestSharedReadWriteConflictWaitsForRollback(t *testing.T) {
 			var lost *tikverr.ErrSharedLockLost
 			err := m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+2), []byte("k3"))
 			require.ErrorAs(t, err, &lost)
-			require.Equal(t, keyA, lost.Key)
+			require.Empty(t, lost.Key)
 			require.Same(t, err, m.txn.Commit(ctx))
 			require.False(t, m.txn.Valid())
 			require.NotContains(t, m.recordedCalls(), tikvrpc.CmdPrewrite)
@@ -1340,7 +1447,7 @@ func TestCommitDrainsPendingRollbacks(t *testing.T) {
 			gate.unblock()
 			var lost *tikverr.ErrSharedLockLost
 			require.ErrorAs(t, <-done, &lost)
-			require.Equal(t, []byte("k1"), lost.Key)
+			require.Empty(t, lost.Key)
 			require.ElementsMatch(t, [][]byte{[]byte("k0")}, gate.ungatedKeys())
 			require.NotContains(t, m.recordedCalls(), tikvrpc.CmdPrewrite)
 			require.False(t, m.txn.Valid())
@@ -1393,7 +1500,7 @@ func TestCommitDrainsPendingRollbacks(t *testing.T) {
 			gate.unblock()
 			var lost *tikverr.ErrSharedLockLost
 			require.ErrorAs(t, <-done, &lost)
-			require.Equal(t, keyA, lost.Key)
+			require.Empty(t, lost.Key)
 			require.NotContains(t, m.recordedCalls(), tikvrpc.CmdPrewrite)
 			require.False(t, m.txn.Valid())
 			require.ErrorIs(t, m.txn.Rollback(), tikverr.ErrInvalidTxn)
