@@ -295,6 +295,33 @@ type Request struct {
 	RequestAttemptLimiter RequestAttemptLimiterFunc
 	// rev represents the revision of the request, it's increased when `Req.Context` gets patched.
 	rev uint32
+
+	// attachedCtx avoids a heap allocation for the first AttachContext call on this request.
+	// Subsequent calls (e.g. retries) allocate a fresh Context copy so previously marshaled
+	// requests cannot be mutated concurrently. When pooled via CopyIntoPooled, attachedCtxTarget
+	// redirects AttachContext to store attachedCtx on the caller-owned Request instead of the
+	// short-lived pooled Request.
+	attachedCtx       kvrpcpb.Context
+	attachedCtxUsed   bool
+	attachedCtxTarget *Request
+}
+
+// CopyIntoPooled shallow-copies req into pooled Request dst and binds attachedCtxTarget
+// so AttachContext stores the first Context inline on the caller-owned Request rather than
+// inside the short-lived pooled dst.
+func (req *Request) CopyIntoPooled(dst *Request) {
+	*dst = *req
+	if req.attachedCtxTarget != nil {
+		dst.attachedCtxTarget = req.attachedCtxTarget
+	} else {
+		dst.attachedCtxTarget = req
+	}
+}
+
+// ClearPooled clears references held by a pooled Request before returning it to a pool.
+func (req *Request) ClearPooled() {
+	req.attachedCtxTarget = nil
+	req.Req = nil
 }
 
 var defaultRequestOrigin atomic.Int32
@@ -900,7 +927,19 @@ type MPPStreamResponse struct {
 func AttachContext(req *Request, rpcCtx kvrpcpb.Context) bool {
 	fillDefaultRequestOrigin(&rpcCtx)
 	req.Context = rpcCtx
-	ctx := &rpcCtx
+	target := req
+	if req.attachedCtxTarget != nil {
+		target = req.attachedCtxTarget
+	}
+	var ctx *kvrpcpb.Context
+	if !target.attachedCtxUsed {
+		target.attachedCtx = rpcCtx
+		target.attachedCtxUsed = true
+		ctx = &target.attachedCtx
+	} else {
+		ctxCopy := rpcCtx
+		ctx = &ctxCopy
+	}
 	cmd := req.Type
 	// CmdCopStream and CmdCop share the same request type.
 	if cmd == CmdCopStream {

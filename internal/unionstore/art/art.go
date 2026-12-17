@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"sync/atomic"
+	"unsafe"
 
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/unionstore/arena"
@@ -46,6 +47,11 @@ type ART struct {
 	bufferSizeLimit uint64
 	len             int
 	size            int
+
+	memChangeHook atomic.Pointer[func(uint64)]
+	hookSlots     [2]func(uint64)
+	hookSlotUsed  uint8
+	arenaCB       arena.MemChangeCallback
 
 	// These variables serve the caching mechanism, meaning they can be concurrently updated by read operations, thus
 	// they are protected by atomic operations.
@@ -76,6 +82,10 @@ func New() *ART {
 	t.allocator.nodeAllocator.freeNode16 = make([]arena.MemdbArenaAddr, 0, 1<<3)
 	t.allocator.nodeAllocator.freeNode48 = make([]arena.MemdbArenaAddr, 0, 1<<2)
 	t.lastTraversedNode.Store(arena.NullU64Addr)
+	t.arenaCB = arena.MemChangeCallback{
+		Fn:  artOnArenaMemChange,
+		Arg: unsafe.Pointer(&t),
+	}
 	return &t
 }
 
@@ -607,17 +617,47 @@ func (t *ART) SelectValueHistory(key []byte, predicate func(value []byte) bool) 
 	return t.allocator.vlogAllocator.GetValue(result), nil
 }
 
-func (t *ART) SetMemoryFootprintChangeHook(hook func(uint64)) {
-	innerHook := func() {
-		hook(t.allocator.nodeAllocator.Capacity() + t.allocator.vlogAllocator.Capacity())
+func artOnArenaMemChange(p unsafe.Pointer) {
+	t := (*ART)(p)
+	hookPtr := t.memChangeHook.Load()
+	if hookPtr != nil && *hookPtr != nil {
+		(*hookPtr)(t.allocator.nodeAllocator.Capacity() + t.allocator.vlogAllocator.Capacity())
 	}
-	t.allocator.nodeAllocator.SetMemChangeHook(innerHook)
-	t.allocator.vlogAllocator.SetMemChangeHook(innerHook)
+}
+
+func (t *ART) SetMemoryFootprintChangeHook(hook func(uint64)) {
+	if hook == nil {
+		t.memChangeHook.Store(nil)
+		t.allocator.nodeAllocator.SetMemChangeCallback(nil)
+		t.allocator.vlogAllocator.SetMemChangeCallback(nil)
+		return
+	}
+	var ptr *func(uint64)
+	if t.hookSlotUsed < uint8(len(t.hookSlots)) {
+		idx := t.hookSlotUsed
+		t.hookSlotUsed++
+		t.hookSlots[idx] = hook
+		ptr = &t.hookSlots[idx]
+	} else {
+		h := hook
+		ptr = &h
+	}
+	t.memChangeHook.Store(ptr)
+	if !t.allocator.nodeAllocator.MemHookSet() {
+		if t.arenaCB.Arg == nil {
+			t.arenaCB = arena.MemChangeCallback{
+				Fn:  artOnArenaMemChange,
+				Arg: unsafe.Pointer(t),
+			}
+		}
+		t.allocator.nodeAllocator.SetMemChangeCallback(&t.arenaCB)
+		t.allocator.vlogAllocator.SetMemChangeCallback(&t.arenaCB)
+	}
 }
 
 // MemHookSet implements the MemBuffer interface.
 func (t *ART) MemHookSet() bool {
-	return t.allocator.nodeAllocator.MemHookSet()
+	return t.memChangeHook.Load() != nil
 }
 
 // GetKeyByHandle returns key by handle.
