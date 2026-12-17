@@ -2,10 +2,13 @@ package apicodec
 
 import (
 	"slices"
+	"sync"
 	"testing"
 
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikvrpc"
 )
 
@@ -65,4 +68,45 @@ func TestCodecListUtilityFunctions(t *testing.T) {
 	}
 	assert.True(t, slices.IsSortedFunc(CodecV2Prefixes(), keyCmp))
 	assert.True(t, slices.IsSortedFunc(CodecV1ExcludePrefixes(), keyCmp))
+}
+
+func TestEncodeAttachDecodePoolRaceSafe(t *testing.T) {
+	cV1 := NewCodecV1(ModeTxn)
+	cV2, err := NewCodecV2(ModeTxn, &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 42},
+	})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name  string
+		codec Codec
+	}{
+		{name: "v1", codec: cV1},
+		{name: "v2", codec: cV2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const goroutines = 8
+			const iters = 200
+			var wg sync.WaitGroup
+			wg.Add(goroutines)
+			for g := 0; g < goroutines; g++ {
+				go func(baseID uint64) {
+					defer wg.Done()
+					for i := 0; i < iters; i++ {
+						orig := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: []byte("k")})
+						orig.Context = kvrpcpb.Context{RegionId: baseID + uint64(i)}
+						encoded, err := tc.codec.EncodeRequest(orig)
+						require.NoError(t, err)
+						require.True(t, tikvrpc.AttachContext(encoded, encoded.Context))
+						resp := &tikvrpc.Response{Resp: &kvrpcpb.GetResponse{Value: []byte("v")}}
+						_, err = tc.codec.DecodeResponse(encoded, resp)
+						require.NoError(t, err)
+						// Mimics sendReqState reading orig size after DecodeResponse returned encoded to reqPool.
+						_ = orig.GetSize()
+					}
+				}(uint64(g*1000 + 1))
+			}
+			wg.Wait()
+		})
+	}
 }

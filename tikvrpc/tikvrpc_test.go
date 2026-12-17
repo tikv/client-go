@@ -365,7 +365,7 @@ func TestCopStreamResponseRecvBypass(t *testing.T) {
 		require.Nil(t, ruDetails.DrainRUV2())
 	})
 
-	t.Run("bypass stream skips tikv ruv2", func(t *testing.T) {
+		t.Run("bypass stream skips tikv ruv2", func(t *testing.T) {
 		ruDetails := util.NewRUDetails()
 		ctx := context.WithValue(context.Background(), util.RUDetailsCtxKey, ruDetails)
 		resp := &CopStreamResponse{
@@ -380,4 +380,30 @@ func TestCopStreamResponseRecvBypass(t *testing.T) {
 		require.Equal(t, uint64(3), resp.Response.GetExecDetailsV2().GetRuV2().GetStorageProcessedKeysBatchGet())
 		require.Nil(t, ruDetails.DrainRUV2())
 	})
+}
+
+func TestAttachContextInlineAndRetrySafe(t *testing.T) {
+	req := NewRequest(CmdGet, &kvrpcpb.GetRequest{Key: []byte("k")})
+	require.True(t, AttachContext(req, kvrpcpb.Context{RegionId: 101}))
+	firstCtxPtr := req.Get().Context
+	require.Same(t, &req.attachedCtx, firstCtxPtr)
+	require.Equal(t, uint64(101), firstCtxPtr.RegionId)
+
+	// Retry must allocate a fresh Context copy without mutating the first attempt's Context.
+	require.True(t, AttachContext(req, kvrpcpb.Context{RegionId: 202}))
+	secondCtxPtr := req.Get().Context
+	require.NotSame(t, firstCtxPtr, secondCtxPtr)
+	require.Equal(t, uint64(101), firstCtxPtr.RegionId)
+	require.Equal(t, uint64(202), secondCtxPtr.RegionId)
+
+	r := NewRequest(CmdGet, &kvrpcpb.GetRequest{})
+	rpcCtx := kvrpcpb.Context{RegionId: 1, RequestOrigin: kvrpcpb.RequestOrigin_RequestOriginTiDB}
+	allocs := testing.AllocsPerRun(100, func() {
+		r.rev = 0
+		r.attachedCtxUsed = false
+		if !AttachContext(r, rpcCtx) {
+			t.Fatal("AttachContext returned false")
+		}
+	})
+	require.Zero(t, allocs)
 }

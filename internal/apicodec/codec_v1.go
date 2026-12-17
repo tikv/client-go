@@ -52,13 +52,16 @@ func (c *codecV1) getKeyspaceOneof() *kvrpcpb.Context_KeyspaceId {
 
 func (c *codecV1) EncodeRequest(req *tikvrpc.Request) (*tikvrpc.Request, error) {
 	r := c.reqPool.Get().(*tikvrpc.Request)
-	*r = *req
+	req.CopyIntoPooled(r)
 	setAPICtx(c, r)
 	return r, nil
 }
 
 func (c *codecV1) DecodeResponse(req *tikvrpc.Request, resp *tikvrpc.Response) (*tikvrpc.Response, error) {
-	defer c.reqPool.Put(req)
+	defer func() {
+		req.ClearPooled()
+		c.reqPool.Put(req)
+	}()
 	regionError, err := resp.GetRegionError()
 	// If GetRegionError returns error, it means the response does not contain region error to decode,
 	// therefore we skip decoding and return the response as is.
