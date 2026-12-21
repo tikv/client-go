@@ -334,6 +334,46 @@ func TestForwardMetadataByUnaryCall(t *testing.T) {
 	assert.Equal(t, atomic.LoadUint64(&checkCnt), uint64(4))
 }
 
+func TestBatchCoprocessorResponseLifetime(t *testing.T) {
+	defer config.UpdateGlobal(func(conf *config.Config) {
+		conf.TiKVClient.MaxBatchSize = 128
+		conf.TiKVClient.GrpcConnectionCount = 1
+		conf.TiKVClient.GrpcSharedBufferPool = true
+	})()
+	server, port := mockserver.StartMockTikvService()
+	require.Positive(t, port)
+	defer server.Stop()
+	handle := func(req *tikvpb.BatchCommandsRequest) (*tikvpb.BatchCommandsResponse, error) {
+		resp := &tikvpb.BatchCommandsResponse{RequestIds: req.GetRequestIds()}
+		for _, r := range req.GetRequests() {
+			resp.Responses = append(resp.Responses, &tikvpb.BatchCommandsResponse_Response{
+				Cmd: &tikvpb.BatchCommandsResponse_Response_Coprocessor{
+					Coprocessor: &coprocessor.Response{Data: r.GetCoprocessor().GetData()},
+				},
+			})
+		}
+		return resp, nil
+	}
+	server.OnBatchCommandsRequest.Store(&handle)
+	client := NewRPCClient()
+	defer client.Close()
+
+	// A retained SharedBytes response must survive subsequent reads on the stream.
+	var first []byte
+	for i := 0; i < 8; i++ {
+		payload := strings.Repeat(strconv.Itoa(i), 4096)
+		req := tikvrpc.NewRequest(tikvrpc.CmdCop, &coprocessor.Request{Data: []byte(payload)})
+		resp, err := client.SendRequest(context.Background(), server.Addr(), req, 5*time.Second)
+		require.NoError(t, err)
+		data := resp.Resp.(*coprocessor.Response).Data
+		require.Equal(t, payload, string(data))
+		if i == 0 {
+			first = data
+		}
+	}
+	require.Equal(t, strings.Repeat("0", 4096), string(first))
+}
+
 func TestForwardMetadataByBatchCommands(t *testing.T) {
 	server, port := mockserver.StartMockTikvService()
 	require.True(t, port > 0)
