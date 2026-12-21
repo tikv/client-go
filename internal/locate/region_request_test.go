@@ -2912,3 +2912,53 @@ func TestBackoffErrWithRPCContext(t *testing.T) {
 	err = newBackoffErrWithRPCContextAndAdvice("reason1", ctx, "advice1")
 	require.Equal(t, "reason1, ctx: "+ctx.ToBackoffReasonString()+", advice1", err.Error())
 }
+
+func (s *testRegionRequestToSingleStoreSuite) TestTxnProtocolCheckOptOut() {
+	useTxnProtocolVersionForLocate(s.T(), kvrpcpb.TxnProtocolVersion_TXN_VER_SUPPORT_SHARED_LOCK)
+	previous := tikvrpc.IsTxnProtocolCheckEnabled()
+	tikvrpc.SetTxnProtocolCheckEnabled(false)
+	s.T().Cleanup(func() { tikvrpc.SetTxnProtocolCheckEnabled(previous) })
+
+	region, err := s.cache.LocateRegionByID(s.bo, s.region)
+	s.Require().NoError(err)
+	control := wrapStoreCacheForTxnProtocolVersionRange(s.cache, 0, 1)
+	store := s.resolveStoreForTxnVersionTests()
+	s.publishStoreTxnProtocolVersionRange(store, 0, 0, false)
+	fetches := control.fetchCalls()
+	var versions []uint32
+	transport := &fnClient{fn: func(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+		versions = append(versions, req.GetTxnProtocolVersion())
+		if req.Type == tikvrpc.CmdPrewrite {
+			return &tikvrpc.Response{Resp: &kvrpcpb.PrewriteResponse{
+				RegionError: txnVersionTestStrictRejection(2, 0, 1),
+			}}, nil
+		}
+		return txnVersionTestSuccessResponse(req), nil
+	}}
+	sender := NewRegionRequestSender(s.cache, transport, oracle.NoopReadTSValidator{})
+
+	// A server range that cannot satisfy the payload must prevent a resend.
+	_, _, err = sender.SendReq(s.bo, txnVersionTestSharedPrewriteRequest(), region.Region, time.Second)
+	var incompatible *tikverr.ErrIncompatibleRequest
+	s.Require().ErrorAs(err, &incompatible)
+	s.Equal(errorpb.IncompatibleRequestReason_IncompatibleRequestReasonTxnProtocolVersionOutOfRange, incompatible.GetReason())
+	s.Equal([]uint32{2}, versions)
+
+	s.publishStoreTxnProtocolVersionRange(store, 0, 1, true)
+	req := tikvrpc.NewRequest(tikvrpc.CmdPessimisticLock, &kvrpcpb.PessimisticLockRequest{
+		Mutations: []*kvrpcpb.Mutation{{Op: kvrpcpb.Op_SharedPessimisticLock, Key: []byte("key")}},
+	})
+	loop := async.NewRunLoop()
+	done := false
+	sender.SendReqAsync(s.bo, req, region.Region, time.Second, async.NewCallback(loop, func(resp *tikvrpc.ResponseExt, err error) {
+		s.NoError(err)
+		s.NotNil(resp)
+		done = true
+	}))
+	for !done {
+		_, err := loop.Exec(context.Background())
+		s.Require().NoError(err)
+	}
+	s.Equal([]uint32{2, 2}, versions)
+	s.Equal(fetches, control.fetchCalls())
+}

@@ -117,6 +117,7 @@ var (
 	LockResolverCountWithAsyncResolveAsyncCommitRegionFallback prometheus.Counter
 
 	TxnProtocolRejectEventCounterWithLocalRejection  prometheus.Counter
+	TxnProtocolRejectEventCounterWithLocalBypass     prometheus.Counter
 	TxnProtocolRejectEventCounterWithServerRejection prometheus.Counter
 	TxnProtocolRejectEventCounterWithRecovered       prometheus.Counter
 
@@ -303,6 +304,7 @@ func initShortcuts() {
 	LockResolverCountWithAsyncResolveAsyncCommitRegionFallback = TiKVLockResolverCounter.WithLabelValues("async_resolve_async_commit_region_fallback")
 
 	TxnProtocolRejectEventCounterWithLocalRejection = TiKVTxnProtocolRejectEventCounter.WithLabelValues("local_rejection")
+	TxnProtocolRejectEventCounterWithLocalBypass = TiKVTxnProtocolRejectEventCounter.WithLabelValues("local_bypass")
 	TxnProtocolRejectEventCounterWithServerRejection = TiKVTxnProtocolRejectEventCounter.WithLabelValues("server_rejection")
 	TxnProtocolRejectEventCounterWithRecovered = TiKVTxnProtocolRejectEventCounter.WithLabelValues("recovered")
 

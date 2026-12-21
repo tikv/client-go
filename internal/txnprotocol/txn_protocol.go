@@ -113,12 +113,13 @@ type Selection struct {
 	Required       uint32
 	ProcessDefault uint32
 	Selected       uint32
+	Bypassed       bool
 }
 
 // NeedStoreReload reports whether only a stale Store maximum could explain the
 // local selection failure.
 func (s Selection) NeedStoreReload() bool {
-	if !s.Protected {
+	if !s.Protected || s.Bypassed {
 		return false
 	}
 	_, max := s.StoreRange.bounds()
@@ -166,8 +167,10 @@ func requiredTxnProtocolVersion(req *tikvrpc.Request) (required uint32, protecte
 
 // Prepare selects a declaration for one controlled physical attempt using an
 // immutable payload's requirement.
-// storeID is diagnostic only; StoreRange must belong to the execution Store.
-func Prepare(requirement Requirement, storeID uint64, storeRange StoreRange) (Selection, error) {
+// The range must belong to the execution Store. Set fromCache to true for
+// cached Store metadata, where the local check may be disabled. Pass false
+// for a range returned in a TiKV rejection so the resend always respects it.
+func Prepare(requirement Requirement, storeID uint64, storeRange StoreRange, fromCache bool) (Selection, error) {
 	selection := Selection{
 		Protected:      requirement.Protected,
 		Required:       requirement.Version,
@@ -185,6 +188,11 @@ func Prepare(requirement Requirement, storeID uint64, storeRange StoreRange) (Se
 	}
 	selection.Selected = selected
 	if selected >= min && selected >= selection.Required {
+		return selection, nil
+	}
+	if fromCache && storeID != 0 && selection.ProcessDefault >= selection.Required && !tikvrpc.IsTxnProtocolCheckEnabled() {
+		selection.Selected = selection.ProcessDefault
+		selection.Bypassed = true
 		return selection, nil
 	}
 	return selection, newLocalSelectionError(storeID, storeRange, selection.ProcessDefault, selection.Required, selected)

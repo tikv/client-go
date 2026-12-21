@@ -1026,7 +1026,10 @@ func (s *sendReqState) selectTxnProtocolVersion() (txnprotocol.Selection, error)
 	if store != nil {
 		storeID, storeRange = store.StoreID(), store.getTxnProtocolVersionRange()
 	}
-	selection, err := txnprotocol.Prepare(s.vars.txnRequirement, storeID, storeRange)
+	selection, err := txnprotocol.Prepare(s.vars.txnRequirement, storeID, storeRange, true)
+	if selection.Bypassed {
+		metrics.TxnProtocolRejectEventCounterWithLocalBypass.Inc()
+	}
 	if err == nil && selection.Protected {
 		s.vars.txnVersion, s.vars.txnVersionSelected = selection.Selected, true
 	}
@@ -2284,7 +2287,7 @@ func (s *sendReqState) onIncompatibleRequest(
 	if !s.vars.txnRequirementSet {
 		requirement = txnprotocol.RequestRequirement(req)
 	}
-	selection, selectionErr := txnprotocol.Prepare(requirement, store.StoreID(), responseRange)
+	selection, selectionErr := txnprotocol.Prepare(requirement, store.StoreID(), responseRange, false)
 	if selectionErr != nil || !selection.Protected {
 		return nil, originalErr
 	}

@@ -281,7 +281,7 @@ func initMetrics(namespace, subsystem string, constLabels prometheus.Labels) {
 		prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: subsystem, ConstLabels: constLabels,
 			Name: "txn_protocol_reject_event_total",
-			Help: "Transaction protocol rejection and recovery events.",
+			Help: "Transaction protocol rejection, local bypass and recovery events.",
 		}, []string{LblType})
 
 	TiKVTxnProtocolStoreReloadCounter = prometheus.NewCounterVec(

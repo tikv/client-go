@@ -365,7 +365,8 @@ func init() {
 
 // SetDefaultTxnProtocolVersion sets the process-wide ceiling for transaction
 // protocol declarations. Each protected physical RPC selects a version no higher
-// than this ceiling or its execution Store's advertised maximum.
+// than this ceiling. By default, the execution Store's advertised maximum
+// also limits the declaration (see SetTxnProtocolCheckEnabled).
 //
 // It accepts every version from TXN_VER_LEGACY up to the version this library
 // is compiled to handle, and rejects anything else without changing the current
@@ -392,6 +393,25 @@ func SetDefaultTxnProtocolVersion(version kvrpcpb.TxnProtocolVersion) error {
 // version ceiling used by the internal selector.
 func GetDefaultTxnProtocolVersion() kvrpcpb.TxnProtocolVersion {
 	return kvrpcpb.TxnProtocolVersion(defaultTxnProtocolVersion.Load())
+}
+
+var txnProtocolCheckDisabled atomic.Bool
+
+// SetTxnProtocolCheckEnabled controls process-wide enforcement of cached Store
+// protocol ranges. It defaults to enabled and can be changed at runtime.
+// Disable it only after verifying that every target Store supports the required
+// operations, especially when TiKV admission is disabled or unavailable.
+//
+// Normal negotiation still applies. If the cached range would prevent a send,
+// disabling the check allows the process ceiling to be sent without a PD reload.
+// Payload requirements and explicit TiKV rejections remain authoritative.
+func SetTxnProtocolCheckEnabled(enabled bool) {
+	txnProtocolCheckDisabled.Store(!enabled)
+}
+
+// IsTxnProtocolCheckEnabled reports whether cached Store ranges are enforced.
+func IsTxnProtocolCheckEnabled() bool {
+	return !txnProtocolCheckDisabled.Load()
 }
 
 const txnProtocolVersionLegacy = uint32(kvrpcpb.TxnProtocolVersion_TXN_VER_LEGACY)
