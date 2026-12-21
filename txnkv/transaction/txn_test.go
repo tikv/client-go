@@ -27,12 +27,14 @@ import (
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pkg/errors"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/config/retry"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/client"
 	"github.com/tikv/client-go/v2/internal/locate"
 	"github.com/tikv/client-go/v2/kv"
+	"github.com/tikv/client-go/v2/metrics"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/txnkv/txnsnapshot"
@@ -1230,38 +1232,54 @@ func TestPipelinedFlushChecksTransactionKillSignal(t *testing.T) {
 	}
 }
 
-// Exercise the wire decision after a lost response, a split and a savepoint.
-// A local AlreadyLocked hit does not send another request or change the proof.
+func rowVersionErrorCount(t *testing.T, reason string) float64 {
+	t.Helper()
+	var metric dto.Metric
+	require.NoError(t, metrics.TiKVTxnRowVersionErrorCounter.WithLabelValues(reason).Write(&metric))
+	return metric.GetCounter().GetValue()
+}
+
+type testRowKeyFilter struct{ KVFilter }
+
+func (testRowKeyFilter) IsRowKey(key []byte) bool { return key[0] == 'r' }
+
 func TestRowVersionRetry(t *testing.T) {
+	txn := newTestTxn(t, 120)
+	txn.SetKVFilter(testRowKeyFilter{})
 	r := new(RowVersions)
-	a, b := []byte("a"), []byte("b")
-	batch := []*kvrpcpb.Mutation{{Key: a}, {Key: b}}
-	r.sent(batch)
-	r.certify(a, 90)
+	txn.SetRowVersions(r)
+	a, b, c := []byte("ra"), []byte("rb"), []byte("rc")
+	batch := []*kvrpcpb.Mutation{{Key: []byte("index")}, {Key: a}, {Key: c}, {Key: b}}
+	base := txn.Mem()
+	r.recordLockAttempt(batch[:1])
+	require.Nil(t, r.locks)
+	require.Equal(t, base, txn.Mem())
+	r.recordLockAttempt(batch)
+	require.Len(t, r.locks, 3)
+	require.Equal(t, base+3*uint64(len(a)+lockEntryBytes), txn.Mem())
+
+	// Only a has a confirmed lock that matches the SQL input.
 	require.NoError(t, r.Observe(a, 90))
-	require.True(t, r.mutation(a, true).SkipIfLocked)
-	require.False(t, r.mutation(a, false).SkipIfLocked)
+	require.NoError(t, r.Observe(c, 90))
+	r.recordLockedVersion(a, 90)
+	r.recordLockedVersion(c, 110)
+	require.True(t, r.expectedRowVersion(a, true).SkipIfLocked)
+	require.False(t, r.expectedRowVersion(a, false).SkipIfLocked)
+	require.False(t, r.expectedRowVersion(c, true).SkipIfLocked)
 	r.FinishStatement(true, nil)
 	saved := r.Savepoint()
-	// Relocation resends only b. Its last response supplies the value at 90.
-	r.sent(batch[1:])
-	r.certify(b, 90)
-	require.NoError(t, r.Observe(b, 90))
-	require.False(t, r.mutation(b, true).SkipIfLocked)
-	require.True(t, r.mutation(a, true).SkipIfLocked)
-	r.Restore(saved)
-	require.Nil(t, r.mutation(b, true))
-	// Internal retries and SQL retries preserve ambiguity, even after rollback.
-	c := []byte("c")
-	r.sent([]*kvrpcpb.Mutation{{Key: c}})
-	r.sent([]*kvrpcpb.Mutation{{Key: c}})
-	r.certify(c, 90)
-	require.NoError(t, r.Observe(c, 90))
-	require.False(t, r.mutation(c, true).SkipIfLocked)
-	require.NoError(t, r.Observe(b, 0))
-	require.Equal(t, uint64(0), r.mutation(b, true).CommitTs)
-	require.False(t, r.mutation(b, true).SkipIfLocked)
-	require.Error(t, r.Observe(a, 110))
+	// Relocation resends b. Rolling back SQL inputs must not erase its RPC history.
+	for _, ts := range []uint64{90, 0} {
+		before := txn.Mem()
+		r.recordLockAttempt(batch[3:])
+		r.recordLockedVersion(b, ts)
+		require.Equal(t, before, txn.Mem())
+		require.NoError(t, r.Observe(b, ts))
+		require.Equal(t, &kvrpcpb.ExpectedRowVersion{CommitTs: ts}, r.expectedRowVersion(b, true))
+		require.True(t, r.expectedRowVersion(a, true).SkipIfLocked)
+		r.Restore(saved)
+		require.Nil(t, r.expectedRowVersion(b, true))
+	}
 }
 
 func TestRowVersionMemory(t *testing.T) {
@@ -1270,23 +1288,28 @@ func TestRowVersionMemory(t *testing.T) {
 	txn.SetMemoryFootprintChangeHook(func(mem uint64) { tracked = mem })
 	r := new(RowVersions)
 	txn.SetRowVersions(r)
-	key := []byte("a")
+	a, b := []byte("a"), []byte("b")
 	base := txn.Mem()
-	require.NoError(t, r.Observe(key, 90))
+	require.NoError(t, r.Observe(a, 90))
 	one := txn.Mem()
 	require.Greater(t, one, base)
 	require.Equal(t, one, tracked)
-	require.NoError(t, r.Observe(key, 90))
-	require.Equal(t, one, txn.Mem())
 	r.FinishStatement(true, nil)
 	saved := r.Savepoint()
-	require.NoError(t, r.Observe([]byte("b"), 0))
+	before := rowVersionErrorCount(t, "local_mismatch")
+	require.NoError(t, r.Observe(a, 90))
+	require.Equal(t, one, txn.Mem())
+	require.Equal(t, before, rowVersionErrorCount(t, "local_mismatch"))
+	require.Error(t, r.Observe(a, 110))
+	require.Equal(t, before+1, rowVersionErrorCount(t, "local_mismatch"))
+
+	require.NoError(t, r.Observe(b, 0))
 	r.FinishStatement(false, nil)
 	require.Equal(t, one, tracked)
-	require.NoError(t, r.Observe([]byte("b"), 0))
+	require.NoError(t, r.Observe(b, 0))
 	r.FinishStatement(true, func([]byte) bool { return false })
 	require.Equal(t, one, tracked)
-	require.NoError(t, r.Observe([]byte("b"), 0))
+	require.NoError(t, r.Observe(b, 0))
 	r.FinishStatement(true, nil)
 	require.Greater(t, tracked, one)
 	r.Restore(saved)
@@ -1311,13 +1334,12 @@ func TestPipelinedRowVersions(t *testing.T) {
 	require.NoError(t, r.Observe(a, 90))
 	require.NoError(t, r.Observe(b, 0))
 	require.NoError(t, buf.Set(a, []byte("first")))
-	requests := make(chan *kvrpcpb.FlushRequest, 4)
-	resume := make(chan struct{})
-	var attempts atomic.Int32
+	firstSent, resume := make(chan struct{}), make(chan struct{})
+	var requests []*kvrpcpb.FlushRequest
 	txn.store.client.onSend = func(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
-		f := req.Req.(*kvrpcpb.FlushRequest)
-		requests <- f
-		if attempts.Add(1) == 1 {
+		requests = append(requests, req.Req.(*kvrpcpb.FlushRequest))
+		if len(requests) == 1 {
+			close(firstSent)
 			<-resume
 			return &tikvrpc.Response{Resp: &kvrpcpb.FlushResponse{
 				RegionError: &errorpb.Error{EpochNotMatch: &errorpb.EpochNotMatch{}},
@@ -1331,9 +1353,8 @@ func TestPipelinedRowVersions(t *testing.T) {
 		require.True(t, ok)
 	}
 	flush()
-	var first *kvrpcpb.FlushRequest
 	select {
-	case first = <-requests:
+	case <-firstSent:
 	case <-time.After(5 * time.Second):
 		t.Fatal("first flush was not sent")
 	}
@@ -1344,24 +1365,56 @@ func TestPipelinedRowVersions(t *testing.T) {
 	require.NoError(t, buf.Set(b, []byte("insert")))
 	close(resume)
 	require.NoError(t, buf.FlushWait())
-	require.Equal(t, &kvrpcpb.ExpectedRowVersion{CommitTs: 90}, first.Mutations[0].ExpectedRowVersion)
-	require.Len(t, requests, 1)
-	retried := <-requests
-	require.Equal(t, first.Generation, retried.Generation)
-	require.Equal(t, uint64(90), retried.Mutations[0].ExpectedRowVersion.CommitTs)
+	require.Len(t, requests, 2)
+	require.Equal(t, requests[0].Generation, requests[1].Generation)
+	for _, req := range requests {
+		require.Equal(t, &kvrpcpb.ExpectedRowVersion{CommitTs: 90}, req.Mutations[0].ExpectedRowVersion)
+	}
 	require.Greater(t, txn.Mem(), buf.Mem())
 	require.Equal(t, txn.Mem(), tracked)
 	r.FinishStatement(true, nil)
 	flush()
 	require.NoError(t, buf.FlushWait())
-	require.Len(t, requests, 1)
-	second := <-requests
+	require.Len(t, requests, 3)
+	second := requests[2]
 	require.Len(t, second.Mutations, 2)
 	require.Equal(t, &kvrpcpb.ExpectedRowVersion{CommitTs: 110}, second.Mutations[0].ExpectedRowVersion)
 	require.Equal(t, &kvrpcpb.ExpectedRowVersion{}, second.Mutations[1].ExpectedRowVersion)
 	require.Empty(t, r.Savepoint())
 	require.Zero(t, txn.Mem())
 	require.Zero(t, tracked)
+}
+
+func TestMissingLockVersion(t *testing.T) {
+	txn := newTestTxn(t, 120)
+	txn.SetRowVersions(new(RowVersions))
+	c := &twoPhaseCommitter{txn: txn.KVTxn}
+	mutations := []*kvrpcpb.Mutation{{Key: []byte("k")}}
+	action := actionPessimisticLock{LockCtx: kv.NewLockCtx(120, kv.LockNoWait, time.Now())}
+	action.InitReturnValues(1)
+	before := rowVersionErrorCount(t, "missing_lock_version")
+	batch := &batchMutations{}
+	normal := &kvrpcpb.PessimisticLockResponse{Values: [][]byte{[]byte("v")}, NotFounds: []bool{false}}
+	resp := &tikvrpc.Response{Resp: normal}
+	for _, versions := range [][]uint64{nil, {0}} {
+		normal.ValueCommitTs = versions
+		_, err := action.handlePessimisticLockResponseNormalMode(c, nil, batch, mutations, resp, nil)
+		require.ErrorContains(t, err, "missing row version")
+	}
+	// Zero is a valid version when the key was absent.
+	normal.NotFounds[0], normal.Values[0] = true, nil
+	_, err := action.handlePessimisticLockResponseNormalMode(c, nil, batch, mutations, resp, nil)
+	require.NoError(t, err)
+	require.Equal(t, before+2, rowVersionErrorCount(t, "missing_lock_version"))
+
+	// Force Lock returns a value on conflict even without ReturnValues.
+	action.ReturnValues = false
+	resp.Resp = &kvrpcpb.PessimisticLockResponse{Results: []*kvrpcpb.PessimisticLockKeyResult{{
+		Type: kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict, Existence: true, Value: []byte("v"),
+	}}}
+	_, err = action.handlePessimisticLockResponseForceLockMode(c, nil, batch, mutations, resp, nil)
+	require.ErrorContains(t, err, "missing row version")
+	require.Equal(t, before+3, rowVersionErrorCount(t, "missing_lock_version"))
 }
 
 func TestLockValueCommitTSOptIn(t *testing.T) {

@@ -657,96 +657,12 @@ func (txn *KVTxn) InitPipelinedMemDB() error {
 		}
 		// TODO: set backoffer from upper context.
 		bo := retry.NewBackofferWithVars(flushCtx, 20000, &vars)
-		mutations := newMemBufferMutations(memdb.Len(), memdb)
 		if memdb.Len() == 0 {
 			return nil
 		}
-		// update bounds
-		{
-			var it unionstore.Iterator
-			// lower bound
-			it = memdb.IterWithFlags(nil, nil)
-			if !it.Valid() {
-				return errors.New("invalid iterator")
-			}
-			startKey := it.Key()
-			if len(txn.committer.pipelinedCommitInfo.pipelinedStart) == 0 || bytes.Compare(txn.committer.pipelinedCommitInfo.pipelinedStart, startKey) > 0 {
-				txn.committer.pipelinedCommitInfo.pipelinedStart = make([]byte, len(startKey))
-				copy(txn.committer.pipelinedCommitInfo.pipelinedStart, startKey)
-			}
-			it.Close()
-			// upper bound
-			it = memdb.IterReverseWithFlags(nil)
-			if !it.Valid() {
-				return errors.New("invalid iterator")
-			}
-			endKey := it.Key()
-			if len(txn.committer.pipelinedCommitInfo.pipelinedEnd) == 0 || bytes.Compare(txn.committer.pipelinedCommitInfo.pipelinedEnd, endKey) < 0 {
-				txn.committer.pipelinedCommitInfo.pipelinedEnd = make([]byte, len(endKey))
-				copy(txn.committer.pipelinedCommitInfo.pipelinedEnd, endKey)
-			}
-			it.Close()
-		}
-		// TODO: reuse initKeysAndMutations
-		for it := memdb.IterWithFlags(nil, nil); it.Valid(); err = it.Next() {
-			if err != nil {
-				return err
-			}
-			flags := it.Flags()
-			var value []byte
-			var op kvrpcpb.Op
-
-			if flags.HasLockedInShareMode() {
-				return errors.New("shared lock is not supported in pipelined transaction")
-			}
-			if !it.HasValue() {
-				if !flags.HasLocked() {
-					continue
-				}
-				op = kvrpcpb.Op_Lock
-			} else {
-				value = it.Value()
-				if len(value) > 0 {
-					op = kvrpcpb.Op_Put
-					if flags.HasPresumeKeyNotExists() {
-						op = kvrpcpb.Op_Insert
-					}
-				} else {
-					if flags.HasPresumeKeyNotExists() {
-						// delete-your-writes keys in optimistic txn need check not exists in prewrite-phase
-						// due to `Op_CheckNotExists` doesn't prewrite lock, so mark those keys should not be used in commit-phase.
-						op = kvrpcpb.Op_CheckNotExists
-					} else {
-						if flags.HasNewlyInserted() {
-							// The delete-your-write keys in pessimistic transactions, only lock needed keys and skip
-							// other deletes for example the secondary index delete.
-							// Here if `tidb_constraint_check_in_place` is enabled and the transaction is in optimistic mode,
-							// the logic is same as the pessimistic mode.
-							if flags.HasLocked() {
-								op = kvrpcpb.Op_Lock
-							} else {
-								continue
-							}
-						} else {
-							op = kvrpcpb.Op_Del
-						}
-					}
-				}
-			}
-
-			if len(txn.committer.primaryKey) == 0 && op != kvrpcpb.Op_CheckNotExists {
-				pk := it.Key()
-				txn.committer.primaryKey = make([]byte, len(pk))
-				// copy the primary key to avoid reference to the memory arena.
-				copy(txn.committer.primaryKey, pk)
-				txn.committer.pipelinedCommitInfo.primaryOp = op
-			}
-
-			mustExist, mustNotExist := flags.HasAssertExist(), flags.HasAssertNotExist()
-			if txn.assertionLevel == kvrpcpb.AssertionLevel_Off {
-				mustExist, mustNotExist = false, false
-			}
-			mutations.Push(op, false, mustExist, mustNotExist, flags.HasNeedConstraintCheckInPrewrite(), it.Handle())
+		mutations, err := txn.buildPipelinedMutations(memdb)
+		if err != nil {
+			return err
 		}
 		txn.throttlePipelinedTxn()
 		flushStart := time.Now()
@@ -765,6 +681,73 @@ func (txn *KVTxn) InitPipelinedMemDB() error {
 	txn.committer.resourceGroupName = txn.resourceGroupName
 	txn.us = unionstore.NewUnionStore(pipelinedMemDB, txn.snapshot)
 	return nil
+}
+
+// buildPipelinedMutations also tracks the range to resolve after commit
+// or rollback. The first and last keys include entries skipped below.
+func (txn *KVTxn) buildPipelinedMutations(memdb *unionstore.MemDB) (_ *memBufferMutations, err error) {
+	mutations := newMemBufferMutations(memdb.Len(), memdb)
+	it := memdb.IterWithFlags(nil, nil)
+	defer it.Close()
+	if !it.Valid() {
+		return nil, errors.New("invalid iterator")
+	}
+	info := &txn.committer.pipelinedCommitInfo
+	if len(info.pipelinedStart) == 0 || bytes.Compare(it.Key(), info.pipelinedStart) < 0 {
+		info.pipelinedStart = bytes.Clone(it.Key())
+	}
+	var last []byte
+	for ; it.Valid(); err = it.Next() {
+		if err != nil {
+			return nil, err
+		}
+		last = it.Key()
+		flags := it.Flags()
+		if flags.HasLockedInShareMode() {
+			return nil, errors.New("shared lock is not supported in pipelined transaction")
+		}
+		hasValue := it.HasValue()
+		if !hasValue && !flags.HasLocked() {
+			continue
+		}
+
+		var op kvrpcpb.Op
+		switch {
+		case !hasValue:
+			op = kvrpcpb.Op_Lock
+		case len(it.Value()) != 0:
+			op = kvrpcpb.Op_Put
+			if flags.HasPresumeKeyNotExists() {
+				op = kvrpcpb.Op_Insert
+			}
+		case flags.HasPresumeKeyNotExists():
+			// An optimistic insert followed by a delete still checks absence.
+			op = kvrpcpb.Op_CheckNotExists
+		case flags.HasNewlyInserted():
+			// Only a previously acquired lock needs to survive this delete.
+			if !flags.HasLocked() {
+				continue
+			}
+			op = kvrpcpb.Op_Lock
+		default:
+			op = kvrpcpb.Op_Del
+		}
+
+		if len(txn.committer.primaryKey) == 0 && op != kvrpcpb.Op_CheckNotExists {
+			txn.committer.primaryKey = bytes.Clone(it.Key())
+			info.primaryOp = op
+		}
+
+		mustExist, mustNotExist := flags.HasAssertExist(), flags.HasAssertNotExist()
+		if txn.assertionLevel == kvrpcpb.AssertionLevel_Off {
+			mustExist, mustNotExist = false, false
+		}
+		mutations.Push(op, false, mustExist, mustNotExist, flags.HasNeedConstraintCheckInPrewrite(), it.Handle())
+	}
+	if bytes.Compare(last, info.pipelinedEnd) > 0 {
+		info.pipelinedEnd = bytes.Clone(last)
+	}
+	return mutations, err
 }
 
 func (txn *KVTxn) throttlePipelinedTxn() {

@@ -156,12 +156,13 @@ func (action actionPessimisticLock) handleSingleBatch(
 		}
 		c.txn.GetMemBuffer().RLock()
 		for i := 0; i < committerMutations.Len(); i++ {
+			key := committerMutations.GetKey(i)
 			mut := &kvrpcpb.Mutation{
 				Op:                 op,
-				Key:                committerMutations.GetKey(i),
-				ExpectedRowVersion: c.txn.rowVersions.mutation(committerMutations.GetKey(i), false),
+				Key:                key,
+				ExpectedRowVersion: c.txn.rowVersions.expectedRowVersion(key, false),
 			}
-			if c.txn.us.HasPresumeKeyNotExists(committerMutations.GetKey(i)) {
+			if c.txn.us.HasPresumeKeyNotExists(key) {
 				mut.Assertion = kvrpcpb.Assertion_NotExist
 			}
 			mutations[i] = mut
@@ -235,10 +236,12 @@ func (action actionPessimisticLock) handleSingleBatch(
 		}
 		sender := locate.NewRegionRequestSender(c.store.GetRegionCache(), c.store.GetTiKVClient(), c.store.GetOracle())
 		startTime := time.Now()
-		c.txn.rowVersions.sent(mutations)
+		c.txn.rowVersions.recordLockAttempt(mutations)
 		resp, retries, err := sender.SendReq(bo, req, batch.region, client.ReadTimeoutShort)
 		if retries > 0 {
-			c.txn.rowVersions.sent(mutations)
+			// SendReq retried internally. Mark the batch ambiguous before
+			// processing its final response.
+			c.txn.rowVersions.recordLockAttempt(mutations)
 		}
 		diagCtx.reqDuration = time.Since(startTime)
 		diagCtx.sender = sender
@@ -341,6 +344,30 @@ func (action actionPessimisticLock) handleKeyErrorForResolve(
 	return locks, false, nil
 }
 
+func missingLockVersion() error {
+	metrics.RowVersionMissingLockVersion.Inc()
+	return errors.New("pessimistic lock response missing row version")
+}
+
+// storeLockResult runs under ValuesLock when collecting responses. Force
+// Lock can return a conflicting value even without ReturnValues.
+func (action actionPessimisticLock) storeLockResult(versions *RowVersions, m *kvrpcpb.Mutation, v kv.ReturnedValue, returned, collect bool) error {
+	if versions != nil && (!action.LockOnlyIfExists || v.Exists) {
+		if returned {
+			if v.Exists && v.ValueCommitTS == 0 {
+				return missingLockVersion()
+			}
+			versions.recordLockedVersion(m.Key, v.ValueCommitTS)
+		} else if m.ExpectedRowVersion != nil {
+			versions.recordLockedVersion(m.Key, m.ExpectedRowVersion.CommitTs)
+		}
+	}
+	if collect {
+		action.Values[string(m.Key)] = v
+	}
+	return nil
+}
+
 func (action actionPessimisticLock) handlePessimisticLockResponseNormalMode(
 	c *twoPhaseCommitter, bo *retry.Backoffer, batch *batchMutations, mutationsPb []*kvrpcpb.Mutation,
 	resp *tikvrpc.Response, diagCtx *diagnosticContext,
@@ -378,47 +405,32 @@ func (action actionPessimisticLock) handlePessimisticLockResponseNormalMode(
 			c.run(c, action.LockCtx, false)
 		}
 
-		// Handle the case that the TiKV's version is too old and doesn't support `CheckExistence`.
-		// If `CheckExistence` is set, `ReturnValues` is not set and `CheckExistence` is not supported, skip
-		// retrieving value totally (indicated by `skipRetrievingValue`) to avoid panicking.
-		skipRetrievingValue := !action.ReturnValues && action.CheckExistence && len(lockResp.NotFounds) == 0
-
-		if action.ReturnValues && c.txn.rowVersions != nil && len(lockResp.ValueCommitTs) != len(mutationsPb) {
-			return true, errors.New("pessimistic lock response missing row versions")
+		versions := c.txn.rowVersions
+		if action.ReturnValues && versions != nil && len(lockResp.ValueCommitTs) != len(mutationsPb) {
+			return true, missingLockVersion()
 		}
-		if (action.ReturnValues || action.CheckExistence) && !skipRetrievingValue {
+		// Older stores can omit NotFounds for an existence-only request.
+		collect := action.ReturnValues || (action.CheckExistence && len(lockResp.NotFounds) > 0)
+		if !collect && versions == nil {
+			return true, nil
+		}
+		if collect {
 			action.ValuesLock.Lock()
-			for i, mutation := range mutationsPb {
-				var value []byte
+			defer action.ValuesLock.Unlock()
+		}
+		for i, m := range mutationsPb {
+			var v kv.ReturnedValue
+			if collect {
+				v.Exists = !lockResp.NotFounds[i]
 				if action.ReturnValues {
-					value = lockResp.Values[i]
-				}
-				var version uint64
-				if len(lockResp.ValueCommitTs) > i {
-					version = lockResp.ValueCommitTs[i]
-				}
-				var exists = !lockResp.NotFounds[i]
-				action.Values[string(mutation.Key)] = kv.ReturnedValue{
-					Value:         value,
-					ValueCommitTS: version,
-					Exists:        exists,
+					v.Value = lockResp.Values[i]
+					if versions != nil {
+						v.ValueCommitTS = lockResp.ValueCommitTs[i]
+					}
 				}
 			}
-			action.ValuesLock.Unlock()
-		}
-		if c.txn.rowVersions != nil {
-			for i, m := range mutationsPb {
-				if action.LockOnlyIfExists && len(lockResp.NotFounds) > 0 && lockResp.NotFounds[i] {
-					continue
-				}
-				if action.ReturnValues {
-					if !lockResp.NotFounds[i] && lockResp.ValueCommitTs[i] == 0 {
-						return true, errors.New("pessimistic lock response missing row version")
-					}
-					c.txn.rowVersions.certify(m.Key, lockResp.ValueCommitTs[i])
-				} else if m.ExpectedRowVersion != nil {
-					c.txn.rowVersions.certify(m.Key, m.ExpectedRowVersion.CommitTs)
-				}
+			if err := action.storeLockResult(versions, m, v, action.ReturnValues, collect); err != nil {
+				return true, err
 			}
 		}
 		return true, nil
@@ -508,73 +520,42 @@ func (action actionPessimisticLock) handlePessimisticLockResponseForceLockMode(
 	if len(mutationsPb) > 1 || len(lockResp.Results) > 1 {
 		panic("unreachable")
 	}
-	if batch.isPrimary &&
-		len(lockResp.Results) > 0 &&
-		lockResp.Results[0].Type != kvrpcpb.PessimisticLockKeyResultType_LockResultFailed {
-		// After locking the primary key, we should protect the primary lock from expiring.
-		c.run(c, action.LockCtx, false)
-	}
-
 	if len(lockResp.Results) > 0 {
 		res := lockResp.Results[0]
-		if res.Type != kvrpcpb.PessimisticLockKeyResultType_LockResultFailed && (!action.LockOnlyIfExists || res.Existence) {
-			m := mutationsPb[0]
-			if action.ReturnValues || res.Type == kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict {
-				if c.txn.rowVersions != nil && res.Existence && res.ValueCommitTs == 0 {
-					return true, errors.New("pessimistic lock response missing row version")
-				}
-				c.txn.rowVersions.certify(m.Key, res.ValueCommitTs)
-			} else if m.ExpectedRowVersion != nil {
-				c.txn.rowVersions.certify(m.Key, m.ExpectedRowVersion.CommitTs)
-			}
+		success := res.Type != kvrpcpb.PessimisticLockKeyResultType_LockResultFailed
+		if batch.isPrimary && success {
+			// Protect the primary lock from expiring.
+			c.run(c, action.LockCtx, false)
 		}
 		switch res.Type {
-		case kvrpcpb.PessimisticLockKeyResultType_LockResultNormal:
-			if action.ReturnValues {
-				action.ValuesLock.Lock()
-				action.Values[string(mutationsPb[0].Key)] = kv.ReturnedValue{
-					Value:         res.Value,
-					ValueCommitTS: res.ValueCommitTs,
-					Exists:        res.Existence,
-				}
-				action.ValuesLock.Unlock()
-			} else if action.CheckExistence {
-				action.ValuesLock.Lock()
-				action.Values[string(mutationsPb[0].Key)] = kv.ReturnedValue{
-					Exists: res.Existence,
-				}
-				action.ValuesLock.Unlock()
+		case kvrpcpb.PessimisticLockKeyResultType_LockResultNormal, kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict:
+			conflict := res.Type == kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict
+			returned := action.ReturnValues || conflict
+			v := kv.ReturnedValue{Exists: res.Existence}
+			if returned {
+				v.Value, v.ValueCommitTS = res.Value, res.ValueCommitTs
 			}
-		case kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict:
 			action.ValuesLock.Lock()
-			if action.Values == nil {
-				action.Values = make(map[string]kv.ReturnedValue, 1)
+			if conflict {
+				if action.Values == nil {
+					action.Values = make(map[string]kv.ReturnedValue, 1)
+				}
+				v.LockedWithConflictTS = res.LockedWithConflictTs
+				action.MaxLockedWithConflictTS = max(action.MaxLockedWithConflictTS, res.LockedWithConflictTs)
 			}
-			action.Values[string(mutationsPb[0].Key)] = kv.ReturnedValue{
-				Value:                res.Value,
-				ValueCommitTS:        res.ValueCommitTs,
-				Exists:               res.Existence,
-				LockedWithConflictTS: res.LockedWithConflictTs,
-			}
-			if res.LockedWithConflictTs > action.MaxLockedWithConflictTS {
-				action.MaxLockedWithConflictTS = res.LockedWithConflictTs
-			}
+			err = action.storeLockResult(c.txn.rowVersions, mutationsPb[0], v, returned, returned || action.CheckExistence)
 			action.ValuesLock.Unlock()
+			if err != nil {
+				return true, err
+			}
 		case kvrpcpb.PessimisticLockKeyResultType_LockResultFailed:
 			isMutationFailed = true
 		default:
 			panic("unreachable")
 		}
-	}
-
-	if len(lockResp.Results) > 0 && !isMutationFailed {
-		if action.Stats != nil {
-			action.Stats.MergeReqDetails(
-				diagCtx.reqDuration,
-				batch.region.GetID(),
-				diagCtx.sender.GetStoreAddr(),
-				lockResp.ExecDetailsV2,
-			)
+		if !isMutationFailed && action.Stats != nil {
+			action.Stats.MergeReqDetails(diagCtx.reqDuration, batch.region.GetID(),
+				diagCtx.sender.GetStoreAddr(), lockResp.ExecDetailsV2)
 		}
 	}
 

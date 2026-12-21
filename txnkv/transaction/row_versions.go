@@ -15,12 +15,14 @@
 package transaction
 
 import (
+	"context"
 	"maps"
 	"sync"
 
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/unionstore"
+	"github.com/tikv/client-go/v2/metrics"
 )
 
 // RowVersions binds mutations to the committed table rows consumed by SQL.
@@ -31,6 +33,7 @@ type RowVersions struct {
 	committed, statement versionMap
 	// Only the immutable batch is visible to Flush RPCs and their retries.
 	flushing  versionMap
+	rowKeys   rowKeyFilter
 	locks     map[string]rowLockAttempt
 	lockBytes uint64
 	onChange  func()
@@ -81,10 +84,22 @@ func (r *RowVersions) unlockAndNotify() {
 	}
 }
 
+// A KVFilter can identify keys that participate in row version checks.
+type rowKeyFilter interface {
+	IsRowKey(key []byte) bool
+}
+
+type rowLockState uint8
+
+const (
+	lockSent rowLockState = iota
+	lockVersionKnown
+	lockAmbiguous
+)
+
 type rowLockAttempt struct {
-	ambiguous bool
-	certified bool
-	commitTS  uint64
+	state    rowLockState
+	commitTS uint64
 }
 
 func (r *RowVersions) lookup(key []byte) (uint64, bool) {
@@ -101,6 +116,7 @@ func (r *RowVersions) Observe(key []byte, ts uint64) error {
 	if prev, ok := r.lookup(key); ok {
 		r.mu.Unlock()
 		if prev != ts {
+			metrics.RowVersionLocalMismatch.Inc()
 			return tikverr.NewErrWriteConflictWithArgs(r.startTS, 0, ts, key, kvrpcpb.WriteConflict_ExpectedCommitTsMismatch)
 		}
 		return nil
@@ -110,6 +126,9 @@ func (r *RowVersions) Observe(key []byte, ts uint64) error {
 	return nil
 }
 
+// FinishStatement discards a failed statement's inputs. On success, a non-nil
+// participates filter keeps only rows written or locked by the transaction.
+// Pipelined DML moves inputs to their flush batch separately.
 func (r *RowVersions) FinishStatement(commit bool, participates func([]byte) bool) {
 	r.mu.Lock()
 	if len(r.statement.entries) == 0 {
@@ -135,12 +154,15 @@ func (r *RowVersions) FinishStatement(commit bool, participates func([]byte) boo
 	r.statement = versionMap{}
 }
 
+// Savepoint snapshots the inputs retained by completed statements.
 func (r *RowVersions) Savepoint() map[string]uint64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return maps.Clone(r.committed.entries)
 }
 
+// Restore rolls back SQL inputs but preserves the history of lock RPCs that
+// may already have reached TiKV.
 func (r *RowVersions) Restore(saved map[string]uint64) {
 	r.mu.Lock()
 	defer r.unlockAndNotify()
@@ -151,40 +173,31 @@ func (r *RowVersions) Restore(saved map[string]uint64) {
 	r.statement = versionMap{}
 }
 
-// switchFlushBuffer runs before the next flush goroutine starts, after all
-// RPCs for the previous generation have finished. SQL may have read keys
-// ahead of their writes, so move only inputs present in this buffer.
+// switchFlushBuffer runs between generations. Only move observed rows
+// written or locked in this buffer. SQL can read ahead into the next batch.
 func (r *RowVersions) switchFlushBuffer(db *unionstore.MemDB) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.flushing = versionMap{}
-	if db == nil || r.statement.bytes+r.committed.bytes == 0 {
+	if db == nil {
 		return
 	}
-	it := db.IterWithFlags(nil, nil)
-	defer it.Close()
-	for ; it.Valid(); _ = it.Next() {
-		if !it.HasValue() && !it.Flags().HasLocked() {
-			continue
-		}
-		key := it.Key()
-		src := &r.statement
-		ts, ok := src.entries[string(key)]
-		if !ok {
-			src = &r.committed
-			ts, ok = src.entries[string(key)]
-		}
-		if ok {
-			k := string(key)
-			r.flushing.add(k, ts)
-			src.remove(k)
+	for _, src := range []*versionMap{&r.statement, &r.committed} {
+		for key, ts := range src.entries {
+			if _, err := db.GetLocal(context.Background(), []byte(key)); err != nil {
+				flags, _ := db.GetFlags([]byte(key))
+				if !flags.HasLocked() {
+					continue
+				}
+			}
+			r.flushing.add(key, ts)
+			src.remove(key)
 		}
 	}
 }
 
-// The flush worker owns this immutable map until it signals completion.
-// The foreground can observe a new input for the same key in the meantime.
-func (r *RowVersions) flushVersion(key []byte) *kvrpcpb.ExpectedRowVersion {
+// Retries read the same immutable batch, even if SQL reuses the key.
+func (r *RowVersions) expectedFlushRowVersion(key []byte) *kvrpcpb.ExpectedRowVersion {
 	if r == nil {
 		return nil
 	}
@@ -194,7 +207,9 @@ func (r *RowVersions) flushVersion(key []byte) *kvrpcpb.ExpectedRowVersion {
 	return nil
 }
 
-func (r *RowVersions) mutation(key []byte, allowSkip bool) *kvrpcpb.ExpectedRowVersion {
+// expectedRowVersion preserves the SQL input even when a later lock returned
+// a different version. Only a pessimistic prewrite can reuse a lock result.
+func (r *RowVersions) expectedRowVersion(key []byte, allowSkip bool) *kvrpcpb.ExpectedRowVersion {
 	if r == nil {
 		return nil
 	}
@@ -205,45 +220,54 @@ func (r *RowVersions) mutation(key []byte, allowSkip bool) *kvrpcpb.ExpectedRowV
 		return nil
 	}
 	lock := r.locks[string(key)]
-	return &kvrpcpb.ExpectedRowVersion{CommitTs: ts, SkipIfLocked: allowSkip && lock.certified && !lock.ambiguous && lock.commitTS == ts}
+	return &kvrpcpb.ExpectedRowVersion{
+		CommitTs:     ts,
+		SkipIfLocked: allowSkip && lock.state == lockVersionKnown && lock.commitTS == ts,
+	}
 }
 
-// Record every send before its response can cause a retry, including a split
-// that re-enters the batch sender. An internal RPC retry also taints this batch.
-func (r *RowVersions) sent(muts []*kvrpcpb.Mutation) {
+// recordLockAttempt marks a key ambiguous on its second send. A response
+// can be lost after TiKV acquires the lock, so a retry may describe a
+// different acquisition than the lock found at prewrite.
+func (r *RowVersions) recordLockAttempt(muts []*kvrpcpb.Mutation) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.locks == nil {
-		r.locks = make(map[string]rowLockAttempt)
-	}
 	for _, m := range muts {
-		_, seen := r.locks[string(m.Key)]
-		if !seen {
-			r.lockBytes += uint64(len(m.Key) + lockEntryBytes)
+		if r.rowKeys != nil && !r.rowKeys.IsRowKey(m.Key) {
+			continue
 		}
-		r.locks[string(m.Key)] = rowLockAttempt{ambiguous: seen}
+		if r.locks == nil {
+			r.locks = make(map[string]rowLockAttempt)
+		}
+		if _, seen := r.locks[string(m.Key)]; seen {
+			r.locks[string(m.Key)] = rowLockAttempt{state: lockAmbiguous}
+			continue
+		}
+		r.lockBytes += uint64(len(m.Key) + lockEntryBytes)
+		r.locks[string(m.Key)] = rowLockAttempt{state: lockSent}
 	}
 }
 
-func (r *RowVersions) certify(key []byte, ts uint64) {
-	if r == nil {
-		return
-	}
+// recordLockedVersion records the version returned with a value, or the
+// expected version checked by a successful lock-only request. The latter
+// requires every TiKV to support row version checks before enabling them.
+func (r *RowVersions) recordLockedVersion(key []byte, ts uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if lock, ok := r.locks[string(key)]; ok && !lock.ambiguous {
-		lock.certified = true
-		lock.commitTS = ts
-		r.locks[string(key)] = lock
+	if lock, ok := r.locks[string(key)]; ok && lock.state == lockSent {
+		r.locks[string(key)] = rowLockAttempt{state: lockVersionKnown, commitTS: ts}
 	}
 }
 
 // SetRowVersions enables version validation for this transaction.
 func (txn *KVTxn) SetRowVersions(r *RowVersions) {
 	r.startTS = txn.startTS
+	// Only the caller knows the key format. Without a classifier, retain
+	// all attempts, including locking reads with no expected version yet.
+	r.rowKeys, _ = txn.kvFilter.(rowKeyFilter)
 	txn.rowVersions = r
 	r.onChange = txn.notifyMemoryChange
 	if txn.memHook != nil {

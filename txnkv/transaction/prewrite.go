@@ -94,14 +94,16 @@ func (c *twoPhaseCommitter) buildPrewriteRequest(batch batchMutations, txnSize u
 		if m.IsAssertNotExist(i) {
 			assertion = kvrpcpb.Assertion_NotExist
 		}
+		key := m.GetKey(i)
+		locked := m.IsPessimisticLock(i)
 		mutations[i] = &kvrpcpb.Mutation{
 			Op:                 m.GetOp(i),
-			Key:                m.GetKey(i),
+			Key:                key,
 			Value:              m.GetValue(i),
 			Assertion:          assertion,
-			ExpectedRowVersion: c.txn.rowVersions.mutation(m.GetKey(i), m.IsPessimisticLock(i)),
+			ExpectedRowVersion: c.txn.rowVersions.expectedRowVersion(key, locked),
 		}
-		if m.IsPessimisticLock(i) {
+		if locked {
 			pessimisticActions[i] = kvrpcpb.PrewriteRequest_DO_PESSIMISTIC_CHECK
 		} else if m.NeedConstraintCheckInPrewrite(i) {
 			pessimisticActions[i] = kvrpcpb.PrewriteRequest_DO_CONSTRAINT_CHECK
