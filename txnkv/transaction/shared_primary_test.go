@@ -402,10 +402,9 @@ func TestLockKeysFuncEarlyErrors(t *testing.T) {
 	expired.MaxExecutionDeadline = time.Now().Add(-time.Second)
 	require.ErrorContains(t, m.txn.LockKeysFunc(ctx, expired, cb, key), "query interrupted")
 	require.Equal(t, 2, called)
-	require.Zero(t, m.lockCalls.Load())
-
-	// The failed aggressive attempt schedules cleanup even before its first RPC.
 	m.store.WaitGroup().Wait()
+	require.Empty(t, m.recordedCalls())
+
 	require.NoError(t, m.txn.LockKeysFunc(ctx, sharedReadCtx(m.txn.StartTS()+1), cb, key))
 	require.Equal(t, 3, called)
 	require.Equal(t, int32(1), m.lockCalls.Load())
@@ -452,6 +451,78 @@ func TestAggressiveStageAfterSharedRead(t *testing.T) {
 		require.False(t, m.txn.aggressiveLockingDisabled)
 		require.Zero(t, m.lockCalls.Load())
 		m.txn.CancelAggressiveLocking(ctx)
+	})
+}
+
+func TestSharedLockBufferedWrites(t *testing.T) {
+	ctx, key, value := context.Background(), []byte("key"), []byte("value")
+	for _, op := range []kvrpcpb.Op{kvrpcpb.Op_Put, kvrpcpb.Op_Insert, kvrpcpb.Op_Del} {
+		t.Run(op.String(), func(t *testing.T) {
+			m := newSharedPrimaryMock(t)
+			switch op {
+			case kvrpcpb.Op_Put:
+				require.NoError(t, m.txn.Set(key, value))
+			case kvrpcpb.Op_Insert:
+				require.NoError(t, m.txn.GetMemBuffer().SetWithFlags(key, value,
+					kv.SetPresumeKeyNotExists, kv.SetNeedConstraintCheckInPrewrite))
+			case kvrpcpb.Op_Del:
+				require.NoError(t, m.txn.Delete(key))
+			}
+			err := m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+1), []byte("clean"), key)
+			require.ErrorContains(t, err, "exclusive lock")
+			require.Empty(t, m.recordedCalls())
+			require.Zero(t, m.txn.lockedCnt)
+			m.onPre = func(req *kvrpcpb.PrewriteRequest) (*tikvrpc.Response, error) {
+				require.Len(t, req.Mutations, 1)
+				require.Equal(t, key, req.Mutations[0].Key)
+				require.Equal(t, op, req.Mutations[0].Op)
+				if op == kvrpcpb.Op_Insert {
+					require.Equal(t, kvrpcpb.PrewriteRequest_DO_CONSTRAINT_CHECK, req.PessimisticActions[0])
+				}
+				return &tikvrpc.Response{Resp: &kvrpcpb.PrewriteResponse{}}, nil
+			}
+			require.NoError(t, m.txn.Commit(ctx))
+			require.Contains(t, m.recordedCalls(), tikvrpc.CmdPrewrite)
+		})
+	}
+
+	t.Run("filtered tombstone skips prewrite", func(t *testing.T) {
+		m := newSharedPrimaryMock(t)
+		m.txn.SetKVFilter(discardCommitMutations{})
+		require.NoError(t, m.txn.GetMemBuffer().DeleteWithFlags(key, kv.SetNewlyInserted))
+		require.ErrorContains(t, m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+1), key), "filtered")
+		require.Empty(t, m.recordedCalls())
+		require.NoError(t, m.txn.Commit(ctx))
+		require.NotContains(t, m.recordedCalls(), tikvrpc.CmdPrewrite)
+	})
+
+	t.Run("retain exclusive and prewrite lock-only keys", func(t *testing.T) {
+		m := newSharedPrimaryMock(t)
+		flags, deleted, filtered := []byte("flags"), []byte("deleted"), []byte("filtered")
+		require.NoError(t, m.txn.LockKeys(ctx, xLockCtx(m.txn.StartTS()+1, kv.LockNoWait), key))
+		require.NoError(t, m.txn.Set(key, value))
+		buf := m.txn.GetMemBuffer()
+		buf.UpdateFlags(flags, kv.SetPresumeKeyNotExists)
+		require.NoError(t, buf.SetWithFlags(deleted, value, kv.SetNewlyInserted))
+		require.NoError(t, m.txn.Delete(deleted))
+		require.NoError(t, m.txn.Set(filtered, value))
+		m.txn.SetKVFilter(filterTxnFileKey(filtered))
+		require.NoError(t, m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+2), key, flags, deleted, filtered))
+		locked, err := buf.GetFlags(key)
+		require.NoError(t, err)
+		require.True(t, locked.HasLocked() && !locked.HasLockedInShareMode())
+		ops := make(map[string]kvrpcpb.Op)
+		m.onPre = func(req *kvrpcpb.PrewriteRequest) (*tikvrpc.Response, error) {
+			for _, mutation := range req.Mutations {
+				ops[string(mutation.Key)] = mutation.Op
+			}
+			return &tikvrpc.Response{Resp: &kvrpcpb.PrewriteResponse{}}, nil
+		}
+		require.NoError(t, m.txn.Commit(ctx))
+		require.Equal(t, map[string]kvrpcpb.Op{
+			"key": kvrpcpb.Op_Put, "flags": kvrpcpb.Op_SharedLock,
+			"deleted": kvrpcpb.Op_SharedLock, "filtered": kvrpcpb.Op_SharedLock,
+		}, ops)
 	})
 }
 
@@ -1041,10 +1112,13 @@ func TestPessimisticLockStoreLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		shared, retry bool
+		fair, prior   bool
 	}{
 		{name: "conditional retry"},
 		{name: "shared read then commit", shared: true},
 		{name: "rejected after dispatch", retry: true},
+		{name: "fair lock then shared read", fair: true},
+		{name: "fair retry requests values", fair: true, prior: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newSharedPrimaryMock(t)
@@ -1055,6 +1129,19 @@ func TestPessimisticLockStoreLimit(t *testing.T) {
 			lock := conditional(ts)
 			if tc.shared {
 				lock = sharedReadCtx(ts)
+			}
+			if tc.fair {
+				m.txn.StartAggressiveLocking()
+				lock = xLockCtx(ts, kv.LockNoWait)
+				if tc.prior {
+					m.onLock = func(context.Context, *tikvrpc.Request) (*tikvrpc.Response, error) {
+						return normalLockResp(), nil
+					}
+					require.NoError(t, m.txn.LockKeys(ctx, lock, key))
+					m.txn.RetryAggressiveLocking(ctx)
+					lock = xLockCtx(ts+1, kv.LockNoWait)
+					lock.InitReturnValues(1)
+				}
 			}
 			m.onLock = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
 				if tc.retry {
@@ -1081,7 +1168,7 @@ func TestPessimisticLockStoreLimit(t *testing.T) {
 			require.NoError(t, err)
 			var limit *tikverr.ErrTokenLimit
 			require.ErrorAs(t, lockErr, &limit)
-			if tc.retry {
+			if tc.retry || tc.prior {
 				require.Equal(t, int64(1), lock.Stats.LockRPCCount)
 				require.Equal(t, []tikvrpc.CmdType{tikvrpc.CmdPessimisticLock}, m.recordedCalls())
 				require.EqualValues(t, 1, m.txn.pendingRollbacksCount.Load())
@@ -1089,7 +1176,12 @@ func TestPessimisticLockStoreLimit(t *testing.T) {
 			}
 			assert.Empty(t, m.recordedCalls())
 			assert.Zero(t, m.txn.pendingRollbacksCount.Load())
-			if tc.shared {
+			if tc.fair {
+				m.txn.CancelAggressiveLocking(ctx)
+				m.txn.StartAggressiveLocking()
+				require.NoError(t, m.txn.LockKeys(ctx, sharedReadCtx(ts+1), key))
+				require.Equal(t, int32(1), m.lockCalls.Load())
+			} else if tc.shared {
 				m.onPre = func(*kvrpcpb.PrewriteRequest) (*tikvrpc.Response, error) {
 					return &tikvrpc.Response{Resp: &kvrpcpb.PrewriteResponse{}}, nil
 				}
@@ -1108,6 +1200,24 @@ func TestPessimisticLockStoreLimit(t *testing.T) {
 // while region splits and SendReq retries still roll back.
 func TestWriteConflictAndNoWaitRollbackDecision(t *testing.T) {
 	ctx, keyA, keyB := context.Background(), []byte("k1"), []byte("k2")
+
+	t.Run("fair retry conflict still rolls back previous lock", func(t *testing.T) {
+		m := newSharedPrimaryMock(t)
+		m.txn.StartAggressiveLocking()
+		m.onLock = func(context.Context, *tikvrpc.Request) (*tikvrpc.Response, error) {
+			if m.lockCalls.Load() == 1 {
+				return normalLockResp(), nil
+			}
+			return conflictLockResp(m.txn.StartTS(), keyA), nil
+		}
+		require.NoError(t, m.txn.LockKeys(ctx, xLockCtx(m.txn.StartTS()+1, kv.LockNoWait), keyA))
+		m.txn.RetryAggressiveLocking(ctx)
+		lock := xLockCtx(m.txn.StartTS()+2, kv.LockNoWait)
+		lock.InitReturnValues(1)
+		require.True(t, tikverr.IsErrWriteConflict(m.txn.LockKeys(ctx, lock, keyA)))
+		m.store.WaitGroup().Wait()
+		require.Contains(t, m.recordedCalls(), tikvrpc.CmdPessimisticRollback)
+	})
 
 	t.Run("clean single-region WriteConflict skips rollback", func(t *testing.T) {
 		m := newSharedPrimaryMock(t)

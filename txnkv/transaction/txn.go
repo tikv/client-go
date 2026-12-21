@@ -1556,7 +1556,7 @@ func (txn *KVTxn) handlePessimisticLockError(
 	allKeys [][]byte,
 	lockWakeUpMode kvrpcpb.PessimisticLockWakeUpMode,
 	lockTracker *pessimisticLockAttemptTracker,
-	isUpgrade bool,
+	isUpgrade, hadPriorLock bool,
 	err error,
 ) error {
 	var unmarkKeys [][]byte
@@ -1592,13 +1592,11 @@ func (txn *KVTxn) handlePessimisticLockError(
 		errors.Is(err, tikverr.ErrLockAcquireFailAndNoWaitSet) ||
 		errors.Is(err, tikverr.ErrLockWaitTimeout)
 	normalMode := lockWakeUpMode == kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeNormal
-	provablyNoLock := len(allKeys) == len(keys) &&
-		!txn.IsInAggressiveLockingMode() &&
-		normalMode &&
-		lockTracker.provablyLockedZeroKeys(isZeroLockErr)
+	provablyNoLock := !hadPriorLock && len(allKeys) == len(keys) &&
+		lockTracker.provablyLockedZeroKeys(isZeroLockErr && normalMode && !txn.IsInAggressiveLockingMode())
 	// After a retry, neither WriteConflict nor KeyExist rules out a lock
 	// from an earlier attempt, even for a single key.
-	if !provablyNoLock && (len(keys) > 1 || keyMayBeLocked || (abortSharedOnErr && normalMode)) {
+	if !provablyNoLock && (hadPriorLock || len(keys) > 1 || keyMayBeLocked || (abortSharedOnErr && normalMode)) {
 		dl, isDeadlock := errors.Cause(err).(*tikverr.ErrDeadlock)
 		if isDeadlock {
 			txn.onLockDeadlock(lockCtx, dl, keys)
@@ -1661,7 +1659,7 @@ func (txn *KVTxn) lockPessimisticKeyGroup(
 	if err != nil {
 		return 0, txn.handlePessimisticLockError(
 			ctx, lockCtx, keys, keys, kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeNormal,
-			lockTracker, isUpgrade, err,
+			lockTracker, isUpgrade, false, err,
 		)
 	}
 
@@ -1762,6 +1760,31 @@ func (txn *KVTxn) lockKeysWithSharedLockUpgrade(
 	return nil
 }
 
+// A shared lock must prewrite as Op_SharedLock in initKeysAndMutations.
+func (txn *KVTxn) checkSharedLockBuffer(ctx context.Context, key []byte, flags tikv.KeyFlags) error {
+	value, err := txn.GetMemBuffer().GetLocal(ctx, key)
+	if tikverr.IsErrNotFound(err) {
+		return nil // Flags only.
+	}
+	if err != nil {
+		return err
+	}
+	var filtered bool
+	if txn.kvFilter != nil {
+		filtered, err = txn.kvFilter.IsUnnecessaryKeyValue(key, value, flags)
+		if err != nil {
+			return err
+		}
+	}
+	if len(value) == 0 && filtered {
+		return errors.New("cannot acquire a shared lock on a filtered delete skipped by prewrite")
+	}
+	if !filtered && (len(value) > 0 || !flags.HasNewlyInserted()) {
+		return errors.New("buffered write requires an exclusive lock before a shared read")
+	}
+	return nil
+}
+
 func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func(), keysInput ...[]byte) error {
 	if txn.interceptor != nil {
 		// User has called txn.SetRPCInterceptor() to explicitly set an interceptor, we
@@ -1839,6 +1862,7 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 	memBuf.RLock()
 	upgradeKeys := make([][]byte, 0, len(keysInput))
 	enableSharedLockPrimary := false
+	hadPriorLock := false
 	for _, key := range keysInput {
 		// The value of lockedMap is only used by pessimistic transactions.
 		var valueExist, locked, lockedInShareMode, checkKeyExists bool
@@ -1847,6 +1871,12 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 			lockedInShareMode = flags.HasLockedInShareMode()
 			valueExist = flags.HasLockedValueExists()
 			checkKeyExists = flags.HasNeedCheckExists()
+			if lockCtx.InShareMode && txn.IsPessimistic() && (!locked || lockedInShareMode) {
+				if err := txn.checkSharedLockBuffer(ctx, key, flags); err != nil {
+					memBuf.RUnlock()
+					return err
+				}
+			}
 		}
 
 		if lockedInShareMode && nativeSharedRead {
@@ -1874,6 +1904,8 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 				locked = true
 				valueExist = entry.Value.Exists
 				isInLastAggressiveLockingStage = true
+				// The retry filter removes this lock even if it must be requested again.
+				hadPriorLock = true
 			}
 		}
 
@@ -2022,7 +2054,7 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 		if err != nil {
 			err = txn.handlePessimisticLockError(
 				ctx, lockCtx, keys, allKeys, lockWakeUpMode,
-				lockTracker, false, err,
+				lockTracker, false, hadPriorLock, err,
 			)
 			if assignedPrimaryKey {
 				// unset the primary key and stop heartbeat if we assigned primary key when failed to lock it.
