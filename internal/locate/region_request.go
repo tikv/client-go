@@ -141,7 +141,8 @@ func (s *RegionRequestSender) String() string {
 // RegionRequestRuntimeStats records the runtime stats of send region requests.
 type RegionRequestRuntimeStats struct {
 	// RPCStatsList uses to record RPC requests stats, since in most cases, only one kind of rpc request is sent at a time, use slice instead of map for performance.
-	RPCStatsList []RPCRuntimeStats
+	RPCStatsList   []RPCRuntimeStats
+	inlineRPCStats [1]RPCRuntimeStats
 	RequestErrorStats
 }
 
@@ -155,9 +156,9 @@ type RequestErrorStats struct {
 
 // NewRegionRequestRuntimeStats returns a new RegionRequestRuntimeStats.
 func NewRegionRequestRuntimeStats() *RegionRequestRuntimeStats {
-	return &RegionRequestRuntimeStats{
-		RPCStatsList: make([]RPCRuntimeStats, 0, 1),
-	}
+	r := &RegionRequestRuntimeStats{}
+	r.RPCStatsList = r.inlineRPCStats[:0]
+	return r
 }
 
 // RPCRuntimeStats indicates the RPC request count and consume time.
@@ -170,6 +171,9 @@ type RPCRuntimeStats struct {
 
 // RecordRPCRuntimeStats uses to record the rpc count and duration stats.
 func (r *RegionRequestRuntimeStats) RecordRPCRuntimeStats(cmd tikvrpc.CmdType, d time.Duration) {
+	if r.RPCStatsList == nil {
+		r.RPCStatsList = r.inlineRPCStats[:0]
+	}
 	for i := range r.RPCStatsList {
 		if r.RPCStatsList[i].Cmd == cmd {
 			r.RPCStatsList[i].Count++
@@ -273,9 +277,13 @@ func (r *RequestErrorStats) String() string {
 
 // Clone returns a copy of itself.
 func (r *RegionRequestRuntimeStats) Clone() *RegionRequestRuntimeStats {
-	newRs := NewRegionRequestRuntimeStats()
-	newRs.RPCStatsList = make([]RPCRuntimeStats, 0, len(r.RPCStatsList))
-	newRs.RPCStatsList = append(newRs.RPCStatsList, r.RPCStatsList...)
+	newRs := &RegionRequestRuntimeStats{}
+	if len(r.RPCStatsList) <= len(newRs.inlineRPCStats) {
+		newRs.RPCStatsList = newRs.inlineRPCStats[:len(r.RPCStatsList)]
+	} else {
+		newRs.RPCStatsList = make([]RPCRuntimeStats, len(r.RPCStatsList))
+	}
+	copy(newRs.RPCStatsList, r.RPCStatsList)
 	if len(r.ErrStats) > 0 {
 		newRs.ErrStats = make(map[string]int)
 		maps.Copy(newRs.ErrStats, r.ErrStats)
@@ -304,6 +312,9 @@ func (r *RegionRequestRuntimeStats) Merge(rs *RegionRequestRuntimeStats) {
 }
 
 func (r *RegionRequestRuntimeStats) mergeRPCRuntimeStats(rs RPCRuntimeStats) {
+	if r.RPCStatsList == nil {
+		r.RPCStatsList = r.inlineRPCStats[:0]
+	}
 	for i := range r.RPCStatsList {
 		if r.RPCStatsList[i].Cmd == rs.Cmd {
 			r.RPCStatsList[i].Count += rs.Count
@@ -961,10 +972,120 @@ type sendReqState struct {
 		// Whether rpcCtx.Store blamed the request's group when the attempt was
 		// sent. Kept so a blame withdrawn or expired while the RPC was in
 		// flight still keeps that attempt's latency out of the slow score.
-		blamedAtSend bool
+		blamedAtSend       bool
+		inlineRPCCtx       RPCContext
+		fastLeaderRegion   *Region
+		fastLeaderStore    *Store
+		fastLeaderPeer     *metapb.Peer
+		fastLeaderDuration time.Duration
 	}
 
 	invariants reqInvariants
+}
+
+func (s *sendReqState) tryFastLeaderRPCContext(
+	bo *retry.Backoffer,
+	req *tikvrpc.Request,
+	regionID RegionVerID,
+	opts []StoreSelectorOption,
+) (*RPCContext, bool, error) {
+	if s.args.et != tikvrpc.TiKV || s.replicaSelector != nil || s.vars.sendTimes != 0 {
+		return nil, false, nil
+	}
+	if len(opts) != 0 || s.regionCache.enableForwarding {
+		return nil, false, nil
+	}
+	if req.ReplicaReadType != kv.ReplicaReadLeader || req.StaleRead || req.BusyThresholdMs != 0 {
+		return nil, false, nil
+	}
+	if _, fpErr := util.EvalFailpoint("newReplicaSelectorInitialAttemptedTime"); fpErr == nil {
+		return nil, false, nil
+	}
+
+	cachedRegion := s.regionCache.GetCachedRegionWithRLock(regionID)
+	if cachedRegion == nil || !cachedRegion.isValid() {
+		return nil, true, nil
+	}
+	rs := cachedRegion.getStore()
+	leaderIdx := rs.workTiKVIdx
+	tikvAccess := rs.accessIndex[tiKVOnly]
+	if leaderIdx < 0 || int(leaderIdx) >= len(tikvAccess) {
+		return nil, false, nil
+	}
+	storeIdx := tikvAccess[leaderIdx]
+	leaderStore := rs.stores[storeIdx]
+	leaderPeer := cachedRegion.meta.Peers[storeIdx]
+	leaderEpoch := rs.storeEpochs[storeIdx]
+	if leaderStore.getLivenessState() != reachable || leaderEpoch != atomic.LoadUint32(&leaderStore.epoch) {
+		return nil, false, nil
+	}
+	if isReadReq(req.Type) && storeBlamesRequestGroup(leaderStore, req) {
+		return nil, false, nil
+	}
+	addr, err := s.regionCache.getStoreAddr(bo, cachedRegion, leaderStore)
+	if err != nil {
+		return nil, true, err
+	}
+	if len(addr) == 0 {
+		return nil, true, nil
+	}
+
+	s.vars.inlineRPCCtx = RPCContext{
+		ClusterID:  s.regionCache.clusterID,
+		Region:     cachedRegion.VerID(),
+		Meta:       cachedRegion.meta,
+		Peer:       leaderPeer,
+		Store:      leaderStore,
+		Addr:       addr,
+		AccessMode: tiKVOnly,
+		TiKVNum:    len(tikvAccess),
+	}
+	s.vars.fastLeaderRegion = cachedRegion
+	s.vars.fastLeaderStore = leaderStore
+	s.vars.fastLeaderPeer = leaderPeer
+	return &s.vars.inlineRPCCtx, true, nil
+}
+
+func (s *sendReqState) materializeFastLeaderSelector() {
+	if s.replicaSelector != nil || s.vars.fastLeaderRegion == nil {
+		return
+	}
+	cachedRegion := s.vars.fastLeaderRegion
+	replicas := buildTiKVReplicas(cachedRegion)
+	req := s.args.req
+	selector := &replicaSelector{
+		baseReplicaSelector: baseReplicaSelector{
+			regionCache: s.regionCache,
+			region:      cachedRegion,
+			replicas:    replicas,
+		},
+		replicaReadType: req.ReplicaReadType,
+		isStaleRead:     req.StaleRead,
+		isReadOnlyReq:   isReadReq(req.Type),
+		attempts:        1,
+	}
+	var target *replica
+	for _, r := range replicas {
+		if isSamePeer(r.peer, s.vars.fastLeaderPeer) {
+			target = r
+			break
+		}
+	}
+	if target == nil {
+		leaderIdx := cachedRegion.getStore().workTiKVIdx
+		if leaderIdx >= 0 && int(leaderIdx) < len(replicas) {
+			target = replicas[leaderIdx]
+		}
+	}
+	if target != nil {
+		target.attempts = 1
+		target.attemptedTime = s.vars.fastLeaderDuration
+		selector.target = target
+	}
+	s.replicaSelector = selector
+	s.vars.fastLeaderRegion = nil
+	s.vars.fastLeaderStore = nil
+	s.vars.fastLeaderPeer = nil
 }
 
 // acquireRequestAttemptToken invokes the limiter for the store selected for the
@@ -1013,6 +1134,10 @@ func (s *sendReqState) next() (done bool) {
 		}
 	}
 
+	if s.vars.sendTimes > 0 && s.vars.fastLeaderRegion != nil {
+		s.materializeFastLeaderSelector()
+	}
+
 	// handle send error
 	if s.vars.err != nil {
 		if e := s.onSendFail(bo, s.vars.rpcCtx, req, s.vars.err); e != nil {
@@ -1044,7 +1169,11 @@ func (s *sendReqState) next() (done bool) {
 		req.IsRetryRequest = true
 	}
 
-	s.vars.rpcCtx, s.vars.err = s.getRPCContext(bo, req, s.args.regionID, s.args.et, s.args.opts...)
+	rpcCtx, fastHandled, err := s.tryFastLeaderRPCContext(bo, req, s.args.regionID, s.args.opts)
+	if !fastHandled {
+		rpcCtx, err = s.getRPCContext(bo, req, s.args.regionID, s.args.et, s.args.opts...)
+	}
+	s.vars.rpcCtx, s.vars.err = rpcCtx, err
 	if s.vars.err != nil {
 		return true
 	}
@@ -1080,7 +1209,9 @@ func (s *sendReqState) next() (done bool) {
 	// should reset the access location after shifting to the next store.
 	s.setReqAccessLocation(req)
 
-	logutil.Eventf(bo.GetCtx(), "send %s request to region %d at %s", req.Type, s.args.regionID.id, s.vars.rpcCtx.Addr)
+	if trace.MayHaveOpenTracingSpan() {
+		logutil.Eventf(bo.GetCtx(), "send %s request to region %d at %s", req.Type, s.args.regionID.id, s.vars.rpcCtx.Addr)
+	}
 	s.storeAddr = s.vars.rpcCtx.Addr
 
 	// Extract trace ID from context and propagate to TiKV
@@ -1090,8 +1221,12 @@ func (s *sendReqState) next() (done bool) {
 	// Set trace control flags based on the extractor function
 	req.TraceControlFlags = uint64(trace.GetTraceControlFlags(bo.GetCtx()))
 	req.ClusterId = s.vars.rpcCtx.ClusterID
-	if req.InputRequestSource != "" && s.replicaSelector != nil {
-		patchRequestSource(req, s.replicaSelector.replicaType())
+	if req.InputRequestSource != "" {
+		if s.replicaSelector != nil {
+			patchRequestSource(req, s.replicaSelector.replicaType())
+		} else if s.vars.fastLeaderRegion != nil {
+			patchRequestSource(req, "leader")
+		}
 	}
 	// RPCClient.SendRequest will attach `req.Context` thus skip attaching here to reduce overhead.
 	if s.vars.err = tikvrpc.SetContextNoAttach(req, s.vars.rpcCtx.Meta, s.vars.rpcCtx.Peer); s.vars.err != nil {
@@ -1299,6 +1434,8 @@ func (s *sendReqState) send() (canceled bool) {
 
 		if s.replicaSelector != nil {
 			recordAttemptedTime(s.replicaSelector, rpcDuration)
+		} else if s.vars.fastLeaderRegion != nil {
+			s.vars.fastLeaderDuration = rpcDuration
 		}
 
 		var execDetails *util.ExecDetails
@@ -1433,8 +1570,12 @@ func (s *sendReqState) initForAsyncRequest() (ok bool) {
 	// Set trace control flags based on the extractor function
 	req.TraceControlFlags = uint64(trace.GetTraceControlFlags(bo.GetCtx()))
 	req.ClusterId = s.vars.rpcCtx.ClusterID
-	if req.InputRequestSource != "" && s.replicaSelector != nil {
-		patchRequestSource(req, s.replicaSelector.replicaType())
+	if req.InputRequestSource != "" {
+		if s.replicaSelector != nil {
+			patchRequestSource(req, s.replicaSelector.replicaType())
+		} else if s.vars.fastLeaderRegion != nil {
+			patchRequestSource(req, "leader")
+		}
 	}
 	if s.vars.err = tikvrpc.SetContextNoAttach(req, s.vars.rpcCtx.Meta, s.vars.rpcCtx.Peer); s.vars.err != nil {
 		return false
@@ -1449,9 +1590,15 @@ func (s *sendReqState) initForAsyncRequest() (ok bool) {
 // target store "zone" label.
 func (s *sendReqState) setReqAccessLocation(req *tikvrpc.Request) {
 	// set access location based on source and target "zone" label.
+	var targetStore *Store
 	if s.replicaSelector != nil && s.replicaSelector.target != nil {
+		targetStore = s.replicaSelector.target.store
+	} else if s.vars.fastLeaderStore != nil {
+		targetStore = s.vars.fastLeaderStore
+	}
+	if targetStore != nil {
 		selfZoneLabel := config.GetGlobalConfig().ZoneLabel
-		targetZoneLabel, _ := s.replicaSelector.target.store.GetLabelValue(DCLabelKey)
+		targetZoneLabel, _ := targetStore.GetLabelValue(DCLabelKey)
 		// if either "zone" label is "", we actually don't know if it involves cross AZ traffic.
 		if selfZoneLabel == "" || targetZoneLabel == "" {
 			req.AccessLocation = kv.AccessUnknown

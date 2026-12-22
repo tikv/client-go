@@ -1307,3 +1307,35 @@ func TestRUDetailsTiKVRUV2CompatibilityIsNoop(t *testing.T) {
 	rd.AddTiKVRUV2(42)
 	assert.Zero(t, rd.TiKVRUV2())
 }
+
+func TestRUDetailsInlineAtomics(t *testing.T) {
+	var zero RUDetails
+	assert.Equal(t, float64(0), zero.RRU())
+	assert.Equal(t, float64(0), zero.WRU())
+	assert.Equal(t, time.Duration(0), zero.RUWaitDuration())
+	assert.Equal(t, float64(0), zero.TiflashRU())
+	assert.Contains(t, zero.String(), "RRU:0.000000")
+
+	zero.Update(&rmpb.Consumption{RRU: 1.25, WRU: 2.75}, 4*time.Millisecond)
+	zero.UpdateTiFlash(&rmpb.Consumption{RRU: 0.5, WRU: 0.5})
+	zero.AddRUV2(&kvrpcpb.RUV2{CoprocessorResponseBytes: 128})
+	assert.InDelta(t, 1.75, zero.RRU(), 1e-9)
+	assert.InDelta(t, 3.25, zero.WRU(), 1e-9)
+	assert.Equal(t, 4*time.Millisecond, zero.RUWaitDuration())
+	assert.InDelta(t, 1.0, zero.TiflashRU(), 1e-9)
+
+	cloned := zero.Clone()
+	cloned.Update(&rmpb.Consumption{RRU: 10}, 0)
+	assert.InDelta(t, 1.75, zero.RRU(), 1e-9)
+	assert.InDelta(t, 11.75, cloned.RRU(), 1e-9)
+	drained := cloned.DrainRUV2()
+	require.NotNil(t, drained)
+	assert.Equal(t, uint64(128), drained.CoprocessorResponseBytes)
+
+	withInit := NewRUDetailsWith(3.5, 4.5, 5*time.Millisecond)
+	withInit.Merge(&zero)
+	assert.InDelta(t, 5.25, withInit.RRU(), 1e-9)
+	assert.InDelta(t, 7.75, withInit.WRU(), 1e-9)
+	assert.Equal(t, 9*time.Millisecond, withInit.RUWaitDuration())
+	assert.InDelta(t, 1.0, withInit.TiflashRU(), 1e-9)
+}
