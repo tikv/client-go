@@ -69,7 +69,6 @@ import (
 	"github.com/tikv/client-go/v2/txnkv/txnsnapshot"
 	"github.com/tikv/client-go/v2/txnkv/txnutil"
 	"github.com/tikv/client-go/v2/util"
-	"github.com/tikv/client-go/v2/util/intest"
 	"github.com/tikv/client-go/v2/util/redact"
 	atomicutil "go.uber.org/atomic"
 	"go.uber.org/zap"
@@ -2699,16 +2698,12 @@ func (txn *KVTxn) MemHookSet() bool {
 
 type ctxInGetTimestampForCommitKeyType struct{}
 
+// CtxInGetTimestampForCommitKey lets tests mark a commit context with the transaction start TS.
 var CtxInGetTimestampForCommitKey = ctxInGetTimestampForCommitKeyType{}
 
 // GetTimestampForCommit returns the timestamp for commit.
 // Unlike a direct wrap, it also checks commitWaitUntilTSO constraint from the SetcommitWaitUntilTSO option.
 func (txn *KVTxn) GetTimestampForCommit(bo *retry.Backoffer, scope string) (_ uint64, err error) {
-	if intest.InTest {
-		ctx := bo.GetCtx()
-		bo.SetCtx(context.WithValue(ctx, CtxInGetTimestampForCommitKey, txn.StartTS()))
-		defer bo.SetCtx(ctx)
-	}
 	firstAttemptTS, err := txn.store.GetTimestampWithRetry(bo, scope)
 	if err != nil {
 		return firstAttemptTS, err
