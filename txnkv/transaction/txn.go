@@ -57,6 +57,7 @@ import (
 	"github.com/tikv/client-go/v2/config"
 	"github.com/tikv/client-go/v2/config/retry"
 	tikverr "github.com/tikv/client-go/v2/error"
+	"github.com/tikv/client-go/v2/internal/locate"
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/internal/unionstore"
 	tikv "github.com/tikv/client-go/v2/kv"
@@ -153,6 +154,9 @@ type KVTxn struct {
 	vars      *tikv.Variables
 	committer *twoPhaseCommitter
 	lockedCnt int
+	// Uses the shared-primary protocol after a successful opt-in locking read,
+	// including when all shared locks are subsequently upgraded to exclusive.
+	usesSharedLockPrimary bool
 
 	valid bool
 
@@ -190,6 +194,12 @@ type KVTxn struct {
 
 	aggressiveLockingContext *aggressiveLockingContext
 	aggressiveLockingDirty   atomic.Bool
+	// LockKeys can end a stage before its caller calls Done or Cancel.
+	aggressiveLockingDisabled bool
+	// pendingRollbacks tracks in-flight and failed asynchronous pessimistic rollbacks
+	// so overlapping lock acquisitions and commits serialize against them.
+	pendingRollbacks      sync.Map // *pessimisticRollbackResult -> set of keys in that rollback
+	pendingRollbacksCount atomic.Int32
 
 	forUpdateTSChecks map[string]uint64
 
@@ -210,7 +220,20 @@ type KVTxn struct {
 		backoffCnt     int
 	}
 
+<<<<<<< HEAD
 	prewriteEncounterLockPolicy PrewriteEncounterLockPolicy
+=======
+	// disableTxnFile indicates this transaction should NOT use file-based txn.
+	disableTxnFile bool
+
+	// sharedLockAbortMu protects sharedLockAbortErr and must remain independent from mu:
+	// writers may already hold KVTxn.mu, while Commit reads without holding KVTxn.mu.
+	sharedLockAbortMu sync.Mutex
+	// sharedLockAbortErr stores the first shared-lock-specific abort error. It blocks
+	// subsequent lock and commit operations while direct Rollback remains available
+	// until Commit (which closes the transaction and cleans up held locks and TTL).
+	sharedLockAbortErr error
+>>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 }
 
 // NewTiKVTxn creates a new KVTxn.
@@ -733,6 +756,30 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 		return tikverr.ErrInvalidTxn
 	}
 	defer txn.close()
+<<<<<<< HEAD
+=======
+
+	if txn.committer == nil || txn.committer.getUndeterminedErr() == nil {
+		earlyErr := txn.getSharedLockAbortErr()
+		if earlyErr == nil && txn.pendingRollbacksCount.Load() > 0 {
+			if err := txn.waitSharedAbortPendingRollbacks(ctx); err != nil {
+				earlyErr = err
+			} else {
+				earlyErr = txn.getSharedLockAbortErr()
+			}
+		}
+		if earlyErr != nil {
+			if txn.IsInAggressiveLockingMode() {
+				txn.CancelAggressiveLocking(ctx)
+			}
+			if txn.committer != nil {
+				txn.rollbackPessimisticLocksBeforePrewrite(ctx)
+				txn.committer.close()
+			}
+			return earlyErr
+		}
+	}
+>>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 
 	ctx = context.WithValue(ctx, util.RequestSourceKey, *txn.RequestSource)
 
@@ -783,12 +830,17 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 		}
 		txn.committer = committer
 	}
+<<<<<<< HEAD
+=======
+	defer committer.close()
+	if err := txn.getTxnStateErr(); err != nil {
+		return err
+	}
+>>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 
 	committer.SetDiskFullOpt(txn.diskFullOpt)
 	committer.SetTxnSource(txn.txnSource)
 	txn.committer.forUpdateTSConstraints = txn.forUpdateTSChecks
-
-	defer committer.close()
 
 	if !txn.isPipelined {
 		initRegion := trace.StartRegion(ctx, "InitKeys")
@@ -805,6 +857,12 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 	}
 	if !txn.isPipelined && committer.mutations.Len() == 0 {
 		return nil
+	}
+	if txn.IsPessimistic() && !txn.isPipelined && txn.pendingRollbacksCount.Load() > 0 {
+		if err := txn.waitCommitPendingRollbacks(ctx, committer.mutations, committer.forUpdateTS); err != nil {
+			txn.rollbackPessimisticLocksBeforePrewrite(ctx)
+			return err
+		}
 	}
 
 	defer func() {
@@ -1058,6 +1116,10 @@ func (txn *KVTxn) StartAggressiveLocking() {
 	if txn.IsInAggressiveLockingMode() {
 		panic("Trying to start aggressive locking while it's already started")
 	}
+	txn.aggressiveLockingDisabled = txn.usesSharedLockPrimary
+	if txn.aggressiveLockingDisabled {
+		return
+	}
 	txn.aggressiveLockingContext = &aggressiveLockingContext{
 		lastRetryUnnecessaryLocks: nil,
 		currentLockedKeys:         make(map[string]tempLockBufferEntry),
@@ -1072,6 +1134,9 @@ func (txn *KVTxn) StartAggressiveLocking() {
 // If some locks is acquired in the previous attempt but not needed in the current attempt, after calling this function,
 // these locks will then be released.
 func (txn *KVTxn) RetryAggressiveLocking(ctx context.Context) {
+	if txn.aggressiveLockingDisabled {
+		return
+	}
 	if txn.aggressiveLockingContext == nil {
 		panic("Trying to retry aggressive locking while it's not started")
 	}
@@ -1098,6 +1163,10 @@ func (txn *KVTxn) RetryAggressiveLocking(ctx context.Context) {
 // CancelAggressiveLocking cancels the current aggressive locking state. All pessimistic locks that were acquired
 // during the aggressive locking state will be rolled back by PessimisticRollback.
 func (txn *KVTxn) CancelAggressiveLocking(ctx context.Context) {
+	if txn.aggressiveLockingDisabled {
+		txn.aggressiveLockingDisabled = false
+		return
+	}
 	if txn.aggressiveLockingContext == nil {
 		panic("Trying to cancel aggressive locking while it's not started")
 	}
@@ -1137,6 +1206,10 @@ func (txn *KVTxn) CancelAggressiveLocking(ctx context.Context) {
 // DoneAggressiveLocking finishes the current aggressive locking. The locked keys will be moved to the membuffer as if
 // these keys are locked in nomral way. If there's any unneeded locks, they will be released.
 func (txn *KVTxn) DoneAggressiveLocking(ctx context.Context) {
+	if txn.aggressiveLockingDisabled {
+		txn.aggressiveLockingDisabled = false
+		return
+	}
 	if txn.aggressiveLockingContext == nil {
 		panic("Trying to finish aggressive locking while it's not started")
 	}
@@ -1286,6 +1359,7 @@ func (txn *KVTxn) collectAggressiveLockingStats(lockCtx *tikv.LockCtx, keys int,
 }
 
 func (txn *KVTxn) exitAggressiveLockingIfInapplicable(ctx context.Context, lockCtx *tikv.LockCtx, keys [][]byte) error {
+<<<<<<< HEAD
 	if (len(keys) > 1 || lockCtx.InShareMode) && txn.IsInAggressiveLockingMode() {
 		// Only allow fair locking if it only needs to lock one key. Considering that it's possible that a
 		// statement causes multiple calls to `LockKeys` (which means some keys may have been locked in fair
@@ -1293,7 +1367,21 @@ func (txn *KVTxn) exitAggressiveLockingIfInapplicable(ctx context.Context, lockC
 		// Then the previously-locked keys during execution in this statement (if any) will be turned into the state
 		// as if they were locked in normal way.
 		// Note that the issue https://github.com/pingcap/tidb/issues/35682 also exists here.
+=======
+	if !txn.IsInAggressiveLockingMode() {
+		return nil
+	}
+	if lockCtx.InShareMode && !lockCtx.AllowSharedLockPrimary {
+		return errors.New("shared lock is not supported in aggressive/fair locking mode")
+	}
+	if lockCtx.InShareMode || len(keys) > 1 {
+		// ForceLock supports one exclusive key. Transfer X locks already
+		// acquired in this attempt to the membuffer before switching modes.
+>>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 		txn.DoneAggressiveLocking(ctx)
+		if lockCtx.InShareMode {
+			txn.aggressiveLockingDisabled = true
+		}
 	}
 	return nil
 }
@@ -1311,6 +1399,297 @@ func (txn *KVTxn) LockKeysFunc(ctx context.Context, lockCtx *tikv.LockCtx, fn fu
 	return txn.lockKeys(ctx, lockCtx, fn, keysInput...)
 }
 
+<<<<<<< HEAD
+=======
+func (txn *KVTxn) recordSharedLockAbort(err error) {
+	if err == nil {
+		return
+	}
+	var sharedLockLost *tikverr.ErrSharedLockLost
+	var lockUpgradeConflict *tikverr.ErrLockUpgradeConflict
+	if !errors.As(err, &sharedLockLost) && !errors.As(err, &lockUpgradeConflict) {
+		return
+	}
+	txn.setSharedLockAbort(err)
+}
+
+func (txn *KVTxn) setSharedLockAbort(err error) error {
+	txn.sharedLockAbortMu.Lock()
+	defer txn.sharedLockAbortMu.Unlock()
+	if txn.sharedLockAbortErr == nil {
+		txn.sharedLockAbortErr = err
+	}
+	return txn.sharedLockAbortErr
+}
+
+func (txn *KVTxn) getSharedLockAbortErr() error {
+	txn.sharedLockAbortMu.Lock()
+	defer txn.sharedLockAbortMu.Unlock()
+	return txn.sharedLockAbortErr
+}
+
+func (txn *KVTxn) getTxnStateErr() error {
+	if txn.committer != nil && txn.committer.getUndeterminedErr() != nil {
+		return errors.WithStack(tikverr.ErrResultUndetermined)
+	}
+	return txn.getSharedLockAbortErr()
+}
+
+func (txn *KVTxn) deadlockAbortsSharedTxn(lockCtx *tikv.LockCtx) bool {
+	return txn.usesSharedLockPrimary || (lockCtx.InShareMode && lockCtx.AllowSharedLockPrimary)
+}
+
+// A statement retry cannot release previously returned shared reads. Preserve
+// the deadlock diagnostic and poison the whole transaction when it is the victim.
+func (txn *KVTxn) onLockDeadlock(lockCtx *tikv.LockCtx, dl *tikverr.ErrDeadlock, keys [][]byte) {
+	if txn.deadlockAbortsSharedTxn(lockCtx) {
+		dl.IsRetryable = false
+		txn.setSharedLockAbort(dl)
+	} else if hashInKeys(dl.DeadlockKeyHash, keys) {
+		dl.IsRetryable = true
+	}
+	if lockCtx.OnDeadlock != nil {
+		lockCtx.OnDeadlock(dl)
+	}
+}
+
+func (txn *KVTxn) handlePessimisticLockError(
+	ctx context.Context,
+	lockCtx *tikv.LockCtx,
+	keys [][]byte,
+	allKeys [][]byte,
+	lockWakeUpMode kvrpcpb.PessimisticLockWakeUpMode,
+	lockTracker *pessimisticLockAttemptTracker,
+	isUpgrade, hadPriorLock bool,
+	err error,
+) error {
+	var unmarkKeys [][]byte
+	memBuf := txn.us.GetMemBuffer()
+	// Avoid data race with concurrent updates to the memBuf
+	memBuf.RLock()
+	for _, key := range keys {
+		if txn.us.HasPresumeKeyNotExists(key) {
+			unmarkKeys = append(unmarkKeys, key)
+		}
+	}
+	memBuf.RUnlock()
+	for _, key := range unmarkKeys {
+		txn.us.UnmarkPresumeKeyNotExists(key)
+	}
+
+	if isUpgrade {
+		if dl, ok := errors.Cause(err).(*tikverr.ErrDeadlock); ok {
+			dl.IsRetryable = false
+			txn.setSharedLockAbort(dl)
+			if lockCtx.OnDeadlock != nil {
+				lockCtx.OnDeadlock(dl)
+			}
+		}
+		txn.recordSharedLockAbort(err)
+		return err
+	}
+
+	abortSharedOnErr := txn.deadlockAbortsSharedTxn(lockCtx)
+	writeConflict := tikverr.IsErrWriteConflict(err)
+	keyMayBeLocked := !writeConflict && !tikverr.IsErrKeyExist(err)
+	isZeroLockErr := !keyMayBeLocked ||
+		errors.Is(err, tikverr.ErrLockAcquireFailAndNoWaitSet) ||
+		errors.Is(err, tikverr.ErrLockWaitTimeout)
+	normalMode := lockWakeUpMode == kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeNormal
+	provablyNoLock := !hadPriorLock && len(allKeys) == len(keys) &&
+		lockTracker.provablyLockedZeroKeys(isZeroLockErr && normalMode && !txn.IsInAggressiveLockingMode())
+	// After a retry, neither WriteConflict nor KeyExist rules out a lock
+	// from an earlier attempt, even for a single key.
+	if !provablyNoLock && (hadPriorLock || len(keys) > 1 || keyMayBeLocked || (abortSharedOnErr && normalMode)) {
+		dl, isDeadlock := errors.Cause(err).(*tikverr.ErrDeadlock)
+		if isDeadlock {
+			txn.onLockDeadlock(lockCtx, dl, keys)
+		}
+
+		// TODO: It's possible that there are some locks successfully locked with conflict but the client didn't
+		//   receive the response due to RPC error. In case the lost LockedWithConflictTS > any received
+		//   LockedWithConflictTS, it might not be successfully rolled back here.
+		rollbackForUpdateTS := lockCtx.ForUpdateTS
+		if lockCtx.MaxLockedWithConflictTS > rollbackForUpdateTS {
+			rollbackForUpdateTS = lockCtx.MaxLockedWithConflictTS
+		}
+		rollback := txn.startAsyncPessimisticRollback(ctx, allKeys, rollbackForUpdateTS, lockCtx.InShareMode, abortSharedOnErr)
+		txn.lockedCnt -= len(allKeys) - len(keys)
+		if txn.IsInAggressiveLockingMode() {
+			for _, k := range allKeys {
+				delete(txn.aggressiveLockingContext.currentLockedKeys, string(k))
+			}
+		}
+
+		if isDeadlock {
+			logutil.Logger(ctx).Debug("deadlock error received", zap.Uint64("startTS", txn.startTS), zap.Stringer("deadlockInfo", dl))
+			if dl.IsRetryable {
+				// Wait for the pessimistic rollback to finish before we retry the statement.
+				if waitErr := txn.waitForRollback(ctx, lockCtx, rollback, rollback.soleKey, false, false); waitErr != nil {
+					err = waitErr
+				} else {
+					// Sleep a little, wait for the other transaction that blocked by this transaction to acquire the lock.
+					time.Sleep(time.Millisecond * 5)
+					if _, err := util.EvalFailpoint("SingleStmtDeadLockRetrySleep"); err == nil {
+						time.Sleep(300 * time.Millisecond)
+					}
+				}
+			}
+		} else if writeConflict && abortSharedOnErr {
+			if waitErr := txn.waitForRollback(ctx, lockCtx, rollback, rollback.soleKey, true, false); waitErr != nil {
+				err = waitErr
+			}
+		}
+	}
+	return err
+}
+
+func (txn *KVTxn) lockPessimisticKeyGroup(
+	ctx context.Context,
+	lockCtx *tikv.LockCtx,
+	keys [][]byte,
+	isUpgrade bool,
+) (int, error) {
+	bo := retry.NewBackofferWithVars(ctx, pessimisticLockMaxBackoff, txn.vars)
+	txn.committer.isFirstLock = txn.lockedCnt == 0 && len(keys) == 1
+	lockTracker := &pessimisticLockAttemptTracker{}
+	err := txn.committer.pessimisticLockMutations(bo, lockCtx, kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeNormal, &PlainMutations{keys: keys}, isUpgrade, lockTracker)
+	if lockCtx.Stats != nil && bo.GetTotalSleep() > 0 {
+		atomic.AddInt64(&lockCtx.Stats.BackoffTime, int64(bo.GetTotalSleep())*int64(time.Millisecond))
+		lockCtx.Stats.Mu.Lock()
+		lockCtx.Stats.Mu.BackoffTypes = append(lockCtx.Stats.Mu.BackoffTypes, bo.GetTypes()...)
+		lockCtx.Stats.Mu.Unlock()
+	}
+	if err != nil {
+		return 0, txn.handlePessimisticLockError(
+			ctx, lockCtx, keys, keys, kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeNormal,
+			lockTracker, isUpgrade, false, err,
+		)
+	}
+
+	checkedExistence := lockCtx.CheckExistence
+	skippedLockKeys := 0
+	memBuf := txn.us.GetMemBuffer()
+	for _, key := range keys {
+		valExists := true
+		if val, ok := lockCtx.Values[string(key)]; ok {
+			if lockCtx.ReturnValues || checkedExistence || val.LockedWithConflictTS != 0 {
+				if !val.Exists {
+					valExists = false
+				}
+			}
+		}
+
+		if lockCtx.LockOnlyIfExists && !valExists {
+			skippedLockKeys++
+			continue
+		}
+
+		setValExists := tikv.SetKeyLockedValueExists
+		if !valExists {
+			setValExists = tikv.SetKeyLockedValueNotExists
+		}
+		memBuf.UpdateFlags(key, tikv.SetKeyLocked, tikv.DelNeedCheckExists, setValExists, tikv.SetKeyLockedInExclusiveMode)
+	}
+	if !isUpgrade {
+		txn.lockedCnt += len(keys) - skippedLockKeys
+	}
+	return skippedLockKeys, nil
+}
+
+func (txn *KVTxn) lockKeysWithSharedLockUpgrade(
+	ctx context.Context,
+	lockCtx *tikv.LockCtx,
+	normalExclusiveKeys [][]byte,
+	upgradeKeys [][]byte,
+) error {
+	if txn.committer == nil {
+		var sessionID uint64
+		val := ctx.Value(util.SessionID)
+		if val != nil {
+			sessionID = val.(uint64)
+		}
+		var err error
+		txn.committer, err = newTwoPhaseCommitter(txn, sessionID)
+		if err != nil {
+			return err
+		}
+	}
+
+	assignedPrimaryKey := false
+	totalKeys := len(normalExclusiveKeys) + len(upgradeKeys)
+	if txn.committer.primaryKey == nil {
+		if len(normalExclusiveKeys) == 0 {
+			return errors.New("pessimistic lock in share mode requires primary key to be selected")
+		}
+		assignedPrimaryKey = true
+		txn.selectPrimaryForPessimisticLock(normalExclusiveKeys)
+	}
+
+	txn.committer.forUpdateTS = lockCtx.ForUpdateTS
+	lockCtx.Stats = &util.LockKeysDetails{
+		LockKeys:    int32(totalKeys),
+		ResolveLock: util.ResolveLockDetail{},
+	}
+
+	lockedInThisCall := 0
+	if len(normalExclusiveKeys) > 0 {
+		skipped, err := txn.lockPessimisticKeyGroup(ctx, lockCtx, normalExclusiveKeys, false)
+		if err != nil {
+			if assignedPrimaryKey && lockedInThisCall == 0 {
+				txn.resetPrimary(false)
+			}
+			return err
+		}
+		lockedInThisCall += len(normalExclusiveKeys) - skipped
+	}
+
+	for _, key := range upgradeKeys {
+		skipped, err := txn.lockPessimisticKeyGroup(ctx, lockCtx, [][]byte{key}, true)
+		if err != nil {
+			if assignedPrimaryKey && lockedInThisCall == 0 {
+				txn.resetPrimary(false)
+			}
+			return err
+		}
+		lockedInThisCall += 1 - skipped
+	}
+
+	if assignedPrimaryKey && lockCtx.LockOnlyIfExists {
+		if totalKeys != 1 {
+			panic("LockOnlyIfExists only assigns the primary key when locking only one key")
+		}
+		txn.unsetPrimaryKeyIfNeeded(lockCtx)
+	}
+	return nil
+}
+
+// A shared lock must prewrite as Op_SharedLock in initKeysAndMutations.
+func (txn *KVTxn) checkSharedLockBuffer(ctx context.Context, key []byte, flags tikv.KeyFlags) error {
+	value, err := txn.GetMemBuffer().GetLocal(ctx, key)
+	if tikverr.IsErrNotFound(err) {
+		return nil // Flags only.
+	}
+	if err != nil {
+		return err
+	}
+	var filtered bool
+	if txn.kvFilter != nil {
+		filtered, err = txn.kvFilter.IsUnnecessaryKeyValue(key, value, flags)
+		if err != nil {
+			return err
+		}
+	}
+	if len(value) == 0 && filtered {
+		return errors.New("cannot acquire a shared lock on a filtered delete skipped by prewrite")
+	}
+	if !filtered && (len(value) > 0 || !flags.HasNewlyInserted()) {
+		return errors.New("buffered write requires an exclusive lock before a shared read")
+	}
+	return nil
+}
+
+>>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func(), keysInput ...[]byte) error {
 	if txn.interceptor != nil {
 		// User has called txn.SetRPCInterceptor() to explicitly set an interceptor, we
@@ -1326,9 +1705,32 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 	startTime := time.Now()
 	txn.mu.Lock()
 	defer txn.mu.Unlock()
+	if fn != nil {
+		defer fn()
+	}
 
+<<<<<<< HEAD
 	err = txn.exitAggressiveLockingIfInapplicable(ctx, lockCtx, keysInput)
 	if err != nil {
+=======
+	if err := txn.getTxnStateErr(); err != nil {
+		return err
+	}
+	if !txn.IsPessimistic() && txn.IsInAggressiveLockingMode() {
+		return errors.New("trying to perform aggressive locking in optimistic transaction")
+	}
+	if lockCtx.InShareMode && txn.IsPipelined() {
+		return errors.New("shared lock is not supported in pipelined transaction")
+	}
+	nativeSharedRead := lockCtx.InShareMode && lockCtx.AllowSharedLockPrimary
+	if nativeSharedRead && lockCtx.ForUpdateTS == 0 {
+		return errors.New("shared primary lock requires ForUpdateTS to be greater than zero")
+	}
+	if err := txn.exitAggressiveLockingIfInapplicable(ctx, lockCtx, keysInput); err != nil {
+		return err
+	}
+	if err := txn.waitForPendingRollbacks(ctx, lockCtx, keysInput, nativeSharedRead); err != nil {
+>>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 		return err
 	}
 
@@ -1367,6 +1769,7 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 			}
 		}
 	}()
+<<<<<<< HEAD
 	if fn != nil {
 		defer fn()
 	}
@@ -1374,6 +1777,8 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 	if !txn.IsPessimistic() && txn.IsInAggressiveLockingMode() {
 		return errors.New("trying to perform aggressive locking in optimistic transaction")
 	}
+=======
+>>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 
 	if lockCtx.InShareMode {
 		// create shared lock span in tracing.
@@ -1382,16 +1787,25 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 			defer span1.Finish()
 			ctx = opentracing.ContextWithSpan(ctx, span1)
 		}
+<<<<<<< HEAD
 
 		// Shared lock in aggressive locking mode is not supported.
 		if txn.IsInAggressiveLockingMode() {
 			txn.DoneAggressiveLocking(ctx)
 		}
+=======
+>>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 	}
 
 	memBuf := txn.us.GetMemBuffer()
 	// Avoid data race with concurrent updates to the memBuf
 	memBuf.RLock()
+<<<<<<< HEAD
+=======
+	upgradeKeys := make([][]byte, 0, len(keysInput))
+	enableSharedLockPrimary := false
+	hadPriorLock := false
+>>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 	for _, key := range keysInput {
 		// The value of lockedMap is only used by pessimistic transactions.
 		var valueExist, locked, lockedInShareMode, checkKeyExists bool
@@ -1400,11 +1814,33 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 			lockedInShareMode = flags.HasLockedInShareMode()
 			valueExist = flags.HasLockedValueExists()
 			checkKeyExists = flags.HasNeedCheckExists()
+			if lockCtx.InShareMode && txn.IsPessimistic() && (!locked || lockedInShareMode) {
+				if err := txn.checkSharedLockBuffer(ctx, key, flags); err != nil {
+					memBuf.RUnlock()
+					return err
+				}
+			}
 		}
 
+<<<<<<< HEAD
 		if lockedInShareMode && !lockCtx.InShareMode {
 			memBuf.RUnlock()
 			return errors.New("upgrading a shared lock to an exclusive lock is not supported")
+=======
+		if lockedInShareMode && nativeSharedRead {
+			enableSharedLockPrimary = true
+		}
+		upgradeCandidate := lockedInShareMode && !lockCtx.InShareMode
+		if upgradeCandidate {
+			if !txn.IsPessimistic() || (!txn.usesSharedLockPrimary && !lockCtx.AllowSharedLockUpgrade) {
+				memBuf.RUnlock()
+				return errors.New("upgrading a shared lock to an exclusive lock is not supported")
+			}
+			if txn.IsInAggressiveLockingMode() {
+				memBuf.RUnlock()
+				return errors.New("shared lock upgrade is not supported in aggressive/fair locking mode")
+			}
+>>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 		}
 
 		// If the key is locked in the current aggressive locking stage, override the information in memBuf.
@@ -1417,6 +1853,8 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 				locked = true
 				valueExist = entry.Value.Exists
 				isInLastAggressiveLockingStage = true
+				// The retry filter removes this lock even if it must be requested again.
+				hadPriorLock = true
 			}
 		}
 
@@ -1442,7 +1880,14 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 	}
 	memBuf.RUnlock()
 
+<<<<<<< HEAD
 	if len(keys) == 0 {
+=======
+	if len(keys) == 0 && len(upgradeKeys) == 0 {
+		if enableSharedLockPrimary {
+			txn.usesSharedLockPrimary = true
+		}
+>>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 		return nil
 	}
 	if lockCtx.LockOnlyIfExists {
@@ -1484,9 +1929,7 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 			}
 		}
 		if txn.committer.primaryKey == nil {
-			if lockCtx.InShareMode {
-				// TODO(slock): currently a shared locked key can not be selected as primary key, that is, some keys
-				// should be locked in exclusive mode before acquiring shared locks.
+			if lockCtx.InShareMode && !lockCtx.AllowSharedLockPrimary {
 				return errors.New("pessimistic lock in share mode requires primary key to be selected")
 			}
 			assignedPrimaryKey = true
@@ -1530,7 +1973,8 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 		// If the number of keys greater than 1, it can be on different region,
 		// concurrently execute on multiple regions may lead to deadlock.
 		txn.committer.isFirstLock = txn.lockedCnt == 0 && len(keys) == 1
-		err = txn.committer.pessimisticLockMutations(bo, lockCtx, lockWakeUpMode, &PlainMutations{keys: keys})
+		lockTracker := &pessimisticLockAttemptTracker{}
+		err = txn.committer.pessimisticLockMutations(bo, lockCtx, lockWakeUpMode, &PlainMutations{keys: keys}, false, lockTracker)
 		if lockCtx.Stats != nil && bo.GetTotalSleep() > 0 {
 			atomic.AddInt64(&lockCtx.Stats.BackoffTime, int64(bo.GetTotalSleep())*int64(time.Millisecond))
 			lockCtx.Stats.Mu.Lock()
@@ -1543,60 +1987,10 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 			}
 		}
 		if err != nil {
-			var unmarkKeys [][]byte
-			// Avoid data race with concurrent updates to the memBuf
-			memBuf.RLock()
-			for _, key := range keys {
-				if txn.us.HasPresumeKeyNotExists(key) {
-					unmarkKeys = append(unmarkKeys, key)
-				}
-			}
-			memBuf.RUnlock()
-			for _, key := range unmarkKeys {
-				txn.us.UnmarkPresumeKeyNotExists(key)
-			}
-			keyMayBeLocked := !tikverr.IsErrWriteConflict(err) && !tikverr.IsErrKeyExist(err)
-			// If there is only 1 key and lock fails, no need to do pessimistic rollback.
-			if len(keys) > 1 || keyMayBeLocked {
-				dl, isDeadlock := errors.Cause(err).(*tikverr.ErrDeadlock)
-				if isDeadlock {
-					if hashInKeys(dl.DeadlockKeyHash, keys) {
-						dl.IsRetryable = true
-					}
-					if lockCtx.OnDeadlock != nil {
-						// Call OnDeadlock before pessimistic rollback.
-						lockCtx.OnDeadlock(dl)
-					}
-				}
-
-				// TODO: It's possible that there are some locks successfully locked with conflict but the client didn't
-				//   receive the response due to RPC error. In case the lost LockedWithConflictTS > any received
-				//   LockedWithConflictTS, it might not be successfully rolled back here.
-				rollbackForUpdateTS := lockCtx.ForUpdateTS
-				if lockCtx.MaxLockedWithConflictTS > rollbackForUpdateTS {
-					rollbackForUpdateTS = lockCtx.MaxLockedWithConflictTS
-				}
-				wg := txn.asyncPessimisticRollback(ctx, allKeys, rollbackForUpdateTS)
-				txn.lockedCnt -= len(allKeys) - len(keys)
-				if txn.IsInAggressiveLockingMode() {
-					for _, k := range allKeys {
-						delete(txn.aggressiveLockingContext.currentLockedKeys, string(k))
-					}
-				}
-
-				if isDeadlock {
-					logutil.Logger(ctx).Debug("deadlock error received", zap.Uint64("startTS", txn.startTS), zap.Stringer("deadlockInfo", dl))
-					if dl.IsRetryable {
-						// Wait for the pessimistic rollback to finish before we retry the statement.
-						wg.Wait()
-						// Sleep a little, wait for the other transaction that blocked by this transaction to acquire the lock.
-						time.Sleep(time.Millisecond * 5)
-						if _, err := util.EvalFailpoint("SingleStmtDeadLockRetrySleep"); err == nil {
-							time.Sleep(300 * time.Millisecond)
-						}
-					}
-				}
-			}
+			err = txn.handlePessimisticLockError(
+				ctx, lockCtx, keys, allKeys, lockWakeUpMode,
+				lockTracker, false, hadPriorLock, err,
+			)
 			if assignedPrimaryKey {
 				// unset the primary key and stop heartbeat if we assigned primary key when failed to lock it.
 				txn.resetPrimary(false)
@@ -1662,12 +2056,18 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 			setLockMode := tikv.SetKeyLockedInExclusiveMode
 			if lockCtx.InShareMode && txn.IsPessimistic() {
 				setLockMode = tikv.SetKeyLockedInShareMode
+				if lockCtx.AllowSharedLockPrimary {
+					enableSharedLockPrimary = true
+				}
 			}
 			memBuf.UpdateFlags(key, tikv.SetKeyLocked, tikv.DelNeedCheckExists, setValExists, setLockMode)
 		}
 	}
 	if err != nil {
 		return err
+	}
+	if enableSharedLockPrimary {
+		txn.usesSharedLockPrimary = true
 	}
 
 	// Update statistics information.
@@ -1741,7 +2141,7 @@ func (txn *KVTxn) selectPrimaryForPessimisticLock(sortedKeys [][]byte) {
 			txn.aggressiveLockingContext.primaryKey = sortedKeys[0]
 		}
 	} else {
-		txn.committer.primaryKey = sortedKeys[0]
+		txn.committer.primaryKey = bytes.Clone(sortedKeys[0])
 	}
 }
 
@@ -1806,51 +2206,331 @@ func newCleanupBackoffer(ctx context.Context, maxSleep int, vars *tikv.Variables
 	return retry.NewBackofferWithVars(ctx, maxSleep, &cleanupVars)
 }
 
+type pessimisticRollbackResult struct {
+	done             chan struct{}
+	err              error  // published by closing done
+	soleKey          []byte // Only a single-key rollback identifies a key without an overlap.
+	forUpdateTS      uint64
+	isShared         bool
+	abortSharedOnErr bool
+}
+
+func (r *pessimisticRollbackResult) sharedLockAbortErr(startTS uint64, key []byte) error {
+	lost := tikverr.ExtractKeyErr(&kvrpcpb.KeyError{
+		SharedLockLost: &kvrpcpb.SharedLockLost{
+			StartTs: startTS,
+			Key:     bytes.Clone(key),
+		},
+	})
+	// Wrap only the lost lock so a retryable rollback error cannot trigger a retry.
+	if redact.NeedRedact() {
+		return errors.WithMessagef(lost, "pessimistic rollback failed (%T)", errors.Cause(r.err))
+	}
+	return errors.WithMessagef(lost, "pessimistic rollback failed (%v)", r.err)
+}
+
+func (txn *KVTxn) rollbackDoneErr(rollback *pessimisticRollbackResult, key []byte, abortSharedOnErr bool) error {
+	if rollback.err == nil {
+		return nil
+	}
+	if abortSharedOnErr {
+		return txn.setSharedLockAbort(rollback.sharedLockAbortErr(txn.startTS, key))
+	}
+	return rollback.err
+}
+
+func (txn *KVTxn) waitForRollback(
+	ctx context.Context,
+	lockCtx *tikv.LockCtx,
+	rollback *pessimisticRollbackResult,
+	key []byte,
+	abortSharedOnErr, respectLockWaitBudget bool,
+) error {
+	select {
+	case <-rollback.done:
+		return txn.rollbackDoneErr(rollback, key, abortSharedOnErr)
+	default:
+	}
+
+	// Commit only observes its context. Statement cleanup observes execution
+	// deadlines and kill signals, but only a new lock consumes the lock budget.
+	var deadline time.Time
+	now := time.Now()
+	if lockCtx != nil {
+		deadline = lockCtx.MaxExecutionDeadline
+		if err := checkMaxExecutionTimeExceeded(lockCtx, now); err != nil {
+			return err
+		}
+	}
+	if respectLockWaitBudget {
+		wait := lockCtx.LockWaitTime()
+		if wait == tikv.LockNoWait {
+			return errors.WithStack(tikverr.ErrLockAcquireFailAndNoWaitSet)
+		}
+		if wait != tikv.LockAlwaysWait {
+			if lockCtx.WaitStartTime.IsZero() {
+				lockCtx.WaitStartTime = now
+			}
+			lockDeadline := lockCtx.WaitStartTime.Add(time.Duration(wait) * time.Millisecond)
+			if wait == 0 || !now.Before(lockDeadline) {
+				return errors.WithStack(tikverr.ErrLockWaitTimeout)
+			}
+			if deadline.IsZero() || lockDeadline.Before(deadline) {
+				deadline = lockDeadline
+			}
+		}
+	}
+	var deadlineCh <-chan time.Time
+	if !deadline.IsZero() {
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		deadlineCh = timer.C
+	}
+	var killBo *retry.Backoffer
+	var killCh <-chan time.Time
+	if lockCtx != nil && txn.vars != nil && (txn.vars.Killed != nil || txn.vars.KillSignalHandler != nil) {
+		killBo = retry.NewBackofferWithVars(ctx, 0, txn.vars)
+		if err := killBo.CheckKilled(); err != nil {
+			return err
+		}
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		killCh = ticker.C
+	}
+	for {
+		select {
+		case <-rollback.done:
+			if deadline.IsZero() || time.Now().Before(deadline) {
+				return txn.rollbackDoneErr(rollback, key, abortSharedOnErr)
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-killCh:
+			if err := killBo.CheckKilled(); err != nil {
+				return err
+			}
+			continue
+		case <-deadlineCh:
+		}
+		// Both channels may be ready. A published rollback failure takes
+		// precedence over timeout, but a successful rollback cannot extend the budget.
+		select {
+		case <-rollback.done:
+			if err := txn.rollbackDoneErr(rollback, key, abortSharedOnErr); err != nil {
+				return err
+			}
+		default:
+		}
+		if err := checkMaxExecutionTimeExceeded(lockCtx, deadline); err != nil {
+			return err
+		}
+		return errors.WithStack(tikverr.ErrLockWaitTimeout)
+	}
+}
+
+// Wait for any in-flight asynchronous pessimistic rollbacks (from either normal
+// multi-key lock failures or aggressive locking retries) that could interfere
+// with the keys being locked.
+func (txn *KVTxn) waitForPendingRollbacks(ctx context.Context, lockCtx *tikv.LockCtx, keys [][]byte, nativeSharedRead bool) (err error) {
+	if txn.pendingRollbacksCount.Load() == 0 || len(keys) == 0 {
+		return nil
+	}
+	abortSharedOnErr := nativeSharedRead || txn.usesSharedLockPrimary
+	txn.pendingRollbacks.Range(func(batchVal, keySet any) bool {
+		batch := batchVal.(*pessimisticRollbackResult)
+		if !batch.isShared &&
+			!lockCtx.InShareMode &&
+			!lockCtx.LockOnlyIfExists &&
+			lockCtx.ForUpdateTS != 0 &&
+			batch.forUpdateTS != 0 &&
+			lockCtx.ForUpdateTS > batch.forUpdateTS {
+			return true
+		}
+		rolledBackKeys := keySet.(map[string]struct{})
+		for _, key := range keys {
+			if _, overlaps := rolledBackKeys[string(key)]; !overlaps {
+				continue
+			}
+			if !batch.isShared && !batch.abortSharedOnErr {
+				// A newer unconditional exclusive lock supersedes the rollback
+				// on this key only. Other keys in the batch can still overlap.
+				memBuf := txn.us.GetMemBuffer()
+				memBuf.RLock()
+				flags, flagErr := memBuf.GetFlags(key)
+				memBuf.RUnlock()
+				if flagErr == nil && flags.HasLocked() && !flags.HasLockedInShareMode() {
+					continue
+				}
+			}
+			err = txn.waitForRollback(ctx, lockCtx, batch, key, abortSharedOnErr || batch.abortSharedOnErr, true)
+			if err == nil {
+				err = txn.getTxnStateErr()
+			}
+			break
+		}
+		return err == nil
+	})
+	return err
+}
+
+func (txn *KVTxn) waitSharedAbortPendingRollbacks(ctx context.Context) (err error) {
+	txn.pendingRollbacks.Range(func(batchVal, _ any) bool {
+		batch := batchVal.(*pessimisticRollbackResult)
+		if !batch.abortSharedOnErr {
+			return true
+		}
+		select {
+		case <-batch.done:
+			return true
+		default:
+		}
+		select {
+		case <-batch.done:
+			return true
+		case <-ctx.Done():
+			err = ctx.Err()
+			return false
+		}
+	})
+	return err
+}
+
+func (txn *KVTxn) waitCommitPendingRollbacks(ctx context.Context, mutations CommitterMutations, forUpdateTS uint64) (err error) {
+	txn.pendingRollbacks.Range(func(batchVal, keySet any) bool {
+		batch := batchVal.(*pessimisticRollbackResult)
+		rolledBackKeys := keySet.(map[string]struct{})
+		for i := 0; i < mutations.Len(); i++ {
+			key := mutations.GetKey(i)
+			if _, overlaps := rolledBackKeys[string(key)]; !overlaps {
+				continue
+			}
+			// A newer exclusive pessimistic lock already superseded an older
+			// non-shared rollback on this key.
+			if !batch.isShared &&
+				mutations.IsPessimisticLock(i) &&
+				mutations.GetOp(i) != kvrpcpb.Op_SharedLock &&
+				forUpdateTS > 0 && batch.forUpdateTS > 0 && forUpdateTS > batch.forUpdateTS {
+				continue
+			}
+			err = txn.waitForRollback(ctx, nil, batch, key, txn.usesSharedLockPrimary || batch.abortSharedOnErr, false)
+			break
+		}
+		return err == nil
+	})
+	return err
+}
+
 // asyncPessimisticRollback rollbacks pessimistic locks of the current transaction on the specified keys asynchronously.
 // Pessimistic locks on specified keys with its forUpdateTS <= specifiedForUpdateTS will be unlocked. If 0 is passed
 // to specifiedForUpdateTS, the current forUpdateTS of the current transaction will be used.
-func (txn *KVTxn) asyncPessimisticRollback(ctx context.Context, keys [][]byte, specifiedForUpdateTS uint64) *sync.WaitGroup {
+func (txn *KVTxn) asyncPessimisticRollback(ctx context.Context, keys [][]byte, specifiedForUpdateTS uint64) <-chan struct{} {
+	return txn.startAsyncPessimisticRollback(ctx, keys, specifiedForUpdateTS, false, false).done
+}
+
+func (txn *KVTxn) startAsyncPessimisticRollback(
+	ctx context.Context,
+	keys [][]byte,
+	specifiedForUpdateTS uint64,
+	isShared bool,
+	abortSharedOnErr bool,
+) *pessimisticRollbackResult {
+	if len(keys) == 0 {
+		done := make(chan struct{})
+		close(done)
+		return &pessimisticRollbackResult{done: done}
+	}
 	// Clone a new committer for execute in background.
 	committer := &twoPhaseCommitter{
 		store:       txn.committer.store,
 		sessionID:   txn.committer.sessionID,
 		startTS:     txn.committer.startTS,
 		forUpdateTS: txn.committer.forUpdateTS,
-		primaryKey:  txn.committer.primaryKey,
+		primaryKey:  bytes.Clone(txn.committer.primaryKey),
 		isInternal:  txn.isInternal(),
 	}
 	if specifiedForUpdateTS > committer.forUpdateTS {
 		committer.forUpdateTS = specifiedForUpdateTS
 	}
-	wg := new(sync.WaitGroup)
-	wg.Add(1)
+	totalBytes := 0
+	for _, key := range keys {
+		totalBytes += len(key)
+	}
+	buf := make([]byte, 0, totalBytes)
+	rollbackKeys := make([][]byte, len(keys))
+	keySet := make(map[string]struct{}, len(keys))
+	for i, key := range keys {
+		start := len(buf)
+		buf = append(buf, key...)
+		cloned := buf[start:len(buf):len(buf)]
+		rollbackKeys[i] = cloned
+		keySet[string(cloned)] = struct{}{}
+	}
+	result := &pessimisticRollbackResult{
+		done:             make(chan struct{}),
+		forUpdateTS:      committer.forUpdateTS,
+		isShared:         isShared,
+		abortSharedOnErr: abortSharedOnErr,
+	}
+	if len(rollbackKeys) == 1 {
+		result.soleKey = rollbackKeys[0]
+	}
+	txn.pendingRollbacks.Store(result, keySet)
+	txn.pendingRollbacksCount.Add(1)
+	// Detach from statement cancellation (for example BatchPointGet's deferred
+	// timeout cancel or RPCCanceller after LockKeys returns a retryable error)
+	// while retaining request metadata and bounding cleanup by store shutdown and backoff.
+	cleanupCtx := context.WithValue(context.WithoutCancel(ctx), locate.RPCCancellerCtxKey{}, nil)
+	var stopStoreCancel func() bool
+	var cancelCleanup context.CancelFunc
+	if storeCtx := txn.store.Ctx(); storeCtx != nil {
+		cleanupCtx, cancelCleanup = context.WithCancel(cleanupCtx)
+		stopStoreCancel = context.AfterFunc(storeCtx, cancelCleanup)
+		if storeCtx.Err() != nil {
+			stopStoreCancel()
+			cancelCleanup()
+		}
+	}
 	txn.store.WaitGroup().Add(1)
 	go func() {
 		defer txn.store.WaitGroup().Done()
+		if stopStoreCancel != nil {
+			defer func() {
+				stopStoreCancel()
+				cancelCleanup()
+			}()
+		}
+		defer func() {
+			if result.err == nil {
+				if _, loaded := txn.pendingRollbacks.LoadAndDelete(result); loaded {
+					txn.pendingRollbacksCount.Add(-1)
+				}
+			} else if abortSharedOnErr {
+				txn.setSharedLockAbort(result.sharedLockAbortErr(txn.startTS, result.soleKey))
+			}
+			close(result.done)
+		}()
 		if val, err := util.EvalFailpoint("beforeAsyncPessimisticRollback"); err == nil {
 			if s, ok := val.(string); ok {
 				switch s {
 				case "skip":
-					logutil.Logger(ctx).Info("[failpoint] injected skip async pessimistic rollback",
+					logutil.Logger(cleanupCtx).Info("[failpoint] injected skip async pessimistic rollback",
 						zap.Uint64("txnStartTS", txn.startTS))
-					wg.Done()
 					return
 				case "delay":
 					duration := time.Duration(rand.Int63n(int64(time.Second) * 2))
-					logutil.Logger(ctx).Info("[failpoint] injected delay before async pessimistic rollback",
+					logutil.Logger(cleanupCtx).Info("[failpoint] injected delay before async pessimistic rollback",
 						zap.Uint64("txnStartTS", txn.startTS), zap.Duration("duration", duration))
 					time.Sleep(duration)
 				}
 			}
 		}
 
-		err := committer.pessimisticRollbackMutations(newCleanupBackoffer(ctx, pessimisticRollbackMaxBackoff, txn.vars), &PlainMutations{keys: keys})
-		if err != nil {
-			logutil.Logger(ctx).Warn("[kv] pessimisticRollback failed.", zap.Error(err))
+		result.err = committer.pessimisticRollbackMutations(newCleanupBackoffer(cleanupCtx, pessimisticRollbackMaxBackoff, txn.vars), &PlainMutations{keys: rollbackKeys})
+		if result.err != nil {
+			logutil.Logger(cleanupCtx).Warn("[kv] pessimisticRollback failed.", zap.Uint64("startTS", txn.startTS), zap.Error(result.err))
 		}
-		wg.Done()
 	}()
-	return wg
+	return result
 }
 
 func hashInKeys(deadlockKeyHash uint64, keys [][]byte) bool {
@@ -1862,9 +2542,10 @@ func hashInKeys(deadlockKeyHash uint64, keys [][]byte) bool {
 	return false
 }
 
-// IsReadOnly checks if the transaction has only performed read operations.
+// IsReadOnly reports whether the caller can safely skip Commit.
 func (txn *KVTxn) IsReadOnly() bool {
-	return !txn.us.GetMemBuffer().Dirty() && !txn.aggressiveLockingDirty.Load()
+	return !txn.us.GetMemBuffer().Dirty() && !txn.aggressiveLockingDirty.Load() &&
+		txn.pendingRollbacksCount.Load() == 0 && txn.getSharedLockAbortErr() == nil
 }
 
 // StartTS returns the transaction start timestamp.

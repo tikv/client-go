@@ -131,6 +131,41 @@ func (d *ErrDeadlock) Error() string {
 	return d.String()
 }
 
+<<<<<<< HEAD
+=======
+// String redacts a copy so deadlock callbacks and history retain the original keys.
+func (d *ErrDeadlock) String() string {
+	if d == nil || d.Deadlock == nil {
+		return "<nil>"
+	}
+	if !redact.NeedRedact() {
+		return d.Deadlock.String()
+	}
+	cloned := proto.Clone(d.Deadlock).(*kvrpcpb.Deadlock)
+	redact.RedactKeyErrIfNecessary(&kvrpcpb.KeyError{Deadlock: cloned})
+	return cloned.String()
+}
+
+// ErrLockUpgradeConflict wraps *kvrpcpb.LockUpgradeConflict to implement the error interface.
+type ErrLockUpgradeConflict struct {
+	*kvrpcpb.LockUpgradeConflict
+}
+
+func (e *ErrLockUpgradeConflict) Error() string {
+	return fmt.Sprintf("lock upgrade conflict { %s }", e.String())
+}
+
+// ErrSharedLockLost wraps *kvrpcpb.SharedLockLost to report a transaction-fatal
+// indication that shared-lock ownership may have been lost during an upgrade.
+type ErrSharedLockLost struct {
+	*kvrpcpb.SharedLockLost
+}
+
+func (e *ErrSharedLockLost) Error() string {
+	return fmt.Sprintf("shared lock lost { %s }", e.String())
+}
+
+>>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 // PDError wraps *pdpb.Error to implement the error interface.
 type PDError struct {
 	Err *pdpb.Error

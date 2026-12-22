@@ -51,10 +51,161 @@ func (suite *testCodecV2Suite) SetupSuite() {
 
 func (suite *testCodecV2Suite) TestEncodeRequest() {
 	re := suite.Require()
+<<<<<<< HEAD
 	req := &tikvrpc.Request{
 		Type: tikvrpc.CmdRawGet,
 		Req: &kvrpcpb.RawGetRequest{
 			Key: []byte("key"),
+=======
+	requests := []struct {
+		name     string
+		req      *tikvrpc.Request
+		validate func(*tikvrpc.Request)
+	}{
+		{
+			name: "CmdRawGet",
+			req: &tikvrpc.Request{
+				Type: tikvrpc.CmdRawGet,
+				Req: &kvrpcpb.RawGetRequest{
+					Key: []byte("key"),
+				},
+			},
+			validate: func(encoded *tikvrpc.Request) {
+				re.Equal(append(keyspacePrefix, []byte("key")...), encoded.RawGet().Key)
+			},
+		},
+		{
+			name: "CmdPessimisticLockUpgrade",
+			req: &tikvrpc.Request{
+				Type: tikvrpc.CmdPessimisticLock,
+				Req: &kvrpcpb.PessimisticLockRequest{
+					IsSharedLockUpgrade: true,
+					PrimaryLock:         []byte("primary"),
+					Mutations:           []*kvrpcpb.Mutation{{Op: kvrpcpb.Op_PessimisticLock, Key: []byte("secondary")}},
+				},
+			},
+			validate: func(encoded *tikvrpc.Request) {
+				lock := encoded.PessimisticLock()
+				re.True(lock.IsSharedLockUpgrade)
+				re.Equal(append(keyspacePrefix, []byte("primary")...), lock.PrimaryLock)
+				re.Equal([]*kvrpcpb.Mutation{{Op: kvrpcpb.Op_PessimisticLock, Key: append(keyspacePrefix, []byte("secondary")...)}}, lock.Mutations)
+			},
+		},
+		{
+			name: "CmdCommitWithOutPrimaryKey",
+			req: &tikvrpc.Request{
+				Type: tikvrpc.CmdCommit,
+				Req: &kvrpcpb.CommitRequest{
+					Keys: [][]byte{[]byte("key1"), []byte("key2")},
+				},
+			},
+			validate: func(encoded *tikvrpc.Request) {
+				re.Equal([][]byte{
+					append(keyspacePrefix, []byte("key1")...),
+					append(keyspacePrefix, []byte("key2")...),
+				}, encoded.Commit().Keys)
+				re.Empty(encoded.Commit().PrimaryKey)
+			},
+		},
+		{
+			name: "CmdCommitWithPrimaryKey",
+			req: &tikvrpc.Request{
+				Type: tikvrpc.CmdCommit,
+				Req: &kvrpcpb.CommitRequest{
+					Keys:       [][]byte{[]byte("key1"), []byte("key2")},
+					PrimaryKey: []byte("key1"),
+				},
+			},
+			validate: func(encoded *tikvrpc.Request) {
+				re.Equal([][]byte{
+					append(keyspacePrefix, []byte("key1")...),
+					append(keyspacePrefix, []byte("key2")...),
+				}, encoded.Commit().Keys)
+				re.Equal(append(keyspacePrefix, []byte("key1")...), encoded.Commit().PrimaryKey)
+			},
+		},
+		{
+			name: "CmdFlush",
+			req: &tikvrpc.Request{
+				Type: tikvrpc.CmdFlush,
+				Req: &kvrpcpb.FlushRequest{
+					Mutations: []*kvrpcpb.Mutation{
+						{
+							Op:  kvrpcpb.Op_Put,
+							Key: []byte("key1"),
+						},
+						{
+							Op:  kvrpcpb.Op_Del,
+							Key: []byte("key2"),
+						},
+					},
+					PrimaryKey: []byte("primary"),
+				},
+			},
+			validate: func(encoded *tikvrpc.Request) {
+				re.Len(encoded.Flush().Mutations, 2)
+				re.Equal(append(keyspacePrefix, []byte("key1")...), encoded.Flush().Mutations[0].Key)
+				re.Equal(append(keyspacePrefix, []byte("key2")...), encoded.Flush().Mutations[1].Key)
+				re.Equal(append(keyspacePrefix, []byte("primary")...), encoded.Flush().PrimaryKey)
+			},
+		},
+		{
+			name: "CmdBufferBatchGet",
+			req: &tikvrpc.Request{
+				Type: tikvrpc.CmdBufferBatchGet,
+				Req: &kvrpcpb.BufferBatchGetRequest{
+					Keys: [][]byte{[]byte("key1"), []byte("key2")},
+				},
+			},
+			validate: func(encoded *tikvrpc.Request) {
+				re.Equal([][]byte{
+					append(keyspacePrefix, []byte("key1")...),
+					append(keyspacePrefix, []byte("key2")...),
+				}, encoded.BufferBatchGet().Keys)
+			},
+		},
+		{
+			name: "CmdFlashbackToVersion",
+			req: &tikvrpc.Request{
+				Type: tikvrpc.CmdFlashbackToVersion,
+				Req: &kvrpcpb.FlashbackToVersionRequest{
+					StartKey: []byte("start"),
+				},
+			},
+			validate: func(encoded *tikvrpc.Request) {
+				re.Equal(append(keyspacePrefix, []byte("start")...), encoded.FlashbackToVersion().StartKey)
+				re.Equal(keyspaceEndKey, encoded.FlashbackToVersion().EndKey)
+			},
+		},
+		{
+			name: "CmdPrepareFlashbackToVersion",
+			req: &tikvrpc.Request{
+				Type: tikvrpc.CmdPrepareFlashbackToVersion,
+				Req: &kvrpcpb.PrepareFlashbackToVersionRequest{
+					StartKey: []byte("prepare-start"),
+				},
+			},
+			validate: func(encoded *tikvrpc.Request) {
+				re.Equal(append(keyspacePrefix, []byte("prepare-start")...), encoded.PrepareFlashbackToVersion().StartKey)
+				re.Equal(keyspaceEndKey, encoded.PrepareFlashbackToVersion().EndKey)
+			},
+		},
+		{
+			name: "CmdCompact",
+			req: &tikvrpc.Request{
+				Type: tikvrpc.CmdCompact,
+				Req: &kvrpcpb.CompactRequest{
+					StartKey: []byte("compact-start"),
+				},
+			},
+			validate: func(encoded *tikvrpc.Request) {
+				// Compact cursors are TiFlash RowKeyValue cursors, not API v2 storage keys.
+				// TiFlash carries API v2 context separately through ApiVersion and KeyspaceId.
+				re.Equal([]byte("compact-start"), encoded.Compact().StartKey)
+				re.Equal(kvrpcpb.APIVersion_V2, encoded.Compact().ApiVersion)
+				re.Equal(testKeyspaceID, encoded.Compact().GetKeyspaceId())
+			},
+>>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 		},
 	}
 	req.ApiVersion = kvrpcpb.APIVersion_V2

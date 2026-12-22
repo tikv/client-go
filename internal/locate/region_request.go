@@ -88,6 +88,10 @@ func LoadShuttingDown() uint32 {
 	return atomic.LoadUint32(&shuttingDown)
 }
 
+// SharedLockWaitQueueFullReason is the ServerIsBusy reason TiKV returns when a
+// key's shared-lock wait queue is full.
+const SharedLockWaitQueueFullReason = "shared lock wait queue is full"
+
 // RegionRequestSender sends KV/Cop requests to tikv server. It handles network
 // errors and some region errors internally.
 //
@@ -113,11 +117,16 @@ type RegionRequestSender struct {
 	readTSValidator   oracle.ReadTSValidator
 	storeAddr         string
 	rpcError          error
+	rpcDispatched     bool
 	replicaSelector   *replicaSelector
 	failStoreIDs      map[uint64]struct{}
 	failProxyStoreIDs map[uint64]struct{}
 	Stats             *RegionRequestRuntimeStats
 	AccessStats       *ReplicaAccessStats
+	// ReturnOnSharedLockWaitQueueFull returns ServerIsBusy directly when TiKV
+	// reports SharedLockWaitQueueFullReason so pessimistic lock callers can apply
+	// their own lock-wait budget.
+	ReturnOnSharedLockWaitQueueFull bool
 }
 
 func (s *RegionRequestSender) String() string {
@@ -438,6 +447,12 @@ func (s *RegionRequestSender) SetStoreAddr(addr string) {
 // GetStoreAddr returns the dest store address.
 func (s *RegionRequestSender) GetStoreAddr() string {
 	return s.storeAddr
+}
+
+// RPCDispatched reports whether any attempt in the last SendReqCtx reached
+// the client. A later local rejection does not rule out an earlier send.
+func (s *RegionRequestSender) RPCDispatched() bool {
+	return s.rpcDispatched
 }
 
 // GetRPCError returns the RPC error.
@@ -1132,6 +1147,10 @@ func (s *sendReqState) send() (canceled bool) {
 	if !injectFailOnSend {
 		s.vars.blamedAtSend = storeBlamesRequestGroup(rpcCtx.Store, req)
 		start := time.Now()
+		// An async retry can run after SendReqCtx has returned its result.
+		if !s.rpcDispatched {
+			s.rpcDispatched = true
+		}
 		s.vars.resp, s.vars.err = s.client.SendRequest(ctx, sendToAddr, req, s.args.timeout)
 		rpcDuration := time.Since(start)
 		if s.replicaSelector != nil {
@@ -1380,8 +1399,11 @@ func (s *RegionRequestSender) SendReqCtx(
 	retryTimes int,
 	err error,
 ) {
+	s.rpcDispatched = false
 	if et == tikvrpc.TiKV {
 		if _, fpErr := util.EvalFailpoint("useSendReqAsync"); fpErr == nil {
+			// The async attempt may outlive the caller.
+			s.rpcDispatched = true
 			var asyncResp *tikvrpc.Response
 			var asyncErr error
 			hack.Cold(func() {
@@ -2000,6 +2022,9 @@ func (s *RegionRequestSender) onRegionError(
 	}
 
 	if serverIsBusy := regionErr.GetServerIsBusy(); serverIsBusy != nil {
+		if s.ReturnOnSharedLockWaitQueueFull && serverIsBusy.GetReason() == SharedLockWaitQueueFullReason {
+			return false, nil
+		}
 		// A blamed tenant is excluded: its deadline went on a queue of its own
 		// making, so it takes the backoff path below rather than retrying the
 		// same overloaded leader straight away.
