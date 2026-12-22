@@ -864,6 +864,35 @@ func TestSharedRollbackCompletionAtDeadline(t *testing.T) {
 	})
 }
 
+func TestPessimisticLockResolvingScope(t *testing.T) {
+	m := newSharedPrimaryMock(t)
+	m.store.resolver = txnlock.NewLockResolver(m.store)
+	defer m.store.resolver.Close()
+	key, primary := []byte("blocked"), []byte("holder-primary")
+	holderTS := m.txn.StartTS() - 1
+	var duringResolve []txnlock.ResolvingLock
+	m.onStatus = func(*kvrpcpb.CheckTxnStatusRequest) (*tikvrpc.Response, error) {
+		duringResolve = m.store.GetLockResolver().Resolving()
+		return &tikvrpc.Response{Resp: &kvrpcpb.CheckTxnStatusResponse{LockTtl: 60000}}, nil
+	}
+	m.onLock = func(context.Context, *tikvrpc.Request) (*tikvrpc.Response, error) {
+		if m.lockCalls.Load() == 1 {
+			info := &kvrpcpb.LockInfo{Key: key, PrimaryLock: primary, LockVersion: holderTS,
+				LockType: kvrpcpb.Op_PessimisticLock, LockTtl: 60000}
+			return lockResp(&kvrpcpb.PessimisticLockResponse{Errors: []*kvrpcpb.KeyError{{Locked: info}}}), nil
+		}
+		// The retry is still waiting for TiKV's response.
+		assert.Empty(t, m.store.GetLockResolver().Resolving())
+		return lockResp(&kvrpcpb.PessimisticLockResponse{}), nil
+	}
+
+	require.NoError(t, m.txn.LockKeys(context.Background(), xLockCtx(m.txn.StartTS()+1, kv.LockAlwaysWait), key))
+	require.Equal(t, int32(2), m.lockCalls.Load())
+	require.Equal(t, []txnlock.ResolvingLock{{
+		TxnID: m.txn.StartTS(), LockTxnID: holderTS, Key: key, Primary: primary,
+	}}, duringResolve)
+}
+
 // LockWaitTime==0 sends NOWAIT, skips CheckTxnStatus for recent locks, and retries only if all blockers expired.
 func TestZeroLockWaitBudget(t *testing.T) {
 	for _, tc := range []struct {

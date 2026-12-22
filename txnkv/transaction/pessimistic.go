@@ -168,9 +168,8 @@ func (action actionPessimisticRollback) tiKVTxnRegionsNumHistogram() prometheus.
 }
 
 type diagnosticContext struct {
-	resolvingRecordToken *int
-	sender               *locate.RegionRequestSender
-	reqDuration          time.Duration
+	sender      *locate.RegionRequestSender
+	reqDuration time.Duration
 }
 
 func (action actionPessimisticLock) handleSingleBatch(
@@ -227,11 +226,6 @@ func (action actionPessimisticLock) handleSingleBatch(
 	}
 	lockWaitStartTime := action.WaitStartTime
 	diagCtx := diagnosticContext{}
-	defer func() {
-		if diagCtx.resolvingRecordToken != nil {
-			c.store.GetLockResolver().ResolveLocksDone(c.startTS, *diagCtx.resolvingRecordToken)
-		}
-	}()
 	for {
 		if err := bo.GetCtx().Err(); err != nil {
 			return err
@@ -458,11 +452,11 @@ func (action actionPessimisticLock) handlePessimisticLockResponseNormalMode(
 	if err != nil {
 		return true, err
 	}
-	return action.resolveLocksAndCheckBudget(c, bo, locks, skippedLive, diagCtx)
+	return action.resolveLocksAndCheckBudget(c, bo, locks, skippedLive)
 }
 
 func (action actionPessimisticLock) resolveLocksAndCheckBudget(
-	c *twoPhaseCommitter, bo *retry.Backoffer, locks []*txnlock.Lock, skippedLive bool, diagCtx *diagnosticContext,
+	c *twoPhaseCommitter, bo *retry.Backoffer, locks []*txnlock.Lock, skippedLive bool,
 ) (finished bool, err error) {
 	if len(locks) == 0 {
 		// All blockers were recently updated (or our own S). Skipping the
@@ -475,12 +469,6 @@ func (action actionPessimisticLock) resolveLocksAndCheckBudget(
 
 	// Because we already waited on tikv, no need to Backoff here.
 	// tikv default will wait 3s(also the maximum wait value) when lock error occurs
-	if diagCtx.resolvingRecordToken == nil {
-		token := c.store.GetLockResolver().RecordResolvingLocks(locks, c.startTS)
-		diagCtx.resolvingRecordToken = &token
-	} else {
-		c.store.GetLockResolver().UpdateResolvingLocks(locks, c.startTS, *diagCtx.resolvingRecordToken)
-	}
 	resolveLockOpts := txnlock.ResolveLocksOptions{
 		CallerStartTS:            0,
 		Locks:                    locks,
@@ -489,7 +477,11 @@ func (action actionPessimisticLock) resolveLocksAndCheckBudget(
 	if action.Stats != nil {
 		resolveLockOpts.Detail = &action.Stats.ResolveLock
 	}
-	resolveLockRes, err := c.store.GetLockResolver().ResolveLocksWithOpts(bo, resolveLockOpts)
+	// Stop reporting these locks before the next RPC waits in TiKV.
+	resolver := c.store.GetLockResolver()
+	token := resolver.RecordResolvingLocks(locks, c.startTS)
+	defer resolver.ResolveLocksDone(c.startTS, token)
+	resolveLockRes, err := resolver.ResolveLocksWithOpts(bo, resolveLockOpts)
 	if err != nil {
 		return true, err
 	}
@@ -613,7 +605,7 @@ func (action actionPessimisticLock) handlePessimisticLockResponseForceLockMode(
 	}
 
 	if isMutationFailed {
-		return action.resolveLocksAndCheckBudget(c, bo, locks, skippedLive, diagCtx)
+		return action.resolveLocksAndCheckBudget(c, bo, locks, skippedLive)
 	}
 
 	if len(locks) != 0 {
