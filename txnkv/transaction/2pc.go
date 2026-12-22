@@ -65,6 +65,7 @@ import (
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/txnkv/txnlock"
 	"github.com/tikv/client-go/v2/util"
+	"github.com/tikv/client-go/v2/util/intest"
 	"github.com/tikv/client-go/v2/util/redact"
 	atomicutil "go.uber.org/atomic"
 	zap "go.uber.org/zap"
@@ -752,6 +753,20 @@ func (c *twoPhaseCommitter) initKeysAndMutations(ctx context.Context) error {
 			zap.Int("checks", checkCnt),
 			zap.Uint64("txnStartTS", txn.startTS))
 		return errors.New(msg)
+	}
+	// A previously selected pessimistic primary must remain in the
+	// mutation list even if its data mutation is filtered out.
+	if intest.InTest && c.isPessimistic && len(c.primaryKey) > 0 {
+		found := false
+		for i := range c.mutations.Len() {
+			if bytes.Equal(c.mutations.GetKey(i), c.primaryKey) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			panic("pessimistic transaction primary missing from commit mutations")
+		}
 	}
 	c.txnSize = size
 
