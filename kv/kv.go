@@ -32,12 +32,13 @@ import (
 	"github.com/tikv/client-go/v2/util"
 )
 
-// ReturnedValue pairs the Value and AlreadyLocked flag for PessimisticLock return values result.
+// ReturnedValue pairs a locked value with its commit TS, which can differ
+// from the conflict TS reported by Force Lock.
 type ReturnedValue struct {
-	ValueCommitTS        uint64
 	Value                []byte
-	Exists               bool
+	ValueCommitTS        uint64
 	LockedWithConflictTS uint64
+	Exists               bool
 	AlreadyLocked        bool
 }
 

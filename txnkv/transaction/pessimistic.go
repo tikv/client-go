@@ -397,21 +397,17 @@ func missingLockVersion() error {
 	return errors.New("pessimistic lock response missing row version")
 }
 
-// storeLockResult runs under ValuesLock when collecting responses. Force
-// Lock can return a conflicting value even without ReturnValues.
-func (action actionPessimisticLock) storeLockResult(versions *RowVersions, m *kvrpcpb.Mutation, v kv.ReturnedValue, returned, collect bool) error {
-	if versions != nil && (!action.LockOnlyIfExists || v.Exists) {
-		if returned {
-			if v.Exists && v.ValueCommitTS == 0 {
-				return missingLockVersion()
-			}
-			versions.recordLockedVersion(m.Key, v.ValueCommitTS)
-		} else if m.ExpectedRowVersion != nil {
-			versions.recordLockedVersion(m.Key, m.ExpectedRowVersion.CommitTs)
-		}
+func (action actionPessimisticLock) recordLockVersion(versions *RowVersions, m *kvrpcpb.Mutation, v kv.ReturnedValue, hasValueResult bool) error {
+	if versions == nil || (action.LockOnlyIfExists && !v.Exists) {
+		return nil
 	}
-	if collect {
-		action.Values[string(m.Key)] = v
+	if hasValueResult {
+		if v.Exists && v.ValueCommitTS == 0 {
+			return missingLockVersion()
+		}
+		versions.recordLockedVersion(m.Key, v.ValueCommitTS)
+	} else if m.ExpectedRowVersion != nil {
+		versions.recordLockedVersion(m.Key, m.ExpectedRowVersion.CommitTs)
 	}
 	return nil
 }
@@ -480,8 +476,11 @@ func (action actionPessimisticLock) handlePessimisticLockResponseNormalMode(
 					}
 				}
 			}
-			if err := action.storeLockResult(versions, m, v, action.ReturnValues, collect); err != nil {
+			if err := action.recordLockVersion(versions, m, v, action.ReturnValues); err != nil {
 				return true, err
+			}
+			if collect {
+				action.Values[string(m.Key)] = v
 			}
 		}
 		return true, nil
@@ -592,18 +591,20 @@ func (action actionPessimisticLock) handlePessimisticLockResponseForceLockMode(
 			if returned {
 				v.Value, v.ValueCommitTS = res.Value, res.ValueCommitTs
 			}
-			action.ValuesLock.Lock()
-			if conflict {
-				if action.Values == nil {
-					action.Values = make(map[string]kv.ReturnedValue, 1)
-				}
-				v.LockedWithConflictTS = res.LockedWithConflictTs
-				action.MaxLockedWithConflictTS = max(action.MaxLockedWithConflictTS, res.LockedWithConflictTs)
-			}
-			err = action.storeLockResult(c.txn.rowVersions, mutationsPb[0], v, returned, returned || action.CheckExistence)
-			action.ValuesLock.Unlock()
-			if err != nil {
+			if err := action.recordLockVersion(c.txn.rowVersions, mutationsPb[0], v, returned); err != nil {
 				return true, err
+			}
+			if returned || action.CheckExistence {
+				action.ValuesLock.Lock()
+				if conflict {
+					if action.Values == nil {
+						action.Values = make(map[string]kv.ReturnedValue, 1)
+					}
+					v.LockedWithConflictTS = res.LockedWithConflictTs
+					action.MaxLockedWithConflictTS = max(action.MaxLockedWithConflictTS, res.LockedWithConflictTs)
+				}
+				action.Values[string(mutationsPb[0].Key)] = v
+				action.ValuesLock.Unlock()
 			}
 		case kvrpcpb.PessimisticLockKeyResultType_LockResultFailed:
 			isMutationFailed = true

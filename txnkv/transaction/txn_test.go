@@ -1697,51 +1697,49 @@ func TestRowVersionRetry(t *testing.T) {
 	txn.SetMemoryFootprintChangeHook(func(mem uint64) { tracked = mem })
 	r := new(RowVersions)
 	txn.SetRowVersions(r, func(key []byte) bool { return key[0] == 'r' })
+	initial := r.Savepoint()
 	a, b, c := []byte("ra"), []byte("rb"), []byte("rc")
-	batch := []*kvrpcpb.Mutation{{Key: []byte("index")}, {Key: a}, {Key: c}, {Key: b}}
-	base := txn.Mem()
+	batch := []*kvrpcpb.Mutation{{Key: []byte("index")}, {Key: a}, {Key: b}, {Key: c}}
+	lockMem := txn.Mem() + 3*uint64(len(a)+lockEntryBytes)
 	r.recordLockAttempt(batch[:1], false)
 	require.Nil(t, r.locks)
-	r.recordLockAttempt(batch, false)
-	lockMem := base + 3*uint64(len(a)+lockEntryBytes)
+	r.recordLockAttempt(batch[1:3], false)
+	r.recordLockAttempt(batch[3:], true) // c was retried inside SendReq.
 	require.Equal(t, lockMem, txn.Mem())
 
-	// Only a has an unambiguous lock matching the SQL input.
-	for _, key := range [][]byte{a, c} {
+	for _, key := range [][]byte{a, b, c} {
 		require.NoError(t, r.Observe(key, 90))
+		r.recordLockedVersion(key, 90)
+		require.Equal(t, !bytes.Equal(key, c), r.expectedRowVersion(key, true).SkipIfLocked)
 	}
-	r.recordLockedVersion(a, 90)
-	r.recordLockedVersion(c, 110)
-	require.True(t, r.expectedRowVersion(a, true).SkipIfLocked)
 	require.False(t, r.expectedRowVersion(a, false).SkipIfLocked)
-	require.False(t, r.expectedRowVersion(c, true).SkipIfLocked)
-	r.FinishStatement(true, nil)
+	r.FinishStatement(true, func(k []byte) bool { return bytes.Equal(k, a) })
 	saved, size := r.Savepoint(), txn.Mem()
-	require.Greater(t, size, lockMem)
 	before := rowVersionErrorCount(t, "local_mismatch")
 	require.NoError(t, r.Observe(a, 90))
 	require.Error(t, r.Observe(a, 110))
 	require.Equal(t, before+1, rowVersionErrorCount(t, "local_mismatch"))
 
-	// A relocated batch resends b. Statement rollback preserves its RPC history.
-	for _, ts := range []uint64{90, 0} {
-		r.recordLockAttempt(batch[3:], false)
-		r.recordLockedVersion(b, ts)
+	// The lock for b survived statement cleanup. A different version or
+	// a second dispatch with the same version must both force a recheck.
+	for _, ts := range []uint64{110, 90} {
+		if ts == 90 {
+			r.recordLockAttempt(batch[2:3], false)
+			r.recordLockedVersion(b, 90)
+		}
 		require.NoError(t, r.Observe(b, ts))
+		r.FinishStatement(true, nil)
 		require.Equal(t, &kvrpcpb.ExpectedRowVersion{CommitTs: ts}, r.expectedRowVersion(b, true))
 		r.Restore(saved)
 		require.Nil(t, r.expectedRowVersion(b, true))
 		require.True(t, r.expectedRowVersion(a, true).SkipIfLocked)
-		require.Equal(t, size, txn.Mem())
-	}
-	// A discarded input releases its memory, but cannot undo the lock RPC.
-	for _, commit := range []bool{false, true} {
-		require.NoError(t, r.Observe(b, 0))
-		require.Greater(t, tracked, size)
-		r.FinishStatement(commit, func([]byte) bool { return false })
 		require.Equal(t, size, tracked)
 	}
-	r.Restore(nil)
+	require.NoError(t, r.Observe(b, 0))
+	require.Greater(t, tracked, size)
+	r.FinishStatement(false, nil)
+	require.Equal(t, size, tracked)
+	r.Restore(initial)
 	require.Equal(t, lockMem, tracked)
 }
 
@@ -1804,7 +1802,7 @@ func TestPipelinedRowVersions(t *testing.T) {
 	require.Len(t, second.Mutations, 2)
 	require.Equal(t, &kvrpcpb.ExpectedRowVersion{CommitTs: 110}, second.Mutations[0].ExpectedRowVersion)
 	require.Equal(t, &kvrpcpb.ExpectedRowVersion{}, second.Mutations[1].ExpectedRowVersion)
-	require.Empty(t, r.Savepoint())
+	require.Empty(t, r.committed.entries)
 	require.Zero(t, txn.Mem())
 	require.Zero(t, tracked)
 }

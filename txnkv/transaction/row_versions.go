@@ -17,6 +17,7 @@ package transaction
 import (
 	"context"
 	"maps"
+	"slices"
 	"sync"
 
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
@@ -31,6 +32,7 @@ type RowVersions struct {
 	startTS              uint64
 	mu                   sync.Mutex
 	committed, statement versionMap
+	undo                 []string // keys first committed after the first savepoint
 	// Only the immutable batch is visible to Flush RPCs and their retries.
 	flushing  versionMap
 	isRowKey  func([]byte) bool
@@ -73,7 +75,7 @@ func (r *RowVersions) mem() uint64 {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.statement.bytes + r.committed.bytes + r.flushing.bytes + r.lockBytes
+	return r.statement.bytes + r.committed.bytes + r.flushing.bytes + r.lockBytes + uint64(cap(r.undo))*16
 }
 
 // Only notify the session from the foreground, outside the version mutex.
@@ -131,45 +133,72 @@ func (r *RowVersions) FinishStatement(commit bool, participates func([]byte) boo
 		return
 	}
 	defer r.unlockAndNotify()
-	if commit && participates != nil {
-		for k := range r.statement.entries {
+	stmt := r.statement
+	r.statement = versionMap{}
+	if !commit {
+		return
+	}
+	n := len(stmt.entries)
+	if participates != nil {
+		for k := range stmt.entries {
 			if !participates([]byte(k)) {
-				r.statement.remove(k)
+				stmt.remove(k)
 			}
 		}
 	}
-	if commit && len(r.statement.entries) > 0 {
-		if r.committed.entries == nil {
-			r.committed = r.statement
-		} else {
-			maps.Copy(r.committed.entries, r.statement.entries)
-			r.committed.bytes += r.statement.bytes
-		}
+	if r.undo != nil {
+		r.undo = slices.Grow(r.undo, len(stmt.entries))
+		r.undo = slices.AppendSeq(r.undo, maps.Keys(stmt.entries))
 	}
-	r.statement = versionMap{}
+	if r.committed.entries == nil {
+		stmt.compact(n)
+		r.committed = stmt
+	} else {
+		maps.Copy(r.committed.entries, stmt.entries)
+		r.committed.bytes += stmt.bytes
+	}
 }
 
-// Savepoint snapshots the inputs retained by completed statements.
-func (r *RowVersions) Savepoint() map[string]uint64 {
+// Savepoint records a position in the append-only history. Observe never
+// replaces a committed input, so rollback only needs the newly added keys.
+func (r *RowVersions) Savepoint() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return maps.Clone(r.committed.entries)
+	if r.undo == nil {
+		r.undo = []string{}
+	}
+	return len(r.undo)
 }
 
-// Restore rolls back SQL inputs but preserves the history of lock RPCs that
-// may already have reached TiKV.
-func (r *RowVersions) Restore(saved map[string]uint64) {
+// Restore discards later inputs without forgetting lock attempts.
+func (r *RowVersions) Restore(pos int) {
 	r.mu.Lock()
 	defer r.unlockAndNotify()
-	r.committed = versionMap{entries: maps.Clone(saved)}
-	for k := range saved {
-		r.committed.bytes += uint64(len(k) + versionEntryBytes)
+	n := len(r.committed.entries)
+	for _, k := range r.undo[pos:] {
+		r.committed.remove(k)
+	}
+	r.committed.compact(n)
+	// Release a long discarded suffix without copying a large prefix on every rollback.
+	r.undo = slices.Delete(r.undo, pos, len(r.undo))
+	if cap(r.undo) >= 2*pos {
+		r.undo = slices.Clone(r.undo)
 	}
 	r.statement = versionMap{}
 }
 
-// switchFlushBuffer runs between generations. Only move observed rows
-// written or locked in this buffer. SQL can read ahead into the next batch.
+// Deleting entries does not shrink the backing map. Rebuild it if the
+// surviving entries no longer cover its allocation at half occupancy.
+func (v *versionMap) compact(before int) {
+	if n := len(v.entries); n > 0 && n*2 < before {
+		entries := make(map[string]uint64, n)
+		maps.Copy(entries, v.entries)
+		v.entries = entries
+	}
+}
+
+// Only move inputs for this buffer. SQL may have read ahead, and a
+// duplicate-key probe may have observed a row that is never written.
 func (r *RowVersions) switchFlushBuffer(db *unionstore.MemDB) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -178,16 +207,30 @@ func (r *RowVersions) switchFlushBuffer(db *unionstore.MemDB) {
 		return
 	}
 	for _, src := range []*versionMap{&r.statement, &r.committed} {
-		for key, ts := range src.entries {
-			if _, err := db.GetLocal(context.Background(), []byte(key)); err != nil {
-				flags, _ := db.GetFlags([]byte(key))
-				if !flags.HasLocked() {
-					continue
+		n := len(src.entries)
+		if n > db.Len() {
+			// Bound work by this batch when unused inputs accumulate.
+			it := db.IterWithFlags(nil, nil)
+			for ; it.Valid(); _ = it.Next() {
+				if ts, ok := src.entries[string(it.Key())]; ok && (it.HasValue() || it.Flags().HasLocked()) {
+					key := string(it.Key())
+					r.flushing.add(key, ts)
+					src.remove(key)
 				}
 			}
-			r.flushing.add(key, ts)
-			src.remove(key)
+			it.Close()
+		} else {
+			for key, ts := range src.entries {
+				if _, err := db.GetLocal(context.Background(), []byte(key)); err != nil {
+					if flags, _ := db.GetFlags([]byte(key)); !flags.HasLocked() {
+						continue
+					}
+				}
+				r.flushing.add(key, ts)
+				src.remove(key)
+			}
 		}
+		src.compact(n)
 	}
 }
 
