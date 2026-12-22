@@ -63,9 +63,11 @@ import (
 	"github.com/tikv/client-go/v2/util/async"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // globalEncodedMsgDataPool is used to pool pre-encoded message data for batch commands.
@@ -901,13 +903,15 @@ func (l *tryLock) unlockForRecreate() {
 	l.L.Unlock()
 }
 
+var errBatchStreamDrainTimeout = errors.New("BatchCommands stream drain timeout")
+
 type batchCommandsStream struct {
 	tikvpb.Tikv_BatchCommandsClient
 	forwardedHost string
 	connIdx       string
 	keyspaceID    apicodec.KeyspaceID
 	maxRespReqID  atomic.Uint64
-	cancel        context.CancelFunc
+	cancel        context.CancelCauseFunc
 }
 
 func (s *batchCommandsStream) recv() (resp *tikvpb.BatchCommandsResponse, err error) {
@@ -925,13 +929,18 @@ func (s *batchCommandsStream) recv() (resp *tikvpb.BatchCommandsResponse, err er
 	}
 	// When `conn.Close()` is called, `client.Recv()` will return an error.
 	resp, err = s.Recv()
+	// A local drain timeout must not trigger RegionRequestSender's pool-wide
+	// recovery for gRPC cancellations from the transport or server.
+	if err != nil && status.Code(err) == codes.Canceled && context.Cause(s.Context()) == errBatchStreamDrainTimeout {
+		err = errBatchStreamDrainTimeout
+	}
 	return
 }
 
 // recreate creates a new BatchCommands stream. The conn should be ready for work.
 func (s *batchCommandsStream) recreate(conn *grpc.ClientConn) error {
 	tikvClient := tikvpb.NewTikvClient(conn)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancelCause(context.Background())
 	if s.forwardedHost != "" {
 		ctx = metadata.AppendToOutgoingContext(ctx, forwardMetadataKey, s.forwardedHost)
 	}
@@ -945,11 +954,11 @@ func (s *batchCommandsStream) recreate(conn *grpc.ClientConn) error {
 	}
 	streamClient, err := tikvClient.BatchCommands(ctx)
 	if err != nil {
-		cancel()
+		cancel(nil)
 		return errors.WithStack(err)
 	}
 	if s.cancel != nil {
-		s.cancel()
+		s.cancel(nil)
 	}
 	s.cancel = cancel
 	s.Tikv_BatchCommandsClient = streamClient
@@ -1242,7 +1251,7 @@ func (c *batchCommandsClient) batchRecvLoop(cfg config.TiKVClient, tikvTransport
 				go c.batchRecvLoop(cfg, tikvTransportLayerLoad, streamClient)
 			})
 		} else {
-			streamClient.cancel()
+			streamClient.cancel(nil)
 			c.failAsyncRequestsOnClose(streamClient)
 		}
 	}()
@@ -1548,7 +1557,7 @@ func (c *batchCommandsClient) gracefulRecreate(old *batchCommandsStream) {
 			select {
 			case <-oldClient.Context().Done():
 			case <-timer.C:
-				old.cancel()
+				old.cancel(errBatchStreamDrainTimeout)
 				logger.Info(
 					"canceled the old BatchCommands stream after the drain timeout",
 					zap.Duration("timeout", batchStreamDrainTimeout),
@@ -1557,7 +1566,7 @@ func (c *batchCommandsClient) gracefulRecreate(old *batchCommandsStream) {
 			logger.Info("BatchCommands graceful reconnect finished")
 			return
 		}
-		next.cancel()
+		next.cancel(nil)
 		logger.Info("BatchCommands graceful reconnect aborted before switching streams")
 	}, func(r any) {
 		if r != nil {

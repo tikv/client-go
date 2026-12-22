@@ -539,8 +539,27 @@ func TestBatchGracefulReconnectTimeout(t *testing.T) {
 		require.True(t, r.pool.gracefulInFlight.Load())
 		synctest.Sleep(time.Nanosecond)
 		require.ErrorIs(t, old.Context().Err(), context.Canceled)
-		require.Equal(t, codes.Canceled, status.Code(awaitBatch(t, pending)))
+		require.ErrorIs(t, awaitBatch(t, pending), errBatchStreamDrainTimeout)
 
+		r.roundTrip(t, next, "", false)
+		r.checkIdle(t, 0)
+	})
+}
+
+func TestBatchGracefulReconnectRemoteCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newReconnectTest(t, 1)
+		pending := r.send("")
+		old := awaitBatch(t, r.streams)
+		old.recv(t)
+		r.roundTrip(t, old, "", true)
+		old.expectEOF(t)
+		next := awaitBatch(t, r.streams)
+
+		old.finish <- status.Error(codes.Canceled, "server canceled")
+		err := awaitBatch(t, pending)
+		require.Equal(t, codes.Canceled, status.Code(err))
+		require.ErrorContains(t, err, "server canceled")
 		r.roundTrip(t, next, "", false)
 		r.checkIdle(t, 0)
 	})
