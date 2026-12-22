@@ -27,6 +27,7 @@ import (
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/internal/resourcecontrol"
 	"github.com/tikv/client-go/v2/tikvrpc"
+	clienttrace "github.com/tikv/client-go/v2/trace"
 	"github.com/tikv/client-go/v2/util"
 	"github.com/tikv/client-go/v2/util/async"
 	"go.uber.org/zap"
@@ -50,10 +51,13 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 	}
 
 	regionRPC := trace.StartRegion(ctx, req.Type.String())
-	spanRPC := opentracing.SpanFromContext(ctx)
-	if spanRPC != nil && spanRPC.Tracer() != nil {
-		spanRPC = spanRPC.Tracer().StartSpan(fmt.Sprintf("rpcClient.SendRequestAsync, region ID: %d, type: %s", req.RegionId, req.Type), opentracing.ChildOf(spanRPC.Context()))
-		ctx = opentracing.ContextWithSpan(ctx, spanRPC)
+	var spanRPC opentracing.Span
+	if clienttrace.MayHaveOpenTracingSpan() {
+		spanRPC = opentracing.SpanFromContext(ctx)
+		if spanRPC != nil && spanRPC.Tracer() != nil {
+			spanRPC = spanRPC.Tracer().StartSpan(fmt.Sprintf("rpcClient.SendRequestAsync, region ID: %d, type: %s", req.RegionId, req.Type), opentracing.ChildOf(spanRPC.Context()))
+			ctx = opentracing.ContextWithSpan(ctx, spanRPC)
+		}
 	}
 
 	useCodec := c.option != nil && c.option.codec != nil

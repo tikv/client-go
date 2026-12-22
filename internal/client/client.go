@@ -62,6 +62,7 @@ import (
 	"github.com/tikv/client-go/v2/internal/resourcecontrol"
 	"github.com/tikv/client-go/v2/metrics"
 	"github.com/tikv/client-go/v2/tikvrpc"
+	clienttrace "github.com/tikv/client-go/v2/trace"
 	"github.com/tikv/client-go/v2/util"
 	"github.com/tikv/client-go/v2/util/async"
 	"go.uber.org/zap"
@@ -341,16 +342,18 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	tikvrpc.AttachContext(req, req.Context)
 
 	var spanRPC opentracing.Span
-	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
-		var s opentracing.Span
-		var spanCtx context.Context
-		hack.Cold(func() {
-			s = span.Tracer().StartSpan(fmt.Sprintf("rpcClient.SendRequest, region ID: %d, type: %s", req.RegionId, req.Type), opentracing.ChildOf(span.Context()))
-			spanCtx = opentracing.ContextWithSpan(ctx, s)
-		})
-		spanRPC = s
-		defer spanRPC.Finish()
-		ctx = spanCtx
+	if clienttrace.MayHaveOpenTracingSpan() {
+		if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
+			var s opentracing.Span
+			var spanCtx context.Context
+			hack.Cold(func() {
+				s = span.Tracer().StartSpan(fmt.Sprintf("rpcClient.SendRequest, region ID: %d, type: %s", req.RegionId, req.Type), opentracing.ChildOf(span.Context()))
+				spanCtx = opentracing.ContextWithSpan(ctx, s)
+			})
+			spanRPC = s
+			defer spanRPC.Finish()
+			ctx = spanCtx
+		}
 	}
 
 	if atomic.CompareAndSwapUint32(&c.idleNotify, 1, 0) {

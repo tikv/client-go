@@ -51,11 +51,7 @@ type artAllocator struct {
 }
 
 // init the allocator.
-func (f *artAllocator) init() {
-	f.nodeAllocator.freeNode4 = make([]arena.MemdbArenaAddr, 0, 1<<4)
-	f.nodeAllocator.freeNode16 = make([]arena.MemdbArenaAddr, 0, 1<<3)
-	f.nodeAllocator.freeNode48 = make([]arena.MemdbArenaAddr, 0, 1<<2)
-}
+func (f *artAllocator) init() {}
 
 func (f *artAllocator) allocNode4() (arena.MemdbArenaAddr, *node4) {
 	var (
