@@ -2188,7 +2188,7 @@ func (txn *KVTxn) asyncPessimisticRollback(ctx context.Context, keys [][]byte, s
 		sessionID:   txn.committer.sessionID,
 		startTS:     txn.committer.startTS,
 		forUpdateTS: txn.committer.forUpdateTS,
-		primaryKey:  txn.committer.primaryKey,
+		primaryKey:  bytes.Clone(txn.committer.primaryKey),
 		isInternal:  txn.isInternal(),
 	}
 	if specifiedForUpdateTS > committer.forUpdateTS {
@@ -2199,6 +2199,10 @@ func (txn *KVTxn) asyncPessimisticRollback(ctx context.Context, keys [][]byte, s
 	ctx, cancel := newAsyncCleanupContext(txn.store.Ctx(), ctx)
 	// Read txn.vars here, not in the goroutine: the caller may return and change them before the goroutine runs.
 	bo := newCleanupBackoffer(ctx, pessimisticRollbackMaxBackoff, txn.vars)
+	// Copy the keys here, for the same reason: the caller may return and reuse their buffers while the rollback is
+	// still running, and the rollback would then unlock other keys. The primary key above is copied for that reason
+	// too: it can be one of the caller's keys.
+	keys = cloneKeys(keys)
 	done := make(chan struct{})
 	txn.store.WaitGroup().Add(1)
 	go func() {
@@ -2227,6 +2231,22 @@ func (txn *KVTxn) asyncPessimisticRollback(ctx context.Context, keys [][]byte, s
 		}
 	}()
 	return done
+}
+
+// cloneKeys returns a copy of keys that shares no memory with it.
+func cloneKeys(keys [][]byte) [][]byte {
+	size := 0
+	for _, key := range keys {
+		size += len(key)
+	}
+	buf := make([]byte, 0, size)
+	cloned := make([][]byte, len(keys))
+	for i, key := range keys {
+		start := len(buf)
+		buf = append(buf, key...)
+		cloned[i] = buf[start:len(buf):len(buf)]
+	}
+	return cloned
 }
 
 // waitAsyncPessimisticRollback waits for the rollback to finish. It stops waiting and returns the context's error

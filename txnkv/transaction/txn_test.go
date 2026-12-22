@@ -1858,3 +1858,52 @@ func TestAsyncPessimisticRollbackReadsVarsBeforeReturning(t *testing.T) {
 	txn.SetVars(kv.NewVariables(&killed))
 	<-done
 }
+
+func TestAsyncPessimisticRollbackCopiesKeysBeforeReturning(t *testing.T) {
+	key := []byte("key-a")
+	txn := newTestTxn(t, 1)
+	txn.KVTxn.store = &recorderStore{mockStore: txn.store, ctx: context.Background()}
+	txn.SetPessimistic(true)
+	keyReused := make(chan struct{})
+	var rollbackKeys [][]byte
+	txn.store.client.onSend = func(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+		switch req.Type {
+		case tikvrpc.CmdPessimisticLock:
+			return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{}}, nil
+		case tikvrpc.CmdPessimisticRollback:
+			// Read the keys of the request only after the caller has reused its buffer.
+			<-keyReused
+			for _, k := range req.PessimisticRollback().Keys {
+				rollbackKeys = append(rollbackKeys, append([]byte(nil), k...))
+			}
+			return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticRollbackResponse{}}, nil
+		default:
+			return nil, errors.Errorf("unexpected RPC command: %s", req.Type)
+		}
+	}
+	lockCtx := kv.NewLockCtx(2, kv.LockNoWait, time.Now())
+	require.NoError(t, txn.lockKeys(context.Background(), lockCtx, nil, key))
+	txn.committer.close()
+
+	// The caller does not always wait for the rollback, so it can reuse the buffers of the keys while the rollback
+	// is still running. The rollback must still unlock the keys it was given.
+	done := txn.asyncPessimisticRollback(context.Background(), [][]byte{key}, 0)
+	copy(key, "key-b")
+	close(keyReused)
+	<-done
+	require.Equal(t, [][]byte{[]byte("key-a")}, rollbackKeys)
+}
+
+func TestCloneKeys(t *testing.T) {
+	keys := [][]byte{[]byte("a"), {}, []byte("bcd")}
+	cloned := cloneKeys(keys)
+	require.Equal(t, keys, cloned)
+
+	// The copy shares no memory with the original keys, and its keys share no memory with each other.
+	keys[0][0] = 'x'
+	require.Equal(t, []byte("a"), cloned[0])
+	cloned[0] = append(cloned[0], 'y')
+	require.Equal(t, []byte("bcd"), cloned[2])
+
+	require.Empty(t, cloneKeys(nil))
+}
