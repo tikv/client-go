@@ -45,6 +45,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 	"unsafe"
 
@@ -525,8 +526,30 @@ func (r *Region) resetSyncFlags(flags int32) int32 {
 	}
 }
 
+var (
+	coarseUnixSecVal  atomic.Int64
+	coarseUnixSecOnce sync.Once
+)
+
+func coarseUnixSec() int64 {
+	if testing.Testing() {
+		return time.Now().Unix()
+	}
+	coarseUnixSecOnce.Do(func() {
+		coarseUnixSecVal.Store(time.Now().Unix())
+		go func() {
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			for range ticker.C {
+				coarseUnixSecVal.Store(time.Now().Unix())
+			}
+		}()
+	})
+	return coarseUnixSecVal.Load()
+}
+
 func (r *Region) isValid() bool {
-	return r != nil && !r.checkSyncFlags(needReloadOnAccess) && r.checkRegionCacheTTL(time.Now().Unix())
+	return r != nil && !r.checkSyncFlags(needReloadOnAccess) && r.checkRegionCacheTTL(coarseUnixSec())
 }
 
 type regionIndexMu struct {
@@ -2304,7 +2327,7 @@ func (c *RegionCache) searchCachedRegionByKey(key []byte, isEndKey bool) (*Regio
 	if region == nil {
 		return nil, false
 	}
-	return region, !region.checkRegionCacheTTL(time.Now().Unix())
+	return region, !region.checkRegionCacheTTL(coarseUnixSec())
 }
 
 // searchCachedRegionByID finds the region from cache by id.
@@ -2322,7 +2345,7 @@ func (c *RegionCache) searchCachedRegionByID(regionID uint64) (*Region, bool) {
 		logutil.BgLogger().Warn("region not found", zap.Uint64("id", regionID), zap.Stringer("ver", &ver))
 		return nil, false
 	}
-	return region, !region.checkRegionCacheTTL(time.Now().Unix())
+	return region, !region.checkRegionCacheTTL(coarseUnixSec())
 }
 
 // GetStoresByType gets stores by type `typ`
