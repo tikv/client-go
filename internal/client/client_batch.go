@@ -1408,9 +1408,11 @@ func (c *batchCommandsClient) recreateStreamingClient(err error, streamClient *b
 	c.lockForRecreate()
 	defer c.unlockForRecreate()
 
+	// Fail this stream's requests even if another stream already advanced the epoch.
+	c.failPendingRequests(err, streamClient)
+
 	// A graceful switch may have completed since the first check.
 	if c.stream(streamClient.forwardedHost) != streamClient {
-		c.failPendingRequests(err, streamClient)
 		return true
 	}
 
@@ -1445,7 +1447,6 @@ func (c *batchCommandsClient) recreateStreamingClient(err error, streamClient *b
 	}
 	*epoch++
 
-	c.failPendingRequests(err, streamClient)
 	b := retry.NewBackofferWithVars(context.Background(), math.MaxInt32, nil)
 	for { // try to re-create the streaming in the loop.
 		if c.isStopped() {

@@ -395,6 +395,34 @@ func awaitBatch[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
+func TestBatchReconnectEpochMismatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newReconnectTest(t, 1)
+		const host = "127.0.0.1:6666"
+		directDone := r.send("")
+		direct := awaitBatch(t, r.streams)
+		direct.recv(t)
+		forwardedDone := r.send(host)
+		forwarded := awaitBatch(t, r.streams)
+		forwarded.recv(t)
+
+		// The forwarded stream advances the shared epoch while the direct request is pending.
+		forwarded.finish <- status.Error(codes.Unavailable, "forwarded stream failed")
+		require.ErrorContains(t, awaitBatch(t, forwardedDone), "forwarded stream failed")
+		nextForwarded := awaitBatch(t, r.streams)
+		synctest.Wait()
+		require.Empty(t, directDone)
+
+		direct.finish <- status.Error(codes.Unavailable, "direct stream failed")
+		require.ErrorContains(t, awaitBatch(t, directDone), "direct stream failed")
+		nextDirect := awaitBatch(t, r.streams)
+		r.checkIdle(t, 1)
+
+		r.roundTrip(t, nextDirect, "", false)
+		r.roundTrip(t, nextForwarded, host, false)
+	})
+}
+
 func TestBatchGracefulReconnect(t *testing.T) {
 	for _, host := range []string{"", "127.0.0.1:6666"} {
 		t.Run("forwardedHost="+host, func(t *testing.T) {
