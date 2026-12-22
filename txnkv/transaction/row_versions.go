@@ -226,10 +226,9 @@ func (r *RowVersions) expectedRowVersion(key []byte, allowSkip bool) *kvrpcpb.Ex
 	}
 }
 
-// recordLockAttempt marks a key ambiguous on its second send. A response
-// can be lost after TiKV acquires the lock, so a retry may describe a
-// different acquisition than the lock found at prewrite.
-func (r *RowVersions) recordLockAttempt(muts []*kvrpcpb.Mutation) {
+// Record each dispatched batch before consuming its response. A retry inside
+// SendReq or a later send of the same key makes the lock ambiguous.
+func (r *RowVersions) recordLockAttempt(muts []*kvrpcpb.Mutation, ambiguous bool) {
 	if r == nil {
 		return
 	}
@@ -242,12 +241,15 @@ func (r *RowVersions) recordLockAttempt(muts []*kvrpcpb.Mutation) {
 		if r.locks == nil {
 			r.locks = make(map[string]rowLockAttempt)
 		}
-		if _, seen := r.locks[string(m.Key)]; seen {
-			r.locks[string(m.Key)] = rowLockAttempt{state: lockAmbiguous}
-			continue
+		_, seen := r.locks[string(m.Key)]
+		if !seen {
+			r.lockBytes += uint64(len(m.Key) + lockEntryBytes)
 		}
-		r.lockBytes += uint64(len(m.Key) + lockEntryBytes)
-		r.locks[string(m.Key)] = rowLockAttempt{state: lockSent}
+		state := lockSent
+		if seen || ambiguous {
+			state = lockAmbiguous
+		}
+		r.locks[string(m.Key)] = rowLockAttempt{state: state}
 	}
 }
 

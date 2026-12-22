@@ -225,6 +225,63 @@ func TestGetWithLock(t *testing.T) {
 	mustGetOK(t, store, key, math.MaxUint64, "value")
 }
 
+// Invariant: committed Op_SharedLock records are transparent to reads and to
+// strict existence assertions across existing, deleted, and absent keys.
+func TestCommitSharedLockPreservesValue(t *testing.T) {
+	store, err := NewMVCCLevelDB("")
+	require.Nil(t, err)
+	defer store.Close()
+
+	commitSharedLock := func(key string, startTS, commitTS uint64) {
+		mustPrewriteOK(t, store, []*kvrpcpb.Mutation{{Op: kvrpcpb.Op_SharedLock, Key: []byte(key)}}, key, startTS)
+		mustCommitOK(t, store, [][]byte{[]byte(key)}, startTS, commitTS)
+	}
+	strictPutPrewrite := func(key, val string, ts uint64, assertion kvrpcpb.Assertion) error {
+		errs := store.Prewrite(&kvrpcpb.PrewriteRequest{
+			Mutations: []*kvrpcpb.Mutation{{
+				Op: kvrpcpb.Op_Put, Key: []byte(key), Value: []byte(val), Assertion: assertion,
+			}},
+			PrimaryLock: []byte(key), StartVersion: ts, LockTtl: 1000, AssertionLevel: kvrpcpb.AssertionLevel_Strict,
+		})
+		require.Len(t, errs, 1)
+		return errs[0]
+	}
+
+	// Put -> SharedLock: value remains readable; NotExist fails, Exist passes.
+	key, value := "shared-key", "shared-value"
+	mustPutOK(t, store, key, value, 5, 10)
+	mustPrewriteOK(t, store, []*kvrpcpb.Mutation{{Op: kvrpcpb.Op_SharedLock, Key: []byte(key)}}, key, 20)
+	mustGetOK(t, store, key, 25, value)
+	mustCommitOK(t, store, [][]byte{[]byte(key)}, 20, 30)
+	mustGetOK(t, store, key, 35, value)
+
+	var assertErr *ErrAssertionFailed
+	require.ErrorAs(t, strictPutPrewrite(key, "new-value", 36, kvrpcpb.Assertion_NotExist), &assertErr)
+	require.NoError(t, strictPutPrewrite(key, "updated-value", 37, kvrpcpb.Assertion_Exist))
+	mustRollbackOK(t, store, [][]byte{[]byte(key)}, 37)
+
+	// Put -> Delete -> SharedLock: Exist fails, NotExist passes.
+	deletedKey := "deleted-shared-key"
+	mustPutOK(t, store, deletedKey, "v1", 5, 10)
+	mustDeleteOK(t, store, deletedKey, 15, 20)
+	commitSharedLock(deletedKey, 25, 30)
+	require.ErrorAs(t, strictPutPrewrite(deletedKey, "v2", 35, kvrpcpb.Assertion_Exist), &assertErr)
+	require.NoError(t, strictPutPrewrite(deletedKey, "v2", 36, kvrpcpb.Assertion_NotExist))
+	mustRollbackOK(t, store, [][]byte{[]byte(deletedKey)}, 36)
+
+	// Absent -> SharedLock: key stays absent for reads and Assertion_NotExist pessimistic lock.
+	absentKey := "absent-shared-key"
+	commitSharedLock(absentKey, 40, 50)
+	mustGetNone(t, store, absentKey, 55)
+	resp := store.PessimisticLock(&kvrpcpb.PessimisticLockRequest{
+		Mutations: []*kvrpcpb.Mutation{{
+			Op: kvrpcpb.Op_PessimisticLock, Key: []byte(absentKey), Assertion: kvrpcpb.Assertion_NotExist,
+		}},
+		PrimaryLock: []byte(absentKey), StartVersion: 60, ForUpdateTs: 60, LockTtl: 1000,
+	})
+	require.Empty(t, resp.Errors)
+}
+
 func TestDelete(t *testing.T) {
 	store, err := NewMVCCLevelDB("")
 	require.Nil(t, err)

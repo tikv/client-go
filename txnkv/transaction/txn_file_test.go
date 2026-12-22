@@ -655,6 +655,8 @@ func TestTxnFileActionsApplyResourceGroupTagger(t *testing.T) {
 			committer, bo, batch := newTxnFileCommitTestBatch(t, func(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
 				require.Equal(t, tt.requestType, req.Type)
 				require.Equal(t, []byte("dynamic-tag"), req.ResourceGroupTag)
+				require.Equal(t, "txn-file-test", req.ResourceControlContext.GetResourceGroupName())
+				require.EqualValues(t, 1, req.ResourceControlContext.GetOverridePriority())
 				switch req.Type {
 				case tikvrpc.CmdPrewrite:
 					prewrite := req.Prewrite()
@@ -670,7 +672,9 @@ func TestTxnFileActionsApplyResourceGroupTagger(t *testing.T) {
 				}
 				return tt.newResponse(), nil
 			})
-			committer.resourceGroupName = "txn-file-test"
+			committer.resourceGroupName = "original-group"
+			committer.txnFileCtx.admittedGroup = "txn-file-test"
+			committer.txn.resourceContext = func() (string, uint64) { return "later-group", 1 }
 			committer.resourceGroupTagger = func(req *tikvrpc.Request) {
 				taggerCalls++
 				require.Equal(t, tt.requestType, req.Type)
@@ -698,6 +702,29 @@ func TestTxnFileActionsApplyResourceGroupTagger(t *testing.T) {
 			require.Equal(t, 1, taggerCalls)
 		})
 	}
+}
+
+func TestTxnFileResourceControlContext(t *testing.T) {
+	var priority uint64
+	calls := 0
+	committer := &twoPhaseCommitter{txn: &KVTxn{
+		resourceContext: func() (string, uint64) {
+			calls++
+			return "later-group", priority
+		},
+	}}
+	rc := committer.txnFileResourceControlContext()
+	require.Empty(t, rc.ResourceGroupName)
+	require.Zero(t, rc.OverridePriority)
+	require.Zero(t, calls)
+
+	committer.txnFileCtx.admittedGroup = "admitted-group"
+	require.Zero(t, committer.txnFileResourceControlContext().OverridePriority)
+	priority = 1
+	rc = committer.txnFileResourceControlContext()
+	require.Equal(t, "admitted-group", rc.ResourceGroupName)
+	require.Equal(t, priority, rc.OverridePriority)
+	require.Equal(t, 2, calls)
 }
 
 func TestTxnFileActionsPreserveStaticResourceGroupTag(t *testing.T) {
@@ -1005,19 +1032,28 @@ func TestTxnFileCommitPrimaryRPCErrorIsNormalized(t *testing.T) {
 }
 
 type txnFileResponseErrorInterceptor struct {
+	calculator    resourceControlClient.KVCalculator
+	charges       []float64
+	requestGroups []string
+	responseGroup string
 	responseCalls int
 }
 
 func (i *txnFileResponseErrorInterceptor) OnRequestWait(
-	context.Context, string, resourceControlClient.RequestInfo,
+	_ context.Context, group string, info resourceControlClient.RequestInfo,
 ) (*rmpb.Consumption, *rmpb.Consumption, time.Duration, uint32, error) {
-	return &rmpb.Consumption{}, &rmpb.Consumption{}, 0, 0, nil
+	var charge rmpb.Consumption
+	i.calculator.BeforeKVRequest(&charge, info)
+	i.charges = append(i.charges, charge.WRU)
+	i.requestGroups = append(i.requestGroups, group)
+	return &charge, &rmpb.Consumption{}, 0, 0, nil
 }
 
 func (i *txnFileResponseErrorInterceptor) OnResponse(
-	string, resourceControlClient.RequestInfo, resourceControlClient.ResponseInfo,
+	group string, _ resourceControlClient.RequestInfo, _ resourceControlClient.ResponseInfo,
 ) (*rmpb.Consumption, error) {
 	i.responseCalls++
+	i.responseGroup = group
 	return nil, errors.New("post-commit accounting failed")
 }
 
@@ -1035,7 +1071,22 @@ func (i *txnFileResponseErrorInterceptor) GetRUVersion() resourceControlClient.R
 	return resourceControlClient.DefaultRUVersion
 }
 
+type filterTxnFileKey string
+
+func (k filterTxnFileKey) IsUnnecessaryKeyValue(key, _ []byte, _ tikv.KeyFlags) (bool, error) {
+	return string(key) == string(k), nil
+}
+
 func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T) {
+	testTxnFileCommitWithResourceControl(t, false)
+}
+
+func TestTxnFileAdmissionIgnoresFilteredMutations(t *testing.T) {
+	testTxnFileCommitWithResourceControl(t, true)
+}
+
+func testTxnFileCommitWithResourceControl(t *testing.T, addFilteredMutation bool) {
+	t.Helper()
 	pd := &mockPDClient{}
 	regionCache := locate.NewTestRegionCache()
 	regionCache.SetPDClient(pd)
@@ -1043,12 +1094,19 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 
 	memDB := unionstore.NewMemDB()
 	require.NoError(t, memDB.Set([]byte("k"), []byte("v")))
+	if addFilteredMutation {
+		require.NoError(t, memDB.Set([]byte("local"), make([]byte, 64<<10)))
+	}
 	uploadedChunks := make(chan []byte, 1)
 	chunkWriter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodPost, r.Method)
 		chunk, err := io.ReadAll(r.Body)
 		assert.NoError(t, err)
-		uploadedChunks <- chunk
+		select {
+		case uploadedChunks <- chunk:
+		default:
+			t.Error("unexpected additional chunk upload")
+		}
 		_, err = w.Write([]byte(`{"chunk_id":1}`))
 		assert.NoError(t, err)
 	}))
@@ -1058,6 +1116,7 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 	newCfg := *origCfg
 	newCfg.TiKVClient.TxnChunkWriterAddr = chunkWriter.Listener.Addr().String()
 	newCfg.TiKVClient.TxnFileMinMutationSize = 1
+	newCfg.TiKVClient.TxnFileRUDiscountRatio = 0.5
 	config.StoreGlobalConfig(&newCfg)
 	defer func() {
 		config.StoreGlobalConfig(origCfg)
@@ -1072,7 +1131,8 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 	errCli = nil
 	scheme = ""
 
-	interceptor := &txnFileResponseErrorInterceptor{}
+	prices := &resourceControlClient.RUConfig{WriteBaseCost: 1, WriteBytesCost: 1}
+	interceptor := &txnFileResponseErrorInterceptor{calculator: resourceControlClient.KVCalculator{RUConfig: prices}}
 	var rcInterceptor resourceControlClient.ResourceGroupKVInterceptor = interceptor
 	client.ResourceControlSwitch.Store(true)
 	client.ResourceControlInterceptor.Store(&rcInterceptor)
@@ -1115,19 +1175,40 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 		resourceGroupName:  "txn-file-test",
 		RequestSource:      &util.RequestSource{},
 	}
+	if addFilteredMutation {
+		txn.SetKVFilter(filterTxnFileKey("local"))
+	}
 	committer, err := newTwoPhaseCommitter(txn, 0)
 	require.NoError(t, err)
 	txn.committer = committer
 
+	store.client = client.NewInterceptedClient(store.client)
+	var estimate float64
+	group := "txn-file-test"
+	txn.resourceContext = func() (string, uint64) { return group, 0 }
+	txn.SetCommitAdmission(true, func(cost CommitCost) error {
+		estimate = cost.EstimatedWRU(prices)
+		if estimate >= 100 {
+			return errors.Errorf("estimated write RU %.0f reaches the query limit of 100", estimate)
+		}
+		group = "admitted-group"
+		return nil
+	})
 	err = txn.Commit(context.Background())
 
 	require.NoError(t, err)
+	// Discounted file payload, prewrite primary key, and commit sample key.
+	require.Equal(t, []float64{2, 2, 2}, interceptor.charges)
+	require.Equal(t, []string{"admitted-group", "admitted-group", "admitted-group"}, interceptor.requestGroups)
+	require.Equal(t, "admitted-group", interceptor.responseGroup)
+	require.Equal(t, interceptor.charges[0], estimate, "admission estimates the file precharge")
 	expectedChunk := binary.LittleEndian.AppendUint16(nil, uint16(len("k")))
 	expectedChunk = append(expectedChunk, "k"...)
 	expectedChunk = append(expectedChunk, byte(kvrpcpb.Op_Put))
 	expectedChunk = binary.LittleEndian.AppendUint32(expectedChunk, uint32(len("v")))
 	expectedChunk = append(expectedChunk, "v"...)
 	expectedChunk = binary.LittleEndian.AppendUint32(expectedChunk, crc32.ChecksumIEEE(expectedChunk))
+	require.Len(t, uploadedChunks, 1)
 	require.Equal(t, expectedChunk, <-uploadedChunks)
 	require.Equal(t, int64(1), commitRequestCount.Load())
 	require.Zero(t, rollbackRequestCount.Load())
@@ -1137,6 +1218,46 @@ func TestTxnFileCommitPreservesCommitOnResourceControlResponseError(t *testing.T
 	require.Panics(t, func() {
 		_, _ = memDB.Get(context.Background(), []byte("k"))
 	})
+}
+
+func TestTxnFileAdmissionAcrossRegionsAndChunks(t *testing.T) {
+	restore := config.UpdateGlobal(func(cfg *config.Config) {
+		cfg.TiKVClient.TxnChunkMaxSize = 24 // two 10-byte entries and a CRC
+		cfg.TiKVClient.TxnFileRUDiscountRatio = 0.5
+	})
+	defer restore()
+
+	rpc, cluster, pd, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	defer rpc.Close()
+	defer pd.Close()
+	_, regions, _ := testutils.BootstrapWithMultiRegions(cluster, []byte("b"))
+	storeID := cluster.AllocID()
+	cluster.AddStore(storeID, "learner")
+	cluster.AddLearner(regions[1], storeID, cluster.AllocID())
+	voter := cluster.AllocID()
+	cluster.AddStore(voter, "second-voter")
+	cluster.AddPeer(regions[1], voter, cluster.AllocID())
+	txn := newTestTxn(t, 1)
+	defer txn.store.cache.Close()
+	txn.store.cache.SetPDClient(locate.NewCodecPDClient(apicodec.ModeTxn, pd))
+	for _, key := range []byte("abcdefghijk") {
+		require.NoError(t, txn.Set([]byte{key}, []byte("vv")))
+	}
+	var cost CommitCost
+	rejected := errors.New("admission rejected")
+	txn.SetCommitAdmission(true, func(estimate CommitCost) error {
+		cost = estimate
+		return rejected
+	})
+	c, err := newTwoPhaseCommitter(txn.KVTxn, 1)
+	require.NoError(t, err)
+	c.primaryKey = []byte("b")
+	require.NoError(t, c.initKeysAndMutations(context.Background()))
+	require.ErrorIs(t, c.executeTxnFile(context.Background()), rejected)
+	// The 33 KV bytes discount to 16. Each of the primary Region's two voters
+	// accounts for one request and 16 bytes, independent of file layout.
+	require.Equal(t, CommitCost{WeightedWriteRequests: 2, WeightedWriteBytes: 32}, cost)
 }
 
 func TestChunkSliceSortAndDedup(t *testing.T) {
@@ -1427,7 +1548,7 @@ func TestBuildTxnFilesEntryCounting(t *testing.T) {
 	defer srv.Close()
 
 	// Wire size per entry: 2 (key-len) + 3 (key "kXX") + 1 (op) + 4 (val-len) + 3 (val "vXX") = 13 bytes.
-	// Flush condition: len(buf)+entrySize+4 > cap(buf), where +4 is the CRC trailer reserved space.
+	// Flush condition: len(buf)+entrySize+4 > maxChunkSize, where +4 is the CRC trailer reserved space.
 	// maxChunkSize=50: after 3 entries (39 bytes), 39+13+4=56 > 50 → flush; 2 entries: 26+13+4=43 ≤ 50 → fits.
 	const maxChunkSize = 50
 
@@ -1526,6 +1647,15 @@ func TestBuildTxnFilesEntryCounting(t *testing.T) {
 	require.True(opsSeen[kvrpcpb.Op_Insert])
 	require.True(opsSeen[kvrpcpb.Op_Lock])
 	require.True(opsSeen[kvrpcpb.Op_CheckNotExists])
+
+	// Allocation slack after an oversized entry must not absorb the next key.
+	oversized := NewPlainMutations(2)
+	oversized.Push(kvrpcpb.Op_Put, []byte("a"), make([]byte, 1024), false, false, false, false)
+	oversized.Push(kvrpcpb.Op_Del, []byte("b"), nil, false, false, false, false)
+	c.txnFileCtx.slice = txnChunkSlice{}
+	require.NoError(c.buildTxnFiles(bo, &oversized))
+	require.Len(c.txnFileCtx.slice.chunkRanges, 2)
+	require.Equal(uint64(1), c.txnFileCtx.slice.chunkRanges[0].entries)
 }
 
 // Ensure stubKVStore satisfies the kvstore interface at compile time.

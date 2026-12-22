@@ -60,6 +60,7 @@ import (
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/apicodec"
 	"github.com/tikv/client-go/v2/internal/client"
+	"github.com/tikv/client-go/v2/internal/hack"
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/metrics"
@@ -1416,9 +1417,11 @@ func (c *RegionCache) BatchLocateKeyRanges(bo *retry.Backoffer, keyRanges []kv.K
 	ctx := bo.GetCtx()
 	traceEnabled := trace.IsCategoryEnabled(trace.CategoryRegionCache)
 	if traceEnabled {
-		trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.start",
-			zap.Int("rangeCount", len(keyRanges)),
-			formatKVKeyRangesField("ranges", keyRanges))
+		hack.Cold(func() {
+			trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.start",
+				zap.Int("rangeCount", len(keyRanges)),
+				formatKVKeyRangesField("ranges", keyRanges))
+		})
 	}
 	uncachedRanges := make([]router.KeyRange, 0, len(keyRanges))
 	cachedRegions := make([]*Region, 0, len(keyRanges))
@@ -1477,56 +1480,71 @@ func (c *RegionCache) BatchLocateKeyRanges(bo *retry.Backoffer, keyRanges []kv.K
 	}
 
 	if traceEnabled {
-		trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.cache_summary",
-			zap.Int("cachedRegionCount", len(cachedRegions)),
-			zap.Int("uncachedRangeCount", len(uncachedRanges)),
-			formatRegionSliceField("cachedRegions", cachedRegions),
-			formatRouterKeyRangesField("uncachedRanges", uncachedRanges))
+		hack.Cold(func() {
+			trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.cache_summary",
+				zap.Int("cachedRegionCount", len(cachedRegions)),
+				zap.Int("uncachedRangeCount", len(uncachedRanges)),
+				formatRegionSliceField("cachedRegions", cachedRegions),
+				formatRouterKeyRangesField("uncachedRanges", uncachedRanges))
+		})
 	}
 
 	merger := newBatchLocateRegionMerger(cachedRegions, len(cachedRegions)+len(uncachedRanges))
 
 	// 2. load remaining regions from pd client
-	for len(uncachedRanges) > 0 {
-		// If we send too many ranges to PD, it may exceed the size of grpc limitation or cause a timeout error.
-		// So we limit the number of ranges per batch to avoid this issue.
-		maxRangesPerBatch := 16 * defaultRegionsPerBatch
-		var toBeSentRanges []router.KeyRange
-		if len(uncachedRanges) > maxRangesPerBatch {
-			toBeSentRanges = uncachedRanges[:maxRangesPerBatch]
-		} else {
-			toBeSentRanges = uncachedRanges
-		}
-		if traceEnabled {
-			trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.pd_request",
-				zap.Int("rangeCount", len(toBeSentRanges)),
-				zap.Int("limit", defaultRegionsPerBatch),
-				formatRouterKeyRangesField("ranges", toBeSentRanges))
-		}
-		regions, err := c.BatchLoadRegionsWithKeyRanges(bo, toBeSentRanges, defaultRegionsPerBatch, opts...)
-		if err != nil {
-			return nil, err
-		}
-		if len(regions) == 0 {
-			return nil, errors.Errorf("BatchLoadRegionsWithKeyRanges return empty batchedRegions without err")
-		}
-		if traceEnabled {
-			trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.pd_response",
-				zap.Int("regionCount", len(regions)),
-				formatRegionSliceField("regions", regions))
-		}
+	if len(uncachedRanges) > 0 {
+		var loadErr error
+		hack.Cold(func() {
+			remaining := uncachedRanges
+			for len(remaining) > 0 {
+				// If we send too many ranges to PD, it may exceed the size of grpc limitation or cause a timeout error.
+				// So we limit the number of ranges per batch to avoid this issue.
+				maxRangesPerBatch := 16 * defaultRegionsPerBatch
+				var toBeSentRanges []router.KeyRange
+				if len(remaining) > maxRangesPerBatch {
+					toBeSentRanges = remaining[:maxRangesPerBatch]
+				} else {
+					toBeSentRanges = remaining
+				}
+				if traceEnabled {
+					trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.pd_request",
+						zap.Int("rangeCount", len(toBeSentRanges)),
+						zap.Int("limit", defaultRegionsPerBatch),
+						formatRouterKeyRangesField("ranges", toBeSentRanges))
+				}
+				regions, err := c.BatchLoadRegionsWithKeyRanges(bo, toBeSentRanges, defaultRegionsPerBatch, opts...)
+				if err != nil {
+					loadErr = err
+					return
+				}
+				if len(regions) == 0 {
+					loadErr = errors.Errorf("BatchLoadRegionsWithKeyRanges return empty batchedRegions without err")
+					return
+				}
+				if traceEnabled {
+					trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.pd_response",
+						zap.Int("regionCount", len(regions)),
+						formatRegionSliceField("regions", regions))
+				}
 
-		for _, r := range regions {
-			merger.appendRegion(r)
+				for _, r := range regions {
+					merger.appendRegion(r)
+				}
+				// if the regions are not loaded completely, split remaining and load the rest.
+				remaining = rangesAfterKey(remaining, regions[len(regions)-1].EndKey())
+			}
+		})
+		if loadErr != nil {
+			return nil, loadErr
 		}
-		// if the regions are not loaded completely, split uncachedRanges and load the rest.
-		uncachedRanges = rangesAfterKey(uncachedRanges, regions[len(regions)-1].EndKey())
 	}
 	result := merger.build()
 	if traceEnabled {
-		trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.merged",
-			zap.Int("locationCount", len(result)),
-			formatKeyLocationsField("locations", result))
+		hack.Cold(func() {
+			trace.TraceEvent(ctx, trace.CategoryRegionCache, "region_cache.batch_locate.merged",
+				zap.Int("locationCount", len(result)),
+				formatKeyLocationsField("locations", result))
+		})
 	}
 	return result, nil
 }
@@ -1929,9 +1947,14 @@ func (c *RegionCache) OnSendFail(bo *retry.Backoffer, ctx *RPCContext, scheduleR
 	}
 
 	rs := r.getStore()
+	// A refresh can change the access list without changing the region version.
+	accessIdx := rs.getAccessIndex(ctx.AccessMode, ctx.Store)
+	if accessIdx == -1 {
+		return
+	}
 
 	if err != nil {
-		storeIdx, s := rs.accessStore(ctx.AccessMode, ctx.AccessIdx)
+		storeIdx, s := rs.accessStore(ctx.AccessMode, accessIdx)
 
 		// invalidate regions in store.
 		c.markRegionNeedBeRefill(s, storeIdx, rs)
@@ -1939,13 +1962,13 @@ func (c *RegionCache) OnSendFail(bo *retry.Backoffer, ctx *RPCContext, scheduleR
 
 	// try next peer to found new leader.
 	if ctx.AccessMode == tiKVOnly {
-		rs.switchNextTiKVPeer(r, ctx.AccessIdx)
+		rs.switchNextTiKVPeer(r, accessIdx)
 		logutil.Logger(bo.GetCtx()).Info("switch region peer to next due to send request fail",
 			zap.Stringer("current", ctx),
 			zap.Bool("needReload", scheduleReload),
 			zap.Error(err))
 	} else {
-		rs.switchNextFlashPeer(r, ctx.AccessIdx)
+		rs.switchNextFlashPeer(r, accessIdx)
 		logutil.Logger(bo.GetCtx()).Info("switch region tiflash peer to next due to send request fail",
 			zap.Stringer("current", ctx),
 			zap.Bool("needReload", scheduleReload),
@@ -2245,8 +2268,8 @@ func (mu *regionIndexMu) insertRegionToCache(cachedRegion *Region, invalidateOld
 		// in the region and the leader info in PD is stale until requests are sent to followers or hibernate timeout.
 		// To solve it, one solution is always to try a different peer if the invalid reason of the old cached region is no-leader.
 		// There is a small probability that the current peer who reports no-leader becomes a leader and TiDB has to retry once in this case.
-		if InvalidReason(atomic.LoadInt32((*int32)(&oldRegion.invalidReason))) == NoLeader {
-			store.workTiKVIdx = (oldRegionStore.workTiKVIdx + 1) % AccessIndex(store.accessStoreNum(tiKVOnly))
+		if tikvNum := store.accessStoreNum(tiKVOnly); tikvNum > 0 && InvalidReason(atomic.LoadInt32((*int32)(&oldRegion.invalidReason))) == NoLeader {
+			store.workTiKVIdx = (oldRegionStore.workTiKVIdx + 1) % AccessIndex(tikvNum)
 		}
 		// Don't refresh TiFlash work idx for region. Otherwise, it will always goto a invalid store which
 		// is under transferring regions.
@@ -2816,6 +2839,9 @@ func (c *RegionCache) GetCachedRegionWithRLock(regionID RegionVerID) (r *Region)
 }
 
 func (c *RegionCache) getStoreAddr(bo *retry.Backoffer, region *Region, store *Store) (addr string, err error) {
+	if store == nil {
+		return "", nil
+	}
 	state := store.getResolveState()
 	switch state {
 	case resolved, needCheck:
@@ -2913,10 +2939,28 @@ func (c *RegionCache) OnRegionEpochNotMatch(bo *retry.Backoffer, ctx *RPCContext
 	}
 
 	var buckets *metapb.Buckets
+	// TiKV attaches neighbours of the requested region to the error as a guess at its split products. The guess
+	// is sized by the version gap, so after a merge it includes regions that did not change at all. The error
+	// carries no leader, and the leader set below is only a guess (the store that replied), so for a neighbour
+	// that the cache already holds, valid, at the same epoch, keep the cached entry and the leader it has learned.
+	var unchanged map[uint64]struct{}
+	now := time.Now().Unix()
 	c.mu.Lock()
 	cachedRegion, ok := c.mu.regions[ctx.Region]
 	if ok {
 		buckets = cachedRegion.getStore().buckets
+	}
+	for _, meta := range currentRegions {
+		if meta.GetId() == ctx.Region.id {
+			continue
+		}
+		verID := NewRegionVerID(meta.GetId(), meta.GetRegionEpoch().GetConfVer(), meta.GetRegionEpoch().GetVersion())
+		if r, ok := c.mu.regions[verID]; ok && !r.checkSyncFlags(needReloadOnAccess) && !r.isCacheTTLExpired(now) {
+			if unchanged == nil {
+				unchanged = make(map[uint64]struct{})
+			}
+			unchanged[meta.GetId()] = struct{}{}
+		}
 	}
 	c.mu.Unlock()
 
@@ -2924,6 +2968,9 @@ func (c *RegionCache) OnRegionEpochNotMatch(bo *retry.Backoffer, ctx *RPCContext
 	newRegions := make([]*Region, 0, len(currentRegions))
 	// If the region epoch is not ahead of TiKV's, replace region meta in region cache.
 	for _, meta := range currentRegions {
+		if _, ok := unchanged[meta.GetId()]; ok {
+			continue
+		}
 		// TODO(youjiali1995): new regions inherit old region's buckets now. Maybe we should make EpochNotMatch error
 		// carry buckets information. Can it bring much overhead?
 		region, err := newRegion(bo, c, &router.Region{Meta: meta, Buckets: buckets})
@@ -2968,11 +3015,16 @@ func (c *RegionCache) GetTiFlashStores(labelFilter LabelFilter) []*Store {
 	})
 }
 
-// GetTiFlashComputeStores returns all stores with label <engine, tiflash_compute>
-// that can serve the keyspace bound to this cache. A store whose <keyspace> label
-// is bound to a different keyspace is filtered out, while stores without the
-// label are shared by all keyspaces. When the client is not keyspace-aware
-// (API V1), every tiflash_compute store is returned.
+// GetTiFlashComputeStores returns all Up stores with label <engine, tiflash_compute>
+// that can serve the keyspace bound to this cache. Stores without the <keyspace>
+// label (or with an empty value) are shared by all keyspaces, while a store bound
+// to another keyspace is always filtered out. When at least one Up store is bound
+// to this keyspace, only those dedicated stores are used and the shared ones are
+// excluded. Otherwise the shared stores are used as the fallback. A dedicated store
+// that is merely unreachable still reports Up in PD and keeps suppressing the
+// fallback, while one that has been recycled (Offline or Tombstone) no longer counts
+// as dedicated, so the keyspace falls back to the shared stores. When the client is
+// not keyspace-aware (API V1), only the shared stores are returned.
 func (c *RegionCache) GetTiFlashComputeStores(bo *retry.Backoffer) (res []*Store, err error) {
 	stores, needReload := c.stores.listTiflashComputeStores()
 
@@ -2991,41 +3043,58 @@ func reloadTiFlashComputeStores(ctx context.Context, registry storeRegistry, key
 	if err != nil {
 		return nil, err
 	}
+	// A store bound to the requested keyspace is preferred. Stores without the
+	// keyspace label (or with an empty value) are shared and used as a fallback
+	// when no Up store is bound to the requested keyspace. For an empty
+	// keyspace, i.e. an API V1 client, only the shared stores are usable.
+	//
+	// Non-Up stores are ignored, including when deciding whether a dedicated
+	// store exists. A dedicated store that is merely unreachable still reports
+	// Up in PD, so it keeps suppressing the fallback; once it has been recycled
+	// (Offline or Tombstone), the keyspace falls back to the shared stores
+	// instead of staying unavailable until the store record is removed.
+	var matched, shared []*metapb.Store
 	for _, s := range stores {
-		if s.GetState() == metapb.StoreState_Up &&
-			isStoreContainLabel(s.GetLabels(), tikvrpc.EngineLabelKey, tikvrpc.EngineLabelTiFlashCompute) &&
-			storeServesKeyspace(s.GetLabels(), keyspace) {
-			res = append(res, newStore(
-				s.GetId(),
-				s.GetAddress(),
-				s.GetPeerAddress(),
-				s.GetStatusAddress(),
-				tikvrpc.GetStoreTypeByMeta(s),
-				resolved,
-				s.GetLabels(),
-			))
+		if s.GetState() != metapb.StoreState_Up {
+			continue
 		}
+		if !isStoreContainLabel(s.GetLabels(), tikvrpc.EngineLabelKey, tikvrpc.EngineLabelTiFlashCompute) {
+			continue
+		}
+		value := storeKeyspace(s.GetLabels())
+		if keyspace != "" && value == keyspace {
+			matched = append(matched, s)
+		} else if value == "" {
+			shared = append(shared, s)
+		}
+	}
+	selected := matched
+	if keyspace == "" || len(matched) == 0 {
+		selected = shared
+	}
+	for _, s := range selected {
+		res = append(res, newStore(
+			s.GetId(),
+			s.GetAddress(),
+			s.GetPeerAddress(),
+			s.GetStatusAddress(),
+			tikvrpc.GetStoreTypeByMeta(s),
+			resolved,
+			s.GetLabels(),
+		))
 	}
 	return res, nil
 }
 
-// storeServesKeyspace reports whether a tiflash_compute store is allowed to serve the
-// given keyspace. An empty keyspace means the caller has no keyspace concept (API V1),
-// so nothing is filtered out. A store that doesn't declare the keyspace label, or
-// declares it with an empty value, is shared by all keyspaces, which keeps clusters
-// that don't use the label working unchanged.
-func storeServesKeyspace(labels []*metapb.StoreLabel, keyspace string) bool {
-	if keyspace == "" {
-		return true
-	}
+// storeKeyspace returns the keyspace label value of the store. An absent label or an
+// empty value means the store is shared by all keyspaces.
+func storeKeyspace(labels []*metapb.StoreLabel) string {
 	for _, label := range labels {
 		if label.GetKey() == tikvrpc.KeyspaceLabelKey {
-			// An empty label value carries no binding, so treat it the same as
-			// if the label were not set at all.
-			return label.GetValue() == "" || label.GetValue() == keyspace
+			return label.GetValue()
 		}
 	}
-	return true
+	return ""
 }
 
 // InvalidateTiFlashComputeStoresIfGRPCError will invalid cache if is GRPC error.
@@ -3225,7 +3294,7 @@ func (r *Region) GetMeta() *metapb.Region {
 // GetLeaderPeerID returns leader peer ID.
 func (r *Region) GetLeaderPeerID() uint64 {
 	store := r.getStore()
-	if int(store.workTiKVIdx) >= store.accessStoreNum(tiKVOnly) {
+	if store == nil || store.workTiKVIdx < 0 || int(store.workTiKVIdx) >= store.accessStoreNum(tiKVOnly) {
 		return 0
 	}
 	storeIdx, _ := store.accessStore(tiKVOnly, store.workTiKVIdx)
@@ -3235,7 +3304,7 @@ func (r *Region) GetLeaderPeerID() uint64 {
 // GetLeaderStoreID returns the store ID of the leader region.
 func (r *Region) GetLeaderStoreID() uint64 {
 	store := r.getStore()
-	if store == nil || int(store.workTiKVIdx) >= store.accessStoreNum(tiKVOnly) {
+	if store == nil || store.workTiKVIdx < 0 || int(store.workTiKVIdx) >= store.accessStoreNum(tiKVOnly) {
 		return 0
 	}
 	storeIdx, _ := store.accessStore(tiKVOnly, store.workTiKVIdx)
@@ -3243,6 +3312,9 @@ func (r *Region) GetLeaderStoreID() uint64 {
 }
 
 func (r *Region) getKvStorePeer(rs *regionStore, aidx AccessIndex) (store *Store, peer *metapb.Peer, accessIdx AccessIndex, storeIdx int) {
+	if aidx < 0 || int(aidx) >= rs.accessStoreNum(tiKVOnly) {
+		return
+	}
 	storeIdx, store = rs.accessStore(tiKVOnly, aidx)
 	peer = r.meta.Peers[storeIdx]
 	accessIdx = aidx
@@ -3355,7 +3427,7 @@ retry:
 	}
 	newRegionStore := oldRegionStore.clone()
 	newRegionStore.workTiKVIdx = leaderIdx
-	newRegionStore.storeEpochs[leaderIdx] = atomic.LoadUint32(&newRegionStore.stores[leaderIdx].epoch)
+	newRegionStore.storeEpochs[globalStoreIdx] = atomic.LoadUint32(&newRegionStore.stores[globalStoreIdx].epoch)
 	if !r.compareAndSwapStore(oldRegionStore, newRegionStore) {
 		goto retry
 	}
@@ -3405,17 +3477,22 @@ func (r *Region) switchWorkLeaderToPeerIfOnStore(peer *metapb.Peer, oldStoreID u
 }
 
 func (r *regionStore) switchNextFlashPeer(rr *Region, currentPeerIdx AccessIndex) {
-	nextIdx := (currentPeerIdx + 1) % AccessIndex(r.accessStoreNum(tiFlashOnly))
+	flashNum := r.accessStoreNum(tiFlashOnly)
+	if flashNum == 0 {
+		return
+	}
+	nextIdx := (currentPeerIdx + 1) % AccessIndex(flashNum)
 	newRegionStore := r.clone()
 	newRegionStore.workTiFlashIdx.Store(int32(nextIdx))
 	rr.compareAndSwapStore(r, newRegionStore)
 }
 
 func (r *regionStore) switchNextTiKVPeer(rr *Region, currentPeerIdx AccessIndex) {
-	if r.workTiKVIdx != currentPeerIdx {
+	tikvNum := r.accessStoreNum(tiKVOnly)
+	if tikvNum == 0 || r.workTiKVIdx != currentPeerIdx {
 		return
 	}
-	nextIdx := (currentPeerIdx + 1) % AccessIndex(r.accessStoreNum(tiKVOnly))
+	nextIdx := (currentPeerIdx + 1) % AccessIndex(tikvNum)
 	newRegionStore := r.clone()
 	newRegionStore.workTiKVIdx = nextIdx
 	rr.compareAndSwapStore(r, newRegionStore)

@@ -65,6 +65,7 @@ import (
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/txnkv/txnlock"
 	"github.com/tikv/client-go/v2/util"
+	"github.com/tikv/client-go/v2/util/intest"
 	"github.com/tikv/client-go/v2/util/redact"
 	atomicutil "go.uber.org/atomic"
 	zap "go.uber.org/zap"
@@ -348,11 +349,6 @@ func MutationsHasDataInRange(mutations CommitterMutations, start []byte, end []b
 	isInRange := func(pos int) bool {
 		return pos < mutations.Len() && (len(end) == 0 || bytes.Compare(mutations.GetKey(pos), end) < 0)
 	}
-	isOpForWrite := func(op kvrpcpb.Op) bool {
-		return op != kvrpcpb.Op_CheckNotExists &&
-			op != kvrpcpb.Op_Lock &&
-			op != kvrpcpb.Op_PessimisticLock
-	}
 
 	pos := sort.Search(mutations.Len(), func(i int) bool {
 		return bytes.Compare(mutations.GetKey(i), start) >= 0
@@ -363,7 +359,8 @@ func MutationsHasDataInRange(mutations CommitterMutations, start []byte, end []b
 
 	firstKey = mutations.GetKey(pos)
 	for isInRange(pos) {
-		if isOpForWrite(mutations.GetOp(pos)) {
+		op := mutations.GetOp(pos)
+		if op != kvrpcpb.Op_CheckNotExists && op != kvrpcpb.Op_Lock && op != kvrpcpb.Op_PessimisticLock {
 			firstDataKey = mutations.GetKey(pos)
 			break
 		}
@@ -729,7 +726,7 @@ func (c *twoPhaseCommitter) initKeysAndMutations(ctx context.Context) error {
 			}
 		}
 
-		if len(c.primaryKey) == 0 && op != kvrpcpb.Op_CheckNotExists && op != kvrpcpb.Op_SharedLock {
+		if len(c.primaryKey) == 0 && op != kvrpcpb.Op_CheckNotExists && (op != kvrpcpb.Op_SharedLock || txn.usesSharedLockPrimary) {
 			c.primaryKey = key
 		}
 	}
@@ -740,8 +737,8 @@ func (c *twoPhaseCommitter) initKeysAndMutations(ctx context.Context) error {
 
 	if c.mutations.Len() == 0 {
 		return nil
-	} else if primaryKeyIsSharedLock || len(c.primaryKey) == 0 && sharedLockCnt > 0 {
-		// A shared-locked key is not allowed to be the primary key for now. `LockKeys` already guarantees
+	} else if !txn.usesSharedLockPrimary && (primaryKeyIsSharedLock || len(c.primaryKey) == 0 && sharedLockCnt > 0) {
+		// Legacy shared-lock clients require an exclusive primary. `LockKeys` already guarantees
 		// that (it's the only place that sets `flagKeyLockedInShareMode`). Here we just double check it.
 		// Only report error when there are shared locks - if all keys are CheckNotExists (delete-your-writes),
 		// we allow the transaction to continue and use the first key as primary via the primary() fallback.
@@ -756,6 +753,20 @@ func (c *twoPhaseCommitter) initKeysAndMutations(ctx context.Context) error {
 			zap.Int("checks", checkCnt),
 			zap.Uint64("txnStartTS", txn.startTS))
 		return errors.New(msg)
+	}
+	// A previously selected pessimistic primary must remain in the
+	// mutation list even if its data mutation is filtered out.
+	if intest.InTest && c.isPessimistic && len(c.primaryKey) > 0 {
+		found := false
+		for i := range c.mutations.Len() {
+			if bytes.Equal(c.mutations.GetKey(i), c.primaryKey) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			panic("pessimistic transaction primary missing from commit mutations")
+		}
 	}
 	c.txnSize = size
 
@@ -798,7 +809,7 @@ func (c *twoPhaseCommitter) initKeysAndMutations(ctx context.Context) error {
 		metrics.TxnWriteKVCountHistogramGeneral.Observe(float64(commitDetail.WriteKeys))
 		metrics.TxnWriteSizeHistogramGeneral.Observe(float64(commitDetail.WriteSize))
 	}
-	c.hasSharedLocks = sharedLockCnt > 0
+	c.hasSharedLocks = sharedLockCnt > 0 || txn.usesSharedLockPrimary
 	c.hasNoNeedCommitKeys = checkCnt > 0
 	c.lockTTL = txnLockTTL(txn.startTime, size)
 	c.priority = txn.priority.ToPB()
@@ -1741,8 +1752,16 @@ func (c *twoPhaseCommitter) cleanup(ctx context.Context) {
 func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 	c.minCommitTSMgr.elevateWriteAccess(twoPCAccess)
 	var binlogSkipped bool
+	var admissionRejected bool
 	defer func() {
-		if err != nil {
+		failedBeforePrewrite := err != nil && c.txn.commitAdmission != nil && !c.txn.isPipelined && !c.prewriteStarted
+		if failedBeforePrewrite {
+			// No prewrite was sent. Only existing pessimistic locks need compensation.
+			c.txn.rollbackPessimisticLocksBeforePrewrite(ctx)
+			if admissionRejected {
+				return
+			}
+		} else if err != nil {
 			if undeterminedErr := c.getUndeterminedErr(); undeterminedErr != nil {
 				logutil.Logger(ctx).Warn("transaction commit result undetermined",
 					zap.Error(err),
@@ -1754,7 +1773,7 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 		if c.isOnePC() {
 			// The error means the 1PC transaction failed.
 			if err != nil {
-				if c.getUndeterminedErr() == nil {
+				if !failedBeforePrewrite && c.getUndeterminedErr() == nil {
 					c.cleanup(ctx)
 				}
 				metrics.OnePCTxnCounterError.Inc()
@@ -1764,7 +1783,7 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 		} else if c.isAsyncCommit() {
 			// The error means the async commit should not succeed.
 			if err != nil {
-				if c.getUndeterminedErr() == nil {
+				if !failedBeforePrewrite && c.getUndeterminedErr() == nil {
 					c.cleanup(ctx)
 				}
 				metrics.AsyncCommitTxnCounterError.Inc()
@@ -1778,10 +1797,15 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 			undetermined := c.mu.undeterminedErr != nil
 			c.mu.RUnlock()
 			if !committed && !undetermined {
-				c.cleanup(ctx)
+				if !failedBeforePrewrite {
+					c.cleanup(ctx)
+				}
 				metrics.TwoPCTxnCounterError.Inc()
 			} else {
 				metrics.TwoPCTxnCounterOk.Inc()
+			}
+			if failedBeforePrewrite {
+				return
 			}
 			c.txn.commitTS = c.commitTS
 			if binlogSkipped {
@@ -1871,6 +1895,16 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 		util.EvalFailpoint("beforePrewrite")
 	}
 
+	if check := c.txn.commitAdmission; check != nil && !c.txn.isPipelined {
+		cost, err := c.estimateCommitCost(bo)
+		if err != nil {
+			return err
+		}
+		if err := check(cost); err != nil {
+			admissionRejected = true
+			return err
+		}
+	}
 	c.prewriteStarted = true
 	var binlogChan <-chan BinlogWriteResult
 	if c.shouldWriteBinlog() {
@@ -2370,7 +2404,15 @@ func (batchExe *batchExecutor) process(batches []batchMutations) error {
 		defer cancel()
 	default:
 	}
+	lockAction, isLock := batchExe.action.(actionPessimisticLock)
+	preferDeadlock := isLock && batchExe.committer.txn.deadlockAbortsSharedTxn(lockAction.LockCtx)
+	var cancelLocks context.CancelFunc
+	if preferDeadlock {
+		batchExe.backoffer, cancelLocks = batchExe.backoffer.Fork()
+		defer cancelLocks()
+	}
 	var assertionFailedErr error = nil
+	errIsDeadlock := false
 	// concurrently do the work for each batch.
 	ch := make(chan error, len(batches))
 	exitCh := make(chan struct{})
@@ -2397,8 +2439,15 @@ func (batchExe *batchExecutor) process(batches []batchMutations) error {
 					atomic.StoreUint32(&batchExe.committer.prewriteCancelled, 1)
 					cancel()
 				}
-				if err == nil {
+				// A victim deadlock aborts the entire shared-read transaction, even
+				// when a different batch has already reported a statement error.
+				_, deadlock := errors.Cause(e).(*tikverr.ErrDeadlock)
+				if err == nil || (preferDeadlock && deadlock && !errIsDeadlock) {
 					err = e
+					errIsDeadlock = deadlock
+					if preferDeadlock && deadlock {
+						cancelLocks()
+					}
 				}
 			}
 		}
