@@ -1439,6 +1439,7 @@ func TestLockValueCommitTSOptIn(t *testing.T) {
 		lockCtx := kv.NewLockCtx(120, kv.LockNoWait, time.Now())
 		lockCtx.InitReturnValues(1)
 		require.NoError(t, txn.LockKeys(context.Background(), lockCtx, []byte("k")))
+		t.Cleanup(txn.committer.close)
 		if enabled {
 			require.Equal(t, txn.Mem(), tracked)
 			require.Equal(t, uint64(90), lockCtx.Values["k"].ValueCommitTS)
