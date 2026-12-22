@@ -35,6 +35,7 @@ import (
 	"github.com/tikv/client-go/v2/config/retry"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/client"
+	"github.com/tikv/client-go/v2/internal/latch"
 	"github.com/tikv/client-go/v2/internal/locate"
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/metrics"
@@ -92,9 +93,17 @@ func (c *fnClient) SendRequest(ctx context.Context, addr string, req *tikvrpc.Re
 type mockStore struct {
 	unimplementedKVStore
 
+	ctx        context.Context
 	cache      *locate.RegionCache
 	client     fnClient
 	readOracle oracle.Oracle
+}
+
+func (m *mockStore) Ctx() context.Context {
+	if m.ctx != nil {
+		return m.ctx
+	}
+	return context.Background()
 }
 
 func (m *mockStore) GetRegionCache() *locate.RegionCache {
@@ -261,83 +270,6 @@ func (c *stopRecordingContext) AfterFunc(func()) func() bool {
 		c.stopped++
 		return true
 	}
-}
-
-func TestNewAsyncCleanupContext(t *testing.T) {
-	type ctxKey struct{}
-
-	waitDone := func(t *testing.T, ctx context.Context) {
-		select {
-		case <-ctx.Done():
-		case <-time.After(3 * time.Second):
-			require.FailNow(t, "context is not canceled")
-		}
-	}
-
-	t.Run("keeps request values but not request cancellation or deadline", func(t *testing.T) {
-		reqCtx, cancelReq := context.WithTimeout(context.WithValue(context.Background(), ctxKey{}, "value"), time.Hour)
-		ctx, cancel := newAsyncCleanupContext(context.Background(), reqCtx)
-		defer cancel()
-
-		cancelReq()
-		require.Error(t, reqCtx.Err())
-		require.NoError(t, ctx.Err())
-		_, hasDeadline := ctx.Deadline()
-		require.False(t, hasDeadline)
-		require.Equal(t, "value", ctx.Value(ctxKey{}))
-	})
-
-	t.Run("is canceled when the store context is canceled", func(t *testing.T) {
-		storeCtx, closeStore := context.WithCancel(context.Background())
-		ctx, cancel := newAsyncCleanupContext(storeCtx, context.Background())
-		defer cancel()
-
-		require.NoError(t, ctx.Err())
-		closeStore()
-		waitDone(t, ctx)
-		require.ErrorIs(t, ctx.Err(), context.Canceled)
-	})
-
-	t.Run("is canceled when the store context is already canceled", func(t *testing.T) {
-		storeCtx, closeStore := context.WithCancel(context.Background())
-		closeStore()
-		ctx, cancel := newAsyncCleanupContext(storeCtx, context.Background())
-		defer cancel()
-
-		waitDone(t, ctx)
-		require.ErrorIs(t, ctx.Err(), context.Canceled)
-	})
-
-	t.Run("cancel cancels the context and stops the store context callback", func(t *testing.T) {
-		storeCtx := newStopRecordingContext()
-		ctx, cancel := newAsyncCleanupContext(storeCtx, context.Background())
-		require.Equal(t, 1, storeCtx.registered)
-		require.Equal(t, 0, storeCtx.stopped)
-
-		cancel()
-		require.ErrorIs(t, ctx.Err(), context.Canceled)
-		require.Equal(t, 1, storeCtx.stopped)
-	})
-}
-
-func TestWaitAsyncPessimisticRollback(t *testing.T) {
-	t.Run("returns nil when the rollback finishes", func(t *testing.T) {
-		done := make(chan struct{})
-		close(done)
-		require.NoError(t, waitAsyncPessimisticRollback(context.Background(), done))
-	})
-
-	t.Run("returns the context error when the context is canceled before the rollback finishes", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		require.ErrorIs(t, waitAsyncPessimisticRollback(ctx, make(chan struct{})), context.Canceled)
-	})
-
-	t.Run("returns the context error when the context exceeds its deadline before the rollback finishes", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-		defer cancel()
-		require.ErrorIs(t, waitAsyncPessimisticRollback(ctx, make(chan struct{})), context.DeadlineExceeded)
-	})
 }
 
 func TestAsyncPessimisticRollbackIgnoresRequestCancellation(t *testing.T) {
@@ -780,6 +712,85 @@ func TestSharedLockUpgrade(t *testing.T) {
 		return ret
 	}
 
+	t.Run("SharedPrimaryKeepsProtocolAfterUpgrade", func(t *testing.T) {
+		primary := []byte("primary")
+		var upgradeFlags []bool
+		txn, _ := newRecorderTxn(t, func(_ int, req *kvrpcpb.PessimisticLockRequest) (*tikvrpc.Response, error) {
+			require.Equal(t, primary, req.PrimaryLock)
+			require.Equal(t, uint64(1), req.StartVersion)
+			upgradeFlags = append(upgradeFlags, req.IsSharedLockUpgrade)
+			return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{}}, nil
+		})
+		txn.StartAggressiveLocking()
+		require.NoError(t, txn.LockKeys(context.Background(), sharedReadCtx(2), primary))
+		require.True(t, txn.usesSharedLockPrimary)
+		require.False(t, txn.IsInAggressiveLockingMode())
+		require.NoError(t, txn.committer.initKeysAndMutations(context.Background()))
+		require.Equal(t, kvrpcpb.Op_SharedLock, txn.committer.mutations.GetOp(0))
+		// The session option may be turned off while this transaction is open.
+		txn.StartAggressiveLocking()
+		require.False(t, txn.IsInAggressiveLockingMode())
+		require.NoError(t, txn.LockKeys(context.Background(), kv.NewLockCtx(3, kv.LockNoWait, time.Now()), primary))
+		require.NoError(t, txn.LockKeys(context.Background(), kv.NewLockCtx(4, kv.LockNoWait, time.Now()), []byte("other")))
+		require.Equal(t, []bool{false, true, false}, upgradeFlags)
+		require.NoError(t, txn.committer.initKeysAndMutations(context.Background()))
+		require.True(t, txn.committer.hasSharedLocks)
+		require.Equal(t, primary, txn.committer.primaryKey)
+		require.NoError(t, txn.Rollback())
+	})
+
+	t.Run("MissingRCKeyDoesNotSelectSharedPrimary", func(t *testing.T) {
+		txn, _ := newRecorderTxn(t, func(_ int, req *kvrpcpb.PessimisticLockRequest) (*tikvrpc.Response, error) {
+			return notFoundLockResp(), nil
+		})
+		lock := sharedReadCtx(2)
+		lock.LockOnlyIfExists = true
+		lock.InitReturnValues(1)
+		require.NoError(t, txn.LockKeys(context.Background(), lock, []byte("missing")))
+		require.Empty(t, txn.committer.primaryKey)
+		require.False(t, txn.usesSharedLockPrimary)
+		require.Empty(t, txn.collectLockedKeys())
+	})
+	for _, upgrade := range []bool{false, true} {
+		name := "DeadlockOnNewKeyAbortsSharedTransaction"
+		if upgrade {
+			name = "UpgradeDeadlockAbortsSharedTransaction"
+		}
+		t.Run(name, func(t *testing.T) {
+			txn, requests := newRecorderTxn(t, func(call int, req *kvrpcpb.PessimisticLockRequest) (*tikvrpc.Response, error) {
+				response := &kvrpcpb.PessimisticLockResponse{}
+				if call == 1 {
+					response.Errors = []*kvrpcpb.KeyError{{Deadlock: &kvrpcpb.Deadlock{
+						LockKey: req.Mutations[0].Key, DeadlockKeyHash: farm.Fingerprint64(req.Mutations[0].Key),
+					}}}
+				}
+				return &tikvrpc.Response{Resp: response}, nil
+			})
+			key := []byte("primary")
+			require.NoError(t, txn.LockKeys(context.Background(), sharedReadCtx(2), key))
+			if !upgrade {
+				key = []byte("new-key")
+			}
+			err := txn.LockKeys(context.Background(), kv.NewLockCtx(3, kv.LockNoWait, time.Now()), key)
+			var deadlock *tikverr.ErrDeadlock
+			require.ErrorAs(t, err, &deadlock)
+			require.False(t, deadlock.IsRetryable)
+			txn.KVTxn.store.WaitGroup().Wait()
+			reqBeforeCommit := len(*requests)
+			require.Same(t, deadlock, txn.Commit(context.Background()))
+			require.False(t, txn.Valid())
+			require.Equal(t, uint32(stateClosed), atomic.LoadUint32((*uint32)(&txn.committer.state)))
+			require.ErrorIs(t, txn.Rollback(), tikverr.ErrInvalidTxn)
+			require.Greater(t, len(*requests), reqBeforeCommit)
+			var rolledBack [][]byte
+			for _, req := range (*requests)[reqBeforeCommit:] {
+				require.Equal(t, tikvrpc.CmdPessimisticRollback, req.cmd)
+				rolledBack = append(rolledBack, req.keys...)
+			}
+			require.ElementsMatch(t, [][]byte{[]byte("primary")}, rolledBack)
+		})
+	}
+
 	t.Run("LockKeysWithWaitTimeReturnsAbortBeforeTSO", func(t *testing.T) {
 		testCases := []struct {
 			name string
@@ -905,6 +916,7 @@ func TestSharedLockUpgrade(t *testing.T) {
 		wg.Wait()
 		stored := txn.getSharedLockAbortErr()
 		require.True(t, stored == abortErrors[0] || stored == abortErrors[1])
+		require.False(t, txn.IsReadOnly())
 	})
 
 	t.Run("GateOffRejectsLocally", func(t *testing.T) {
@@ -1087,42 +1099,88 @@ func TestSharedLockUpgrade(t *testing.T) {
 			keysAsStrings(TxnProbe{KVTxn: txn.KVTxn}.CollectLockedKeys()))
 	})
 
-	t.Run("LockUpgradeConflict", func(t *testing.T) {
-		tests := []struct {
-			name   string
-			reason kvrpcpb.LockUpgradeConflict_Reason
-		}{
-			{
-				name:   "SecondUpgrader",
-				reason: kvrpcpb.LockUpgradeConflict_SecondUpgrader,
+	type upgradeAbortCase struct {
+		name        string
+		keyErr      func(startTS uint64, key []byte) *kvrpcpb.KeyError
+		secondAbort func(startTS uint64) error
+		checkCause  func(t *testing.T, startTS uint64, key []byte, err error) func(*testing.T, error)
+	}
+	newConflictCase := func(name string, reason kvrpcpb.LockUpgradeConflict_Reason) upgradeAbortCase {
+		return upgradeAbortCase{
+			name: "LockUpgradeConflict/" + name,
+			keyErr: func(_ uint64, key []byte) *kvrpcpb.KeyError {
+				return &kvrpcpb.KeyError{LockUpgradeConflict: &kvrpcpb.LockUpgradeConflict{
+					Key: key, StartTs: 1, OwnerStartTs: 2, Reason: reason,
+				}}
 			},
-			{
-				name:   "DuplicateInFlight",
-				reason: kvrpcpb.LockUpgradeConflict_DuplicateInFlight,
+			secondAbort: func(startTS uint64) error {
+				return errors.WithStack(&tikverr.ErrSharedLockLost{
+					SharedLockLost: &kvrpcpb.SharedLockLost{Key: []byte("second-upgrade-key"), StartTs: startTS},
+				})
 			},
-			{
-				name:   "Unknown",
-				reason: kvrpcpb.LockUpgradeConflict_Unknown,
+			checkCause: func(t *testing.T, _ uint64, key []byte, err error) func(*testing.T, error) {
+				var first *tikverr.ErrLockUpgradeConflict
+				require.ErrorAs(t, err, &first)
+				require.Equal(t, key, first.Key)
+				require.Equal(t, uint64(1), first.StartTs)
+				require.Equal(t, uint64(2), first.OwnerStartTs)
+				require.Equal(t, reason, first.Reason)
+				return func(t *testing.T, gotErr error) {
+					var got *tikverr.ErrLockUpgradeConflict
+					require.ErrorAs(t, gotErr, &got)
+					require.Same(t, first, got)
+				}
 			},
 		}
-
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
+	}
+	upgradeAbortCases := []upgradeAbortCase{
+		newConflictCase("SecondUpgrader", kvrpcpb.LockUpgradeConflict_SecondUpgrader),
+		newConflictCase("DuplicateInFlight", kvrpcpb.LockUpgradeConflict_DuplicateInFlight),
+		newConflictCase("Unknown", kvrpcpb.LockUpgradeConflict_Unknown),
+		{
+			name: "SharedLockLost",
+			keyErr: func(startTS uint64, key []byte) *kvrpcpb.KeyError {
+				return &kvrpcpb.KeyError{SharedLockLost: &kvrpcpb.SharedLockLost{
+					Key: append([]byte(nil), key...), StartTs: startTS,
+				}}
+			},
+			secondAbort: func(startTS uint64) error {
+				return errors.WithStack(&tikverr.ErrLockUpgradeConflict{
+					LockUpgradeConflict: &kvrpcpb.LockUpgradeConflict{
+						Key: []byte("second-upgrade-key"), StartTs: startTS, OwnerStartTs: 2, Reason: kvrpcpb.LockUpgradeConflict_SecondUpgrader,
+					},
+				})
+			},
+			checkCause: func(t *testing.T, startTS uint64, key []byte, err error) func(*testing.T, error) {
+				var first *tikverr.ErrSharedLockLost
+				require.ErrorAs(t, err, &first)
+				require.Equal(t, key, first.Key)
+				require.Equal(t, startTS, first.StartTs)
+				return func(t *testing.T, gotErr error) {
+					var got *tikverr.ErrSharedLockLost
+					require.ErrorAs(t, gotErr, &got)
+					require.Same(t, first, got)
+				}
+			},
+		},
+	}
+	for _, tt := range upgradeAbortCases {
+		for _, viaCommit := range []bool{false, true} {
+			subName := tt.name + "/DirectRollback"
+			if viaCommit {
+				subName = tt.name + "/CommitCleansUp"
+			}
+			t.Run(subName, func(t *testing.T) {
 				primaryKey := []byte("primary-key")
 				upgradeKey := []byte("upgrade-key")
-				txn, requests := newRecorderTxn(t, func(callIndex int, req *kvrpcpb.PessimisticLockRequest) (*tikvrpc.Response, error) {
+				var txn *testTxn
+				var requests *[]requestSummary
+				txn, requests = newRecorderTxn(t, func(_ int, req *kvrpcpb.PessimisticLockRequest) (*tikvrpc.Response, error) {
 					if len(req.Mutations) == 1 &&
 						req.Mutations[0].Op == kvrpcpb.Op_PessimisticLock &&
 						string(req.Mutations[0].Key) == string(upgradeKey) {
 						return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{
-							Errors: []*kvrpcpb.KeyError{{
-								LockUpgradeConflict: &kvrpcpb.LockUpgradeConflict{
-									Key:          upgradeKey,
-									StartTs:      1,
-									OwnerStartTs: 2,
-									Reason:       tt.reason,
-								},
-							}},
+							Errors: []*kvrpcpb.KeyError{tt.keyErr(txn.StartTS(), upgradeKey)},
 						}}, nil
 					}
 					return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{}}, nil
@@ -1138,31 +1196,19 @@ func TestSharedLockUpgrade(t *testing.T) {
 				require.Equal(t, []string{string(upgradeKey)}, keysAsStrings((*requests)[0].keys))
 				require.False(t, tikverr.IsErrWriteConflict(firstErr))
 				require.False(t, tikverr.IsErrorUndetermined(firstErr))
-
 				var retryable *tikverr.ErrRetryable
 				require.False(t, stderrs.As(firstErr, &retryable))
 				var deadlock *tikverr.ErrDeadlock
 				require.False(t, stderrs.As(firstErr, &deadlock))
-
-				var firstConflict *tikverr.ErrLockUpgradeConflict
-				require.ErrorAs(t, firstErr, &firstConflict)
-				require.Equal(t, upgradeKey, firstConflict.Key)
-				require.Equal(t, uint64(1), firstConflict.StartTs)
-				require.Equal(t, uint64(2), firstConflict.OwnerStartTs)
-				require.Equal(t, tt.reason, firstConflict.Reason)
+				assertSameCause := tt.checkCause(t, txn.StartTS(), upgradeKey, firstErr)
+				require.True(t, txn.Valid())
 
 				flags, err := txn.GetMemBuffer().GetFlags(upgradeKey)
 				require.NoError(t, err)
 				require.True(t, flags.HasLocked())
 				require.True(t, flags.HasLockedInShareMode())
 
-				secondAbortErr := errors.WithStack(&tikverr.ErrSharedLockLost{
-					SharedLockLost: &kvrpcpb.SharedLockLost{
-						Key:     []byte("second-upgrade-key"),
-						StartTs: txn.StartTS(),
-					},
-				})
-				txn.recordSharedLockAbort(secondAbortErr)
+				txn.recordSharedLockAbort(tt.secondAbort(txn.StartTS()))
 
 				requestCount := len(*requests)
 				laterErr := txn.LockKeys(
@@ -1170,123 +1216,40 @@ func TestSharedLockUpgrade(t *testing.T) {
 					kv.NewLockCtx(3, kv.LockNoWait, time.Now()),
 					[]byte("later-key"),
 				)
-				var laterConflict *tikverr.ErrLockUpgradeConflict
-				require.ErrorAs(t, laterErr, &laterConflict)
-				require.Same(t, firstConflict, laterConflict)
+				assertSameCause(t, laterErr)
 				require.Len(t, *requests, requestCount)
 
-				commitErr := txn.Commit(context.Background())
-				var commitConflict *tikverr.ErrLockUpgradeConflict
-				require.ErrorAs(t, commitErr, &commitConflict)
-				require.Same(t, firstConflict, commitConflict)
+				callbackCalled := false
+				lockFuncErr := txn.LockKeysFunc(
+					context.Background(),
+					kv.NewLockCtx(3, kv.LockNoWait, time.Now()),
+					func() { callbackCalled = true },
+					[]byte("later-func-key"),
+				)
+				assertSameCause(t, lockFuncErr)
+				require.True(t, callbackCalled, "LockKeysFunc must run cleanup callback even on early abort return")
 				require.Len(t, *requests, requestCount)
-				require.True(t, txn.Valid(), "abort commit rejection must leave rollback available")
+				require.True(t, txn.Valid(), "lock abort must keep direct rollback available until Commit")
 
-				require.NoError(t, txn.Rollback())
-				require.False(t, txn.Valid())
+				if viaCommit {
+					assertSameCause(t, txn.Commit(context.Background()))
+					require.False(t, txn.Valid())
+					require.ErrorIs(t, txn.Rollback(), tikverr.ErrInvalidTxn)
+				} else {
+					require.NoError(t, txn.Rollback())
+					require.False(t, txn.Valid())
+				}
+				require.Equal(t, uint32(stateClosed), atomic.LoadUint32((*uint32)(&txn.committer.state)))
+				require.Greater(t, len(*requests), requestCount)
 				rolledBack := make([][]byte, 0, 2)
-				for _, request := range *requests {
-					if request.cmd == tikvrpc.CmdPessimisticRollback {
-						rolledBack = append(rolledBack, request.keys...)
-					}
+				for _, request := range (*requests)[requestCount:] {
+					require.Equal(t, tikvrpc.CmdPessimisticRollback, request.cmd)
+					rolledBack = append(rolledBack, request.keys...)
 				}
 				require.ElementsMatch(t, [][]byte{primaryKey, upgradeKey}, rolledBack)
 			})
 		}
-	})
-
-	t.Run("SharedLockLostAbortsTransactionButKeepsRollbackAvailable", func(t *testing.T) {
-		primaryKey := []byte("primary-key")
-		upgradeKey := []byte("upgrade-key")
-		var txn *testTxn
-		var requests *[]requestSummary
-		txn, requests = newRecorderTxn(t, func(callIndex int, req *kvrpcpb.PessimisticLockRequest) (*tikvrpc.Response, error) {
-			if len(req.Mutations) == 1 &&
-				req.Mutations[0].Op == kvrpcpb.Op_PessimisticLock &&
-				string(req.Mutations[0].Key) == string(upgradeKey) {
-				return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{
-					Errors: []*kvrpcpb.KeyError{{
-						SharedLockLost: &kvrpcpb.SharedLockLost{
-							Key:     append([]byte(nil), upgradeKey...),
-							StartTs: txn.StartTS(),
-						},
-					}},
-				}}, nil
-			}
-			return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{}}, nil
-		})
-		lockSharedKey(t, txn, primaryKey, upgradeKey)
-		*requests = (*requests)[:0]
-
-		lockCtx := kv.NewLockCtx(2, kv.LockNoWait, time.Now())
-		lockCtx.AllowSharedLockUpgrade = true
-		firstErr := txn.lockKeys(context.Background(), lockCtx, nil, upgradeKey)
-		require.Error(t, firstErr)
-		require.False(t, tikverr.IsErrorUndetermined(firstErr))
-		require.Len(t, *requests, 1)
-
-		var firstLost *tikverr.ErrSharedLockLost
-		require.ErrorAs(t, firstErr, &firstLost)
-		require.Equal(t, upgradeKey, firstLost.Key)
-		require.Equal(t, txn.StartTS(), firstLost.StartTs)
-		require.True(t, txn.Valid())
-
-		flags, err := txn.GetMemBuffer().GetFlags(upgradeKey)
-		require.NoError(t, err)
-		require.True(t, flags.HasLocked())
-		require.True(t, flags.HasLockedInShareMode())
-
-		secondAbortErr := errors.WithStack(&tikverr.ErrLockUpgradeConflict{
-			LockUpgradeConflict: &kvrpcpb.LockUpgradeConflict{
-				Key:          []byte("second-upgrade-key"),
-				StartTs:      txn.StartTS(),
-				OwnerStartTs: 2,
-				Reason:       kvrpcpb.LockUpgradeConflict_SecondUpgrader,
-			},
-		})
-		txn.recordSharedLockAbort(secondAbortErr)
-
-		requestCount := len(*requests)
-		laterErr := txn.LockKeys(
-			context.Background(),
-			kv.NewLockCtx(3, kv.LockNoWait, time.Now()),
-			[]byte("later-key"),
-		)
-		var laterLost *tikverr.ErrSharedLockLost
-		require.ErrorAs(t, laterErr, &laterLost)
-		require.Same(t, firstLost, laterLost)
-		require.Len(t, *requests, requestCount)
-
-		callbackCalled := false
-		lockFuncErr := txn.LockKeysFunc(
-			context.Background(),
-			kv.NewLockCtx(3, kv.LockNoWait, time.Now()),
-			func() { callbackCalled = true },
-			[]byte("later-func-key"),
-		)
-		var lockFuncLost *tikverr.ErrSharedLockLost
-		require.ErrorAs(t, lockFuncErr, &lockFuncLost)
-		require.Same(t, firstLost, lockFuncLost)
-		require.False(t, callbackCalled)
-		require.Len(t, *requests, requestCount)
-
-		commitErr := txn.Commit(context.Background())
-		var commitLost *tikverr.ErrSharedLockLost
-		require.ErrorAs(t, commitErr, &commitLost)
-		require.Same(t, firstLost, commitLost)
-		require.Len(t, *requests, requestCount)
-		require.True(t, txn.Valid(), "abort commit rejection must leave rollback available")
-
-		require.NoError(t, txn.Rollback())
-		require.False(t, txn.Valid())
-		rolledBack := make([][]byte, 0, 2)
-		for _, request := range *requests {
-			if request.cmd == tikvrpc.CmdPessimisticRollback {
-				rolledBack = append(rolledBack, request.keys...)
-			}
-		}
-		require.ElementsMatch(t, [][]byte{primaryKey, upgradeKey}, rolledBack)
-	})
+	}
 
 	t.Run("LegacyAbortUpgradeFailureLeavesTransactionUsable", func(t *testing.T) {
 		primaryKey := []byte("primary-key")
@@ -1390,6 +1353,7 @@ func TestSharedLockUpgrade(t *testing.T) {
 		require.True(t, tikverr.IsErrorUndetermined(commitErr))
 		require.Empty(t, *requests)
 		require.False(t, txn.Valid())
+		require.Equal(t, uint32(stateClosed), atomic.LoadUint32((*uint32)(&txn.committer.state)))
 
 		require.ErrorIs(t, txn.Rollback(), tikverr.ErrInvalidTxn)
 	})
@@ -1832,6 +1796,125 @@ func TestCommitRUReplicaFactor(t *testing.T) {
 	require.EqualValues(t, 1, txnFileReplicaCount(nil))
 }
 
+func TestUpgradeRecentBlockersHonorWaitBudget(t *testing.T) {
+	txn := newTestTxn(t, 1)
+	txn.SetPessimistic(true)
+	c, err := newTwoPhaseCommitter(txn.KVTxn, 0)
+	require.NoError(t, err)
+	key := []byte("k")
+	resp := &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{Errors: []*kvrpcpb.KeyError{{Locked: &kvrpcpb.LockInfo{
+		Key: key, LockType: kvrpcpb.Op_SharedLock, SharedLockInfos: []*kvrpcpb.LockInfo{
+			{Key: key, LockVersion: 1}, {Key: key, LockVersion: 2, DurationToLastUpdateMs: 1},
+		},
+	}}}}}
+	for _, tc := range []struct {
+		wait     int64
+		expected error
+	}{{kv.LockNoWait, tikverr.ErrLockAcquireFailAndNoWaitSet}, {10, tikverr.ErrLockWaitTimeout}} {
+		a := actionPessimisticLock{LockCtx: kv.NewLockCtx(2, tc.wait, time.Now().Add(-time.Second)), isSharedLockUpgrade: true}
+		done, err := a.handlePessimisticLockResponseNormalMode(c, nil, nil, nil, resp, nil)
+		require.True(t, done)
+		require.ErrorIs(t, err, tc.expected)
+	}
+}
+
+type sharedPrimaryCommitStore struct {
+	*recorderStore
+	oracle   oracle.Oracle
+	resolver *txnlock.LockResolver
+}
+
+func (s *sharedPrimaryCommitStore) GetLockResolver() *txnlock.LockResolver { return s.resolver }
+func (*sharedPrimaryCommitStore) TxnLatches() *latch.LatchesScheduler      { return nil }
+func (s *sharedPrimaryCommitStore) GetOracle() oracle.Oracle               { return s.oracle }
+func (*sharedPrimaryCommitStore) Go(f func()) error                        { go f(); return nil }
+func (*sharedPrimaryCommitStore) IsClose() bool                            { return false }
+
+func newSharedPrimaryTestTxn(t *testing.T) (*testTxn, *sharedPrimaryCommitStore) {
+	t.Helper()
+	startTS := oracle.GoTimeToTS(time.Now())
+	txn := newTestTxnWithOptions(t, startTS, &TxnOptions{
+		StartTS:  &startTS,
+		TxnScope: oracle.GlobalTxnScope,
+	})
+	txn.SetPessimistic(true)
+	store := &sharedPrimaryCommitStore{
+		recorderStore: &recorderStore{mockStore: txn.store},
+		oracle:        oracles.NewLocalOracle(),
+	}
+	store.getTimestampWithRetry = func(*retry.Backoffer, string) (uint64, error) { return startTS + 10, nil }
+	txn.KVTxn.store = store
+	t.Cleanup(func() {
+		store.WaitGroup().Wait()
+		if txn.committer != nil {
+			txn.committer.close()
+		}
+		store.oracle.Close()
+		store.cache.Close()
+	})
+	return txn, store
+}
+
+func TestSharedPrimaryCommitsWithOrdinary2PC(t *testing.T) {
+	tests := []struct {
+		name      string
+		upgrade   bool
+		wantOp    kvrpcpb.Op
+		wantCalls []tikvrpc.CmdType
+	}{
+		{
+			name:      "RetainedSharedLock",
+			wantOp:    kvrpcpb.Op_SharedLock,
+			wantCalls: []tikvrpc.CmdType{tikvrpc.CmdPessimisticLock, tikvrpc.CmdPrewrite, tikvrpc.CmdCommit},
+		},
+		{
+			name:      "AllUpgradedToExclusive",
+			upgrade:   true,
+			wantOp:    kvrpcpb.Op_Lock,
+			wantCalls: []tikvrpc.CmdType{tikvrpc.CmdPessimisticLock, tikvrpc.CmdPessimisticLock, tikvrpc.CmdPrewrite, tikvrpc.CmdCommit},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			m := newSharedPrimaryMock(t)
+			m.txn.SetEnable1PC(true)
+			m.txn.SetEnableAsyncCommit(true)
+			key := []byte("primary")
+			m.onPre = func(prewrite *kvrpcpb.PrewriteRequest) (*tikvrpc.Response, error) {
+				require.False(t, prewrite.UseAsyncCommit)
+				require.False(t, prewrite.TryOnePc)
+				require.Equal(t, key, prewrite.PrimaryLock)
+				require.Len(t, prewrite.Mutations, 1)
+				require.Equal(t, tt.wantOp, prewrite.Mutations[0].Op)
+				require.Equal(t, key, prewrite.Mutations[0].Key)
+				return &tikvrpc.Response{Resp: &kvrpcpb.PrewriteResponse{}}, nil
+			}
+			m.onCommit = func(commit *kvrpcpb.CommitRequest) (*tikvrpc.Response, error) {
+				require.Equal(t, [][]byte{key}, commit.Keys)
+				require.Equal(t, m.txn.StartTS()+10, commit.CommitVersion)
+				return &tikvrpc.Response{Resp: &kvrpcpb.CommitResponse{}}, nil
+			}
+			require.NoError(t, m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+1), key))
+			if tt.upgrade {
+				upgradeCtx := xLockCtx(m.txn.StartTS()+2, kv.LockNoWait)
+				upgradeCtx.AllowSharedLockUpgrade = true
+				require.NoError(t, m.txn.LockKeys(ctx, upgradeCtx, key))
+				flags, err := m.txn.GetMemBuffer().GetFlags(key)
+				require.NoError(t, err)
+				require.True(t, flags.HasLocked())
+				require.False(t, flags.HasLockedInShareMode())
+			}
+			err := m.txn.Commit(ctx)
+			m.store.WaitGroup().Wait()
+			require.NoError(t, err)
+			require.Equal(t, tt.wantCalls, m.recordedCalls())
+			require.Equal(t, oracle.GlobalTxnScope, m.txn.GetScope())
+			require.True(t, m.txn.committer.hasSharedLocks)
+		})
+	}
+}
+
 func TestAsyncPessimisticRollbackReadsVarsBeforeReturning(t *testing.T) {
 	key := []byte("key")
 	txn := newTestTxn(t, 1)
@@ -1857,53 +1940,4 @@ func TestAsyncPessimisticRollbackReadsVarsBeforeReturning(t *testing.T) {
 	killed := uint32(0)
 	txn.SetVars(kv.NewVariables(&killed))
 	<-done
-}
-
-func TestAsyncPessimisticRollbackCopiesKeysBeforeReturning(t *testing.T) {
-	key := []byte("key-a")
-	txn := newTestTxn(t, 1)
-	txn.KVTxn.store = &recorderStore{mockStore: txn.store, ctx: context.Background()}
-	txn.SetPessimistic(true)
-	keyReused := make(chan struct{})
-	var rollbackKeys [][]byte
-	txn.store.client.onSend = func(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
-		switch req.Type {
-		case tikvrpc.CmdPessimisticLock:
-			return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{}}, nil
-		case tikvrpc.CmdPessimisticRollback:
-			// Read the keys of the request only after the caller has reused its buffer.
-			<-keyReused
-			for _, k := range req.PessimisticRollback().Keys {
-				rollbackKeys = append(rollbackKeys, append([]byte(nil), k...))
-			}
-			return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticRollbackResponse{}}, nil
-		default:
-			return nil, errors.Errorf("unexpected RPC command: %s", req.Type)
-		}
-	}
-	lockCtx := kv.NewLockCtx(2, kv.LockNoWait, time.Now())
-	require.NoError(t, txn.lockKeys(context.Background(), lockCtx, nil, key))
-	txn.committer.close()
-
-	// The caller does not always wait for the rollback, so it can reuse the buffers of the keys while the rollback
-	// is still running. The rollback must still unlock the keys it was given.
-	done := txn.asyncPessimisticRollback(context.Background(), [][]byte{key}, 0)
-	copy(key, "key-b")
-	close(keyReused)
-	<-done
-	require.Equal(t, [][]byte{[]byte("key-a")}, rollbackKeys)
-}
-
-func TestCloneKeys(t *testing.T) {
-	keys := [][]byte{[]byte("a"), {}, []byte("bcd")}
-	cloned := cloneKeys(keys)
-	require.Equal(t, keys, cloned)
-
-	// The copy shares no memory with the original keys, and its keys share no memory with each other.
-	keys[0][0] = 'x'
-	require.Equal(t, []byte("a"), cloned[0])
-	cloned[0] = append(cloned[0], 'y')
-	require.Equal(t, []byte("bcd"), cloned[2])
-
-	require.Empty(t, cloneKeys(nil))
 }

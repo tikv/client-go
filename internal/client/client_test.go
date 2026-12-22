@@ -1644,3 +1644,56 @@ func TestBatchPolicy(t *testing.T) {
 		}
 	})
 }
+
+func TestStoreBatchCoprocessorResponseBytes(t *testing.T) {
+	server, port := mockserver.StartMockTikvService()
+	require.Positive(t, port)
+	defer server.Stop()
+	client := NewRPCClient()
+	defer client.Close()
+
+	details := func(n uint64) *kvrpcpb.ExecDetailsV2 {
+		return &kvrpcpb.ExecDetailsV2{RuV2: &kvrpcpb.RUV2{CoprocessorResponseBytes: n}}
+	}
+	for _, tc := range []struct {
+		name     string
+		response *coprocessor.Response
+		want     uint64
+	}{
+		{"per task", &coprocessor.Response{ExecDetailsV2: details(3), BatchResponses: []*coprocessor.StoreBatchTaskResponse{
+			{ExecDetailsV2: details(5)}, {ExecDetailsV2: details(7)}, {}, {ExecDetailsV2: &kvrpcpb.ExecDetailsV2{}},
+		}}, 15},
+		{"child only", &coprocessor.Response{BatchResponses: []*coprocessor.StoreBatchTaskResponse{{ExecDetailsV2: details(7)}}}, 7},
+		{"merged", &coprocessor.Response{ExecDetailsV2: details(15), BatchResponses: []*coprocessor.StoreBatchTaskResponse{{DataMergedIntoResponse: true}}}, 15},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handle := func(req *tikvpb.BatchCommandsRequest) (*tikvpb.BatchCommandsResponse, error) {
+				return &tikvpb.BatchCommandsResponse{
+					RequestIds: req.GetRequestIds(),
+					Responses: []*tikvpb.BatchCommandsResponse_Response{{
+						Cmd: &tikvpb.BatchCommandsResponse_Response_Coprocessor{Coprocessor: tc.response},
+					}},
+				}, nil
+			}
+			server.OnBatchCommandsRequest.Store(&handle)
+			for _, mode := range []string{"sync", "async"} {
+				t.Run(mode, func(t *testing.T) {
+					ru := util.NewRUDetails()
+					ctx := context.WithValue(context.Background(), util.RUDetailsCtxKey, ru)
+					req := tikvrpc.NewRequest(tikvrpc.CmdCop, &coprocessor.Request{})
+					if mode == "sync" {
+						_, err := client.SendRequest(ctx, server.Addr(), req, 5*time.Second)
+						require.NoError(t, err)
+					} else {
+						loop := async.NewRunLoop()
+						client.SendRequestAsync(ctx, server.Addr(), req, async.NewCallback(loop, func(_ *tikvrpc.Response, err error) {
+							require.NoError(t, err)
+						}))
+						loop.Exec(ctx)
+					}
+					require.Equal(t, tc.want, ru.DrainRUV2().GetCoprocessorResponseBytes())
+				})
+			}
+		})
+	}
+}

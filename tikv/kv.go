@@ -198,6 +198,8 @@ type KVStore struct {
 
 	// storeID -> *storeCacheRefreshTask, used to merge in-flight cache refreshes.
 	refreshTasks sync.Map
+	// storeID -> uint64, retained after the task is recycled.
+	refreshCompletionEpochs sync.Map
 }
 
 var _ Storage = (*KVStore)(nil)
