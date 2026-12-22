@@ -1690,23 +1690,21 @@ func rowVersionErrorCount(t *testing.T, reason string) float64 {
 	return metric.GetCounter().GetValue()
 }
 
-type testRowKeyFilter struct{ KVFilter }
-
-func (testRowKeyFilter) IsRowKey(key []byte) bool { return key[0] == 'r' }
-
 func TestRowVersionRetry(t *testing.T) {
 	txn := newTestTxn(t, 120)
 	t.Cleanup(txn.store.cache.Close)
-	txn.SetKVFilter(testRowKeyFilter{})
+	var tracked uint64
+	txn.SetMemoryFootprintChangeHook(func(mem uint64) { tracked = mem })
 	r := new(RowVersions)
-	txn.SetRowVersions(r)
+	txn.SetRowVersions(r, func(key []byte) bool { return key[0] == 'r' })
 	a, b, c := []byte("ra"), []byte("rb"), []byte("rc")
 	batch := []*kvrpcpb.Mutation{{Key: []byte("index")}, {Key: a}, {Key: c}, {Key: b}}
 	base := txn.Mem()
 	r.recordLockAttempt(batch[:1], false)
 	require.Nil(t, r.locks)
 	r.recordLockAttempt(batch, false)
-	require.Equal(t, base+3*uint64(len(a)+lockEntryBytes), txn.Mem())
+	lockMem := base + 3*uint64(len(a)+lockEntryBytes)
+	require.Equal(t, lockMem, txn.Mem())
 
 	// Only a has an unambiguous lock matching the SQL input.
 	for _, key := range [][]byte{a, c} {
@@ -1719,6 +1717,12 @@ func TestRowVersionRetry(t *testing.T) {
 	require.False(t, r.expectedRowVersion(c, true).SkipIfLocked)
 	r.FinishStatement(true, nil)
 	saved, size := r.Savepoint(), txn.Mem()
+	require.Greater(t, size, lockMem)
+	before := rowVersionErrorCount(t, "local_mismatch")
+	require.NoError(t, r.Observe(a, 90))
+	require.Error(t, r.Observe(a, 110))
+	require.Equal(t, before+1, rowVersionErrorCount(t, "local_mismatch"))
+
 	// A relocated batch resends b. Statement rollback preserves its RPC history.
 	for _, ts := range []uint64{90, 0} {
 		r.recordLockAttempt(batch[3:], false)
@@ -1730,33 +1734,15 @@ func TestRowVersionRetry(t *testing.T) {
 		require.True(t, r.expectedRowVersion(a, true).SkipIfLocked)
 		require.Equal(t, size, txn.Mem())
 	}
-}
-
-func TestRowVersionMemory(t *testing.T) {
-	txn := newTestTxn(t, 120)
-	t.Cleanup(txn.store.cache.Close)
-	var tracked uint64
-	txn.SetMemoryFootprintChangeHook(func(mem uint64) { tracked = mem })
-	r := new(RowVersions)
-	txn.SetRowVersions(r)
-	a, b := []byte("a"), []byte("b")
-	base := txn.Mem()
-	require.NoError(t, r.Observe(a, 90))
-	r.FinishStatement(true, nil)
-	one := txn.Mem()
-	require.Greater(t, one, base)
-	before := rowVersionErrorCount(t, "local_mismatch")
-	require.NoError(t, r.Observe(a, 90))
-	require.Error(t, r.Observe(a, 110))
-	require.Equal(t, before+1, rowVersionErrorCount(t, "local_mismatch"))
+	// A discarded input releases its memory, but cannot undo the lock RPC.
 	for _, commit := range []bool{false, true} {
 		require.NoError(t, r.Observe(b, 0))
-		require.Greater(t, tracked, one)
+		require.Greater(t, tracked, size)
 		r.FinishStatement(commit, func([]byte) bool { return false })
-		require.Equal(t, one, tracked)
+		require.Equal(t, size, tracked)
 	}
 	r.Restore(nil)
-	require.Equal(t, base, tracked)
+	require.Equal(t, lockMem, tracked)
 }
 
 func TestPipelinedRowVersions(t *testing.T) {
@@ -1767,7 +1753,7 @@ func TestPipelinedRowVersions(t *testing.T) {
 	defer txn.pipelinedCancel()
 	defer txn.committer.close()
 	r := new(RowVersions)
-	txn.SetRowVersions(r)
+	txn.SetRowVersions(r, nil)
 	var tracked uint64
 	txn.SetMemoryFootprintChangeHook(func(mem uint64) { tracked = mem })
 	buf := txn.GetMemBuffer()
@@ -1776,12 +1762,13 @@ func TestPipelinedRowVersions(t *testing.T) {
 	require.NoError(t, r.Observe(a, 90))
 	require.NoError(t, r.Observe(b, 0))
 	require.NoError(t, buf.Set(a, []byte("first")))
-	firstSent, resume := make(chan struct{}), make(chan struct{})
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
 	var requests []*kvrpcpb.FlushRequest
 	txn.store.client.onSend = func(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
 		requests = append(requests, req.Req.(*kvrpcpb.FlushRequest))
 		if len(requests) == 1 {
-			close(firstSent)
 			<-resume
 			return &tikvrpc.Response{Resp: &kvrpcpb.FlushResponse{
 				RegionError: &errorpb.Error{EpochNotMatch: &errorpb.EpochNotMatch{}},
@@ -1795,17 +1782,12 @@ func TestPipelinedRowVersions(t *testing.T) {
 		require.True(t, ok)
 	}
 	flush()
-	select {
-	case <-firstSent:
-	case <-time.After(5 * time.Second):
-		t.Fatal("first flush was not sent")
-	}
-	// The next generation records another input while the first RPC is
-	// pending. Its version must not be used by the retry.
+	// Flush switches buffers synchronously. Hold its first response until
+	// SQL has recorded a new input that the retry must not see.
 	require.NoError(t, r.Observe(a, 110))
 	require.NoError(t, buf.Set(a, []byte("second")))
 	require.NoError(t, buf.Set(b, []byte("insert")))
-	close(resume)
+	release()
 	require.NoError(t, buf.FlushWait())
 	require.Len(t, requests, 2)
 	require.Equal(t, requests[0].Generation, requests[1].Generation)
@@ -1830,7 +1812,7 @@ func TestPipelinedRowVersions(t *testing.T) {
 func TestMissingLockVersion(t *testing.T) {
 	txn := newTestTxn(t, 120)
 	t.Cleanup(txn.store.cache.Close)
-	txn.SetRowVersions(new(RowVersions))
+	txn.SetRowVersions(new(RowVersions), nil)
 	c := &twoPhaseCommitter{txn: txn.KVTxn}
 	mutations := []*kvrpcpb.Mutation{{Key: []byte("k")}}
 	action := actionPessimisticLock{LockCtx: kv.NewLockCtx(120, kv.LockNoWait, time.Now())}
@@ -1867,7 +1849,7 @@ func TestLockValueCommitTSOptIn(t *testing.T) {
 		var tracked uint64
 		m.txn.SetMemoryFootprintChangeHook(func(mem uint64) { tracked = mem })
 		if enabled {
-			m.txn.SetRowVersions(new(RowVersions))
+			m.txn.SetRowVersions(new(RowVersions), nil)
 		}
 		m.onLock = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
 			lock := req.PessimisticLock()
@@ -1895,6 +1877,7 @@ func TestLockValueCommitTSOptIn(t *testing.T) {
 				require.Equal(t, uint64(90), ts)
 				require.Equal(t, m.txn.Mem(), tracked)
 				require.NoError(t, m.txn.rowVersions.Observe(key, ts))
+				require.Equal(t, lock == shared, m.txn.rowVersions.expectedRowVersion(key, true).SkipIfLocked)
 			} else {
 				require.Zero(t, ts)
 				require.Equal(t, m.txn.GetMemBuffer().Mem(), m.txn.Mem())

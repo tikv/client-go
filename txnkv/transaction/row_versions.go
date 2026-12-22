@@ -33,7 +33,7 @@ type RowVersions struct {
 	committed, statement versionMap
 	// Only the immutable batch is visible to Flush RPCs and their retries.
 	flushing  versionMap
-	rowKeys   rowKeyFilter
+	isRowKey  func([]byte) bool
 	locks     map[string]rowLockAttempt
 	lockBytes uint64
 	onChange  func()
@@ -82,11 +82,6 @@ func (r *RowVersions) unlockAndNotify() {
 	if r.onChange != nil {
 		r.onChange()
 	}
-}
-
-// A KVFilter can identify keys that participate in row version checks.
-type rowKeyFilter interface {
-	IsRowKey(key []byte) bool
 }
 
 type rowLockState uint8
@@ -235,7 +230,7 @@ func (r *RowVersions) recordLockAttempt(muts []*kvrpcpb.Mutation, ambiguous bool
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, m := range muts {
-		if r.rowKeys != nil && !r.rowKeys.IsRowKey(m.Key) {
+		if r.isRowKey != nil && !r.isRowKey(m.Key) {
 			continue
 		}
 		if r.locks == nil {
@@ -264,12 +259,10 @@ func (r *RowVersions) recordLockedVersion(key []byte, ts uint64) {
 	}
 }
 
-// SetRowVersions enables version validation for this transaction.
-func (txn *KVTxn) SetRowVersions(r *RowVersions) {
+// SetRowVersions enables version validation. A nil isRowKey tracks all lock attempts.
+func (txn *KVTxn) SetRowVersions(r *RowVersions, isRowKey func([]byte) bool) {
 	r.startTS = txn.startTS
-	// Only the caller knows the key format. Without a classifier, retain
-	// all attempts, including locking reads with no expected version yet.
-	r.rowKeys, _ = txn.kvFilter.(rowKeyFilter)
+	r.isRowKey = isRowKey
 	txn.rowVersions = r
 	r.onChange = txn.notifyMemoryChange
 	if txn.memHook != nil {
