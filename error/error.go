@@ -134,6 +134,19 @@ func (d *ErrDeadlock) Error() string {
 	return d.String()
 }
 
+// String redacts a copy so deadlock callbacks and history retain the original keys.
+func (d *ErrDeadlock) String() string {
+	if d == nil || d.Deadlock == nil {
+		return "<nil>"
+	}
+	if !redact.NeedRedact() {
+		return d.Deadlock.String()
+	}
+	cloned := proto.Clone(d.Deadlock).(*kvrpcpb.Deadlock)
+	redact.RedactKeyErrIfNecessary(&kvrpcpb.KeyError{Deadlock: cloned})
+	return cloned.String()
+}
+
 // ErrLockUpgradeConflict wraps *kvrpcpb.LockUpgradeConflict to implement the error interface.
 type ErrLockUpgradeConflict struct {
 	*kvrpcpb.LockUpgradeConflict

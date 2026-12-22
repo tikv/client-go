@@ -1222,6 +1222,7 @@ func (s *testCommitterSuite) TestPessimisticLockAllowLockWithConflictError() {
 
 			// Test region error
 			s.Nil(failpoint.Enable("tikvclient/tikvStoreSendReqResult", `1*return("PessimisticLockNotLeader")`))
+			lockCtx.WaitStartTime = time.Now()
 			err = txn.LockKeys(context.Background(), lockCtx, key)
 			s.Nil(err)
 			s.Nil(failpoint.Disable("tikvclient/tikvStoreSendReqResult"))

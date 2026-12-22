@@ -72,21 +72,11 @@ func toUpperASCIIInplace(s []byte) []byte {
 
 // RedactKeyErrIfNecessary redact the key in *kvrpcpb.KeyError.
 func RedactKeyErrIfNecessary(err *kvrpcpb.KeyError) {
-	if !NeedRedact() {
+	if err == nil || !NeedRedact() {
 		return
 	}
 	redactMarker := []byte{'?'}
-	if e := err.Locked; e != nil {
-		if len(e.PrimaryLock) > 0 {
-			e.PrimaryLock = redactMarker
-		}
-		if len(e.Key) > 0 {
-			e.Key = redactMarker
-		}
-		for i := range e.Secondaries {
-			e.Secondaries[i] = redactMarker
-		}
-	}
+	redactLockInfo(err.Locked, redactMarker)
 	if e := err.Conflict; e != nil {
 		if len(e.Key) > 0 {
 			e.Key = redactMarker
@@ -118,7 +108,7 @@ func RedactKeyErrIfNecessary(err *kvrpcpb.KeyError) {
 			e.DeadlockKey = redactMarker
 		}
 		for i := range e.WaitChain {
-			if len(e.WaitChain[i].Key) > 0 {
+			if e.WaitChain[i] != nil && len(e.WaitChain[i].Key) > 0 {
 				e.WaitChain[i].Key = redactMarker
 			}
 		}
@@ -139,17 +129,30 @@ func RedactKeyErrIfNecessary(err *kvrpcpb.KeyError) {
 		}
 	}
 	if mismatchErr := err.PrimaryMismatch; mismatchErr != nil {
-		if e := mismatchErr.LockInfo; e != nil {
-			if len(e.PrimaryLock) > 0 {
-				e.PrimaryLock = redactMarker
-			}
-			if len(e.Key) > 0 {
-				e.Key = redactMarker
-			}
-			for i := range e.Secondaries {
-				e.Secondaries[i] = redactMarker
-			}
+		redactLockInfo(mismatchErr.LockInfo, redactMarker)
+	}
+	if e := err.TxnLockNotFound; e != nil {
+		if len(e.Key) > 0 {
+			e.Key = redactMarker
 		}
+	}
+}
+
+func redactLockInfo(e *kvrpcpb.LockInfo, redactMarker []byte) {
+	if e == nil {
+		return
+	}
+	if len(e.PrimaryLock) > 0 {
+		e.PrimaryLock = redactMarker
+	}
+	if len(e.Key) > 0 {
+		e.Key = redactMarker
+	}
+	for i := range e.Secondaries {
+		e.Secondaries[i] = redactMarker
+	}
+	for _, shared := range e.SharedLockInfos {
+		redactLockInfo(shared, redactMarker)
 	}
 }
 
