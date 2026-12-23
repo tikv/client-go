@@ -1461,6 +1461,33 @@ func (c *batchCommandsClient) initBatchClient(forwardedHost string) error {
 	return nil
 }
 
+var batchTimerPool sync.Pool
+
+var batchResChPool = sync.Pool{
+	New: func() any {
+		return make(chan *tikvpb.BatchCommandsResponse_Response, 1)
+	},
+}
+
+func acquireBatchTimer(d time.Duration) *time.Timer {
+	if v := batchTimerPool.Get(); v != nil {
+		t := v.(*time.Timer)
+		t.Reset(d)
+		return t
+	}
+	return time.NewTimer(d)
+}
+
+func releaseBatchTimer(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	batchTimerPool.Put(t)
+}
+
 func sendBatchRequest(
 	ctx context.Context,
 	addr string,
@@ -1474,10 +1501,11 @@ func sendBatchRequest(
 	if err := encodeRequestCmd(req); err != nil {
 		return nil, err
 	}
+	resCh := batchResChPool.Get().(chan *tikvpb.BatchCommandsResponse_Response)
 	entry := &batchCommandsEntry{
 		ctx:                 ctx,
 		req:                 req,
-		res:                 make(chan *tikvpb.BatchCommandsResponse_Response, 1),
+		res:                 resCh,
 		batchRequestMetrics: batchRequestMetrics,
 		forwardedHost:       forwardedHost,
 		canceled:            0,
@@ -1485,26 +1513,29 @@ func sendBatchRequest(
 		pri:                 priority,
 		reqArriveAt:         time.Now(),
 	}
-	timer := time.NewTimer(timeout)
+	timer := acquireBatchTimer(timeout)
 	defer func() {
-		timer.Stop()
+		releaseBatchTimer(timer)
 		observeBatchRequestCompletion(entry, err)
 	}()
 
 	select {
 	case batchConn.batchCommandsCh <- entry:
 	case <-ctx.Done():
+		batchResChPool.Put(resCh)
 		hack.Cold(func() {
 			logutil.Logger(ctx).Debug("send request is cancelled",
 				zap.String("to", addr), zap.String("cause", ctx.Err().Error()))
 		})
 		return nil, errors.WithStack(ctx.Err())
 	case <-batchConn.closed:
+		batchResChPool.Put(resCh)
 		hack.Cold(func() {
 			logutil.Logger(ctx).Debug("send request is cancelled (batchConn closed)", zap.String("to", addr))
 		})
 		return nil, errors.New("batchConn closed")
 	case <-timer.C:
+		batchResChPool.Put(resCh)
 		return nil, errors.WithMessage(context.DeadlineExceeded, "wait sendLoop")
 	}
 
@@ -1513,6 +1544,7 @@ func sendBatchRequest(
 		if !ok {
 			return nil, errors.WithStack(entry.err)
 		}
+		batchResChPool.Put(resCh)
 		return tikvrpc.FromBatchCommandsResponse(res)
 	case <-ctx.Done():
 		atomic.StoreInt32(&entry.canceled, 1)
