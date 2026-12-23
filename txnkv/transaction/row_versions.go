@@ -322,8 +322,10 @@ func (r *RowVersions) expectedRowVersion(key []byte, allowSkip bool) *kvrpcpb.Ex
 	}
 }
 
-// Record each dispatched batch before consuming its response. A retry inside
-// SendReq or a later send of the same key makes the lock ambiguous.
+// recordLockAttempt tracks each dispatched batch before consuming its response.
+// If SendReq retries or we send the key again, the lock found at prewrite may
+// come from an earlier attempt than the one that returned the value to SQL.
+// Prewrite must then check the row version even if the transaction holds the lock.
 func (r *RowVersions) recordLockAttempt(muts []*kvrpcpb.Mutation, ambiguous bool) {
 	if r == nil {
 		return

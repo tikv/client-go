@@ -458,7 +458,9 @@ func (action actionPessimisticLock) handlePessimisticLockResponseNormalMode(
 		if action.ReturnValues && versions != nil && len(lockResp.ValueCommitTs) != len(mutationsPb) {
 			return true, missingLockVersion()
 		}
-		// Older stores can omit NotFounds for an existence-only request.
+		// Older TiKV versions do not support CheckExistence. When CheckExistence
+		// is set without ReturnValues, they may return an empty NotFounds slice.
+		// Leave collect false in that case to avoid a panic when indexing NotFounds[i].
 		collect := action.ReturnValues || (action.CheckExistence && len(lockResp.NotFounds) > 0)
 		if !collect && versions == nil {
 			return true, nil
@@ -582,7 +584,7 @@ func (action actionPessimisticLock) handlePessimisticLockResponseForceLockMode(
 		res := lockResp.Results[0]
 		success := res.Type != kvrpcpb.PessimisticLockKeyResultType_LockResultFailed
 		if batch.isPrimary && success {
-			// Protect the primary lock from expiring.
+			// After locking the primary key, we should protect the primary lock from expiring.
 			c.run(c, action.LockCtx, false)
 		}
 		switch res.Type {

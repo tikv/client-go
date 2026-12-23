@@ -2679,7 +2679,8 @@ func (txn *KVTxn) GetClusterID() uint64 {
 	return txn.store.GetClusterID()
 }
 
-// SetMemoryFootprintChangeHook reports the combined buffer and row version footprint.
+// SetMemoryFootprintChangeHook registers a callback that receives the combined
+// size in bytes when the MemDB grows or the row version footprint changes.
 // The hook can run under txn.mu and must not call LockKeys on this transaction.
 func (txn *KVTxn) SetMemoryFootprintChangeHook(hook func(uint64)) {
 	txn.memHook = hook

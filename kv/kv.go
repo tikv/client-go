@@ -34,6 +34,7 @@ import (
 
 // ReturnedValue pairs a locked value with its commit TS, which can differ
 // from the conflict TS reported by Force Lock.
+// When AlreadyLocked is true, the caller must look up the value separately.
 type ReturnedValue struct {
 	Value                []byte
 	ValueCommitTS        uint64
