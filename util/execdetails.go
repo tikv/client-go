@@ -47,7 +47,6 @@ import (
 
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
-	uatomic "go.uber.org/atomic"
 )
 
 type commitDetailCtxKeyType struct{}
@@ -90,21 +89,25 @@ type TiKVExecDetails struct {
 	WriteDetail *WriteDetail
 }
 
+type tikvExecDetailsBundle struct {
+	td TimeDetail
+	sd ScanDetail
+	wd WriteDetail
+}
+
 // NewTiKVExecDetails creates a TiKVExecDetails from a kvproto ExecDetailsV2.
 func NewTiKVExecDetails(pb *kvrpcpb.ExecDetailsV2) TiKVExecDetails {
 	if pb == nil {
 		return TiKVExecDetails{}
 	}
-	td := &TimeDetail{}
-	td.MergeFromTimeDetail(pb.TimeDetailV2, pb.TimeDetail)
-	sd := &ScanDetail{}
-	sd.MergeFromScanDetailV2(pb.ScanDetailV2)
-	wd := &WriteDetail{}
-	wd.MergeFromWriteDetailPb(pb.WriteDetail)
+	b := &tikvExecDetailsBundle{}
+	b.td.MergeFromTimeDetail(pb.TimeDetailV2, pb.TimeDetail)
+	b.sd.MergeFromScanDetailV2(pb.ScanDetailV2)
+	b.wd.MergeFromWriteDetailPb(pb.WriteDetail)
 	return TiKVExecDetails{
-		TimeDetail:  td,
-		ScanDetail:  sd,
-		WriteDetail: wd,
+		TimeDetail:  &b.td,
+		ScanDetail:  &b.sd,
+		WriteDetail: &b.wd,
 	}
 }
 
@@ -1171,13 +1174,31 @@ func (rd *ResolveLockDetail) Merge(resolveLock *ResolveLockDetail) {
 	rd.ResolveLockTime += resolveLock.ResolveLockTime
 }
 
+func loadAtomicFloat64(v *atomic.Uint64) float64 {
+	return math.Float64frombits(v.Load())
+}
+
+func storeAtomicFloat64(v *atomic.Uint64, f float64) {
+	v.Store(math.Float64bits(f))
+}
+
+func addAtomicFloat64(v *atomic.Uint64, delta float64) {
+	for {
+		oldBits := v.Load()
+		newBits := math.Float64bits(math.Float64frombits(oldBits) + delta)
+		if v.CompareAndSwap(oldBits, newBits) {
+			return
+		}
+	}
+}
+
 // RUDetails contains RU detail info.
 type RUDetails struct {
-	readRU         *uatomic.Float64
-	writeRU        *uatomic.Float64
-	ruWaitDuration *uatomic.Duration
+	readRU         atomic.Uint64
+	writeRU        atomic.Uint64
+	ruWaitDuration atomic.Int64
 	// tiflashRU stores RRU+WRU reported by TiFlash.
-	tiflashRU *uatomic.Float64
+	tiflashRU atomic.Uint64
 	// coprocessorResponseBytes stores the pending TiKV coprocessor response bytes
 	// for TiDB to drain incrementally into statement-level RU metrics.
 	coprocessorResponseBytes atomic.Uint64
@@ -1185,43 +1206,36 @@ type RUDetails struct {
 
 // NewRUDetails creates a new RUDetails.
 func NewRUDetails() *RUDetails {
-	return &RUDetails{
-		readRU:         uatomic.NewFloat64(0),
-		writeRU:        uatomic.NewFloat64(0),
-		ruWaitDuration: uatomic.NewDuration(0),
-		tiflashRU:      uatomic.NewFloat64(0),
-	}
+	return &RUDetails{}
 }
 
 // NewRUDetails creates a new RUDetails with specifical values.
 // This function is used in tidb's unit test.
 func NewRUDetailsWith(rru, wru float64, waitDur time.Duration) *RUDetails {
-	return &RUDetails{
-		readRU:         uatomic.NewFloat64(rru),
-		writeRU:        uatomic.NewFloat64(wru),
-		ruWaitDuration: uatomic.NewDuration(waitDur),
-		tiflashRU:      uatomic.NewFloat64(0),
-	}
+	rd := &RUDetails{}
+	storeAtomicFloat64(&rd.readRU, rru)
+	storeAtomicFloat64(&rd.writeRU, wru)
+	rd.ruWaitDuration.Store(int64(waitDur))
+	return rd
 }
 
 // Clone implements the RuntimeStats interface.
 func (rd *RUDetails) Clone() *RUDetails {
-	cloned := &RUDetails{
-		readRU:         uatomic.NewFloat64(rd.readRU.Load()),
-		writeRU:        uatomic.NewFloat64(rd.writeRU.Load()),
-		ruWaitDuration: uatomic.NewDuration(rd.ruWaitDuration.Load()),
-		tiflashRU:      uatomic.NewFloat64(rd.tiflashRU.Load()),
-	}
+	cloned := &RUDetails{}
+	cloned.readRU.Store(rd.readRU.Load())
+	cloned.writeRU.Store(rd.writeRU.Load())
+	cloned.ruWaitDuration.Store(rd.ruWaitDuration.Load())
+	cloned.tiflashRU.Store(rd.tiflashRU.Load())
 	cloned.coprocessorResponseBytes.Store(rd.coprocessorResponseBytes.Load())
 	return cloned
 }
 
 // Merge implements the RuntimeStats interface.
 func (rd *RUDetails) Merge(other *RUDetails) {
-	rd.readRU.Add(other.readRU.Load())
-	rd.writeRU.Add(other.writeRU.Load())
+	addAtomicFloat64(&rd.readRU, other.RRU())
+	addAtomicFloat64(&rd.writeRU, other.WRU())
 	rd.ruWaitDuration.Add(other.ruWaitDuration.Load())
-	rd.tiflashRU.Add(other.tiflashRU.Load())
+	addAtomicFloat64(&rd.tiflashRU, other.TiflashRU())
 	rd.coprocessorResponseBytes.Add(other.coprocessorResponseBytes.Load())
 }
 
@@ -1229,30 +1243,30 @@ func (rd *RUDetails) Merge(other *RUDetails) {
 func (rd *RUDetails) String() string {
 	return fmt.Sprintf(
 		"RRU:%f, WRU:%f, WaitDuration:%v",
-		rd.readRU.Load(),
-		rd.writeRU.Load(),
-		rd.ruWaitDuration.Load(),
+		rd.RRU(),
+		rd.WRU(),
+		rd.RUWaitDuration(),
 	)
 }
 
 // RRU returns the read RU.
 func (rd *RUDetails) RRU() float64 {
-	return rd.readRU.Load()
+	return loadAtomicFloat64(&rd.readRU)
 }
 
 // WRU returns the write RU.
 func (rd *RUDetails) WRU() float64 {
-	return rd.writeRU.Load()
+	return loadAtomicFloat64(&rd.writeRU)
 }
 
 // RUWaitDuration returns the time duration waiting for available RU.
 func (rd *RUDetails) RUWaitDuration() time.Duration {
-	return rd.ruWaitDuration.Load()
+	return time.Duration(rd.ruWaitDuration.Load())
 }
 
 // TiflashRU returns the TiFlash RU (RRU+WRU) accumulated in the client.
 func (rd *RUDetails) TiflashRU() float64 {
-	return rd.tiflashRU.Load()
+	return loadAtomicFloat64(&rd.tiflashRU)
 }
 
 // TiKVRUV2 returns zero because client-side TiKV RU v2 calculation has been removed.
@@ -1292,9 +1306,9 @@ func (rd *RUDetails) Update(consumption *rmpb.Consumption, waitDuration time.Dur
 	if rd == nil || consumption == nil {
 		return
 	}
-	rd.readRU.Add(consumption.RRU)
-	rd.writeRU.Add(consumption.WRU)
-	rd.ruWaitDuration.Add(waitDuration)
+	addAtomicFloat64(&rd.readRU, consumption.RRU)
+	addAtomicFloat64(&rd.writeRU, consumption.WRU)
+	rd.ruWaitDuration.Add(int64(waitDuration))
 }
 
 // UpdateTiFlash updates RU details with the given TiFlash consumption info.
@@ -1302,7 +1316,7 @@ func (rd *RUDetails) UpdateTiFlash(consumption *rmpb.Consumption) {
 	if rd == nil || consumption == nil {
 		return
 	}
-	rd.readRU.Add(consumption.RRU)
-	rd.writeRU.Add(consumption.WRU)
-	rd.tiflashRU.Add(consumption.RRU + consumption.WRU)
+	addAtomicFloat64(&rd.readRU, consumption.RRU)
+	addAtomicFloat64(&rd.writeRU, consumption.WRU)
+	addAtomicFloat64(&rd.tiflashRU, consumption.RRU+consumption.WRU)
 }
