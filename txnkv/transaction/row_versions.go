@@ -34,7 +34,7 @@ type RowVersions struct {
 	committed, statement versionMap
 	undo                 []string // keys first committed after the first savepoint
 	// Only the immutable batch is visible to Flush RPCs and their retries.
-	flushing  versionMap
+	flushing  flushVersions
 	isRowKey  func([]byte) bool
 	locks     map[string]rowLockAttempt
 	lockBytes uint64
@@ -51,6 +51,34 @@ const (
 type versionMap struct {
 	entries map[string]uint64
 	bytes   uint64
+}
+
+// When a whole map moves with the buffer, pending receives any read-ahead
+// inputs after the flush worker finishes counting the keys in this batch.
+type flushVersions struct {
+	versionMap
+	db      *unionstore.MemDB
+	pending *versionMap
+	unused  int // owned by the worker until Flush or FlushWait joins it
+}
+
+func (f *flushVersions) hasWrite(key []byte) bool {
+	if _, err := f.db.GetLocal(context.Background(), key); err == nil {
+		return true
+	}
+	flags, _ := f.db.GetFlags(key)
+	return flags.HasLocked()
+}
+
+// The worker may still be counting inputs when SQL finishes a statement.
+// Read only the immutable buffer and map here.
+func (f *flushVersions) restoreReadAhead() {
+	for key, ts := range f.entries {
+		if !f.hasWrite([]byte(key)) {
+			f.pending.add(key, ts)
+		}
+	}
+	f.pending = nil
 }
 
 func (v *versionMap) add(key string, ts uint64) {
@@ -103,6 +131,12 @@ func (r *RowVersions) lookup(key []byte) (uint64, bool) {
 	if ts, ok := r.statement.entries[string(key)]; ok {
 		return ts, true
 	}
+	// A read-ahead input still belongs to SQL while the buffer is in flight.
+	if f := &r.flushing; f.pending != nil {
+		if ts, ok := f.entries[string(key)]; ok && !f.hasWrite(key) {
+			return ts, true
+		}
+	}
 	ts, ok := r.committed.entries[string(key)]
 	return ts, ok
 }
@@ -128,6 +162,16 @@ func (r *RowVersions) Observe(key []byte, ts uint64) error {
 // Pipelined DML moves inputs to their flush batch separately.
 func (r *RowVersions) FinishStatement(commit bool, participates func([]byte) bool) {
 	r.mu.Lock()
+	if f := &r.flushing; f.pending == &r.statement {
+		switch {
+		case !commit:
+			f.pending = nil
+		case participates != nil:
+			f.restoreReadAhead()
+		default:
+			f.pending = &r.committed
+		}
+	}
 	if len(r.statement.entries) == 0 {
 		r.mu.Unlock()
 		return
@@ -197,39 +241,51 @@ func (v *versionMap) compact(before int) {
 	}
 }
 
-// Only move inputs for this buffer. SQL may have read ahead, and a
-// duplicate-key probe may have observed a row that is never written.
+// Count a buffered input once, before mutations are split or retried.
+func (r *RowVersions) countFlushInput(key []byte) {
+	if r.isRowKey != nil && !r.isRowKey(key) {
+		return
+	}
+	if _, ok := r.flushing.entries[string(key)]; ok {
+		r.flushing.unused--
+	}
+}
+
+// switchFlushBuffer runs after the previous worker has finished. When every
+// input was used, release the previous map without scanning its keys.
 func (r *RowVersions) switchFlushBuffer(db *unionstore.MemDB) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.flushing = versionMap{}
+	f := &r.flushing
+	if f.pending != nil && f.unused > 0 {
+		f.restoreReadAhead()
+	}
+	*f = flushVersions{}
 	if db == nil {
 		return
 	}
+	total := len(r.statement.entries) + len(r.committed.entries)
 	for _, src := range []*versionMap{&r.statement, &r.committed} {
 		n := len(src.entries)
-		if n > db.Len() {
-			// Bound work by this batch when unused inputs accumulate.
-			it := db.IterWithFlags(nil, nil)
-			for ; it.Valid(); _ = it.Next() {
-				if ts, ok := src.entries[string(it.Key())]; ok && (it.HasValue() || it.Flags().HasLocked()) {
-					key := string(it.Key())
-					r.flushing.add(key, ts)
-					src.remove(key)
-				}
-			}
-			it.Close()
-		} else {
-			for key, ts := range src.entries {
-				if _, err := db.GetLocal(context.Background(), []byte(key)); err != nil {
-					if flags, _ := db.GetFlags([]byte(key)); !flags.HasLocked() {
-						continue
-					}
-				}
-				r.flushing.add(key, ts)
+		if n == 0 {
+			continue
+		}
+		if n == total && n <= db.Len() {
+			*f = flushVersions{versionMap: *src, db: db, pending: src, unused: n}
+			*src = versionMap{}
+			return
+		}
+		// Bound work by this buffer for large read-ahead sets. Mixed inputs
+		// also stay in their respective maps until consumed.
+		it := db.IterWithFlags(nil, nil)
+		for ; it.Valid(); _ = it.Next() {
+			if ts, ok := src.entries[string(it.Key())]; ok && (it.HasValue() || it.Flags().HasLocked()) {
+				key := string(it.Key())
+				f.add(key, ts)
 				src.remove(key)
 			}
 		}
+		it.Close()
 		src.compact(n)
 	}
 }
@@ -302,7 +358,8 @@ func (r *RowVersions) recordLockedVersion(key []byte, ts uint64) {
 	}
 }
 
-// SetRowVersions enables version validation. A nil isRowKey tracks all lock attempts.
+// SetRowVersions enables version validation. The optional isRowKey predicate
+// filters lock attempts and may also run on the pipelined flush worker.
 func (txn *KVTxn) SetRowVersions(r *RowVersions, isRowKey func([]byte) bool) {
 	r.startTS = txn.startTS
 	r.isRowKey = isRowKey

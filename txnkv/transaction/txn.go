@@ -707,6 +707,9 @@ func (txn *KVTxn) InitPipelinedMemDB() error {
 				return err
 			}
 			flags := it.Flags()
+			if r := txn.rowVersions; r != nil && r.flushing.unused > 0 && (it.HasValue() || flags.HasLocked()) {
+				r.countFlushInput(it.Key())
+			}
 			var value []byte
 			var op kvrpcpb.Op
 

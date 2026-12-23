@@ -1760,6 +1760,7 @@ func TestPipelinedRowVersions(t *testing.T) {
 	require.NoError(t, r.Observe(a, 90))
 	require.NoError(t, r.Observe(b, 0))
 	require.NoError(t, buf.Set(a, []byte("first")))
+	require.NoError(t, buf.Set([]byte("index"), []byte("value")))
 	resume := make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
@@ -1782,19 +1783,21 @@ func TestPipelinedRowVersions(t *testing.T) {
 	flush()
 	// Flush switches buffers synchronously. Hold its first response until
 	// SQL has recorded a new input that the retry must not see.
+	require.Error(t, r.Observe(b, 100))
 	require.NoError(t, r.Observe(a, 110))
 	require.NoError(t, buf.Set(a, []byte("second")))
 	require.NoError(t, buf.Set(b, []byte("insert")))
+	r.FinishStatement(true, nil)
 	release()
 	require.NoError(t, buf.FlushWait())
 	require.Len(t, requests, 2)
 	require.Equal(t, requests[0].Generation, requests[1].Generation)
 	for _, req := range requests {
 		require.Equal(t, &kvrpcpb.ExpectedRowVersion{CommitTs: 90}, req.Mutations[0].ExpectedRowVersion)
+		require.Nil(t, req.Mutations[1].ExpectedRowVersion)
 	}
 	require.Greater(t, txn.Mem(), buf.Mem())
 	require.Equal(t, txn.Mem(), tracked)
-	r.FinishStatement(true, nil)
 	flush()
 	require.NoError(t, buf.FlushWait())
 	require.Len(t, requests, 3)
@@ -1805,6 +1808,16 @@ func TestPipelinedRowVersions(t *testing.T) {
 	require.Empty(t, r.committed.entries)
 	require.Zero(t, txn.Mem())
 	require.Zero(t, tracked)
+
+	// FlushWait must not restore inputs discarded by rollback or filtering.
+	for _, commit := range []bool{false, true} {
+		require.NoError(t, r.Observe(b, 0))
+		require.NoError(t, buf.Delete(a))
+		flush()
+		r.FinishStatement(commit, func(key []byte) bool { return bytes.Equal(key, a) })
+		require.NoError(t, buf.FlushWait())
+		require.Zero(t, txn.Mem())
+	}
 }
 
 func TestMissingLockVersion(t *testing.T) {
