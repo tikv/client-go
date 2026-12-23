@@ -104,6 +104,33 @@ func (db *artDBWithContext) Release(handle int) {
 	db.ART.Release(handle)
 }
 
+// Reset resets the underlying ART buffer under the write lock.
+func (db *artDBWithContext) Reset() {
+	if !db.skipMutex {
+		db.Lock()
+		defer db.Unlock()
+	}
+	db.ART.Reset()
+}
+
+// RevertToCheckpoint reverts the underlying ART buffer under the write lock.
+func (db *artDBWithContext) RevertToCheckpoint(cp *arena.MemDBCheckpoint) {
+	if !db.skipMutex {
+		db.Lock()
+		defer db.Unlock()
+	}
+	db.ART.RevertToCheckpoint(cp)
+}
+
+// DiscardValues discards all values under the write lock.
+func (db *artDBWithContext) DiscardValues() {
+	if !db.skipMutex {
+		db.Lock()
+		defer db.Unlock()
+	}
+	db.ART.DiscardValues()
+}
+
 func (db *artDBWithContext) Get(_ context.Context, k []byte, _ ...kv.GetOption) (kv.ValueEntry, error) {
 	val, err := db.ART.Get(k)
 	if err != nil {
@@ -146,6 +173,47 @@ func (db *artDBWithContext) BatchGet(ctx context.Context, keys [][]byte, _ ...kv
 
 // GetMetrics implements the MemBuffer interface.
 func (db *artDBWithContext) GetMetrics() Metrics { return Metrics{} }
+
+// HasDirtyTablePrefix reports whether any table-prefixed value may exist in the buffer.
+func (db *artDBWithContext) HasDirtyTablePrefix() bool {
+	if !db.skipMutex {
+		db.RLock()
+		res := db.ART.HasDirtyTablePrefix()
+		db.RUnlock()
+		return res
+	}
+	return db.ART.HasDirtyTablePrefix()
+}
+
+// MaybeHasTableID reports whether any value for tableID may exist in the buffer.
+func (db *artDBWithContext) MaybeHasTableID(tableID int64) bool {
+	if !db.skipMutex {
+		db.RLock()
+		res := db.ART.MaybeHasTableID(tableID)
+		db.RUnlock()
+		return res
+	}
+	return db.ART.MaybeHasTableID(tableID)
+}
+
+// DirtyTableIDs appends tracked written table IDs into dst under a single RLock.
+func (db *artDBWithContext) DirtyTableIDs(dst []int64) ([]int64, bool) {
+	ids, ok, _ := db.DirtyTableIDsExact(dst)
+	return ids, ok
+}
+
+// DirtyTableIDsExact appends tracked written table IDs into dst under a single RLock
+// and also reports whether every returned ID is guaranteed to still have live entries
+// (exact == true when no staging rollback/revert has occurred since Reset).
+func (db *artDBWithContext) DirtyTableIDsExact(dst []int64) ([]int64, bool, bool) {
+	if !db.skipMutex {
+		db.RLock()
+		ids, ok, exact := db.ART.DirtyTableIDsExact(dst)
+		db.RUnlock()
+		return ids, ok, exact
+	}
+	return db.ART.DirtyTableIDsExact(dst)
+}
 
 // Iter implements the Retriever interface.
 func (db *artDBWithContext) Iter(lower, upper []byte) (Iterator, error) {
