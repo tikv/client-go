@@ -580,44 +580,69 @@ func (action actionPessimisticLock) handlePessimisticLockResponseForceLockMode(
 	if len(mutationsPb) > 1 || len(lockResp.Results) > 1 {
 		panic("unreachable")
 	}
+	if batch.isPrimary &&
+		len(lockResp.Results) > 0 &&
+		lockResp.Results[0].Type != kvrpcpb.PessimisticLockKeyResultType_LockResultFailed {
+		// After locking the primary key, we should protect the primary lock from expiring.
+		c.run(c, action.LockCtx, false)
+	}
+
 	if len(lockResp.Results) > 0 {
 		res := lockResp.Results[0]
-		success := res.Type != kvrpcpb.PessimisticLockKeyResultType_LockResultFailed
-		if batch.isPrimary && success {
-			// After locking the primary key, we should protect the primary lock from expiring.
-			c.run(c, action.LockCtx, false)
-		}
-		switch res.Type {
-		case kvrpcpb.PessimisticLockKeyResultType_LockResultNormal, kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict:
-			conflict := res.Type == kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict
-			returned := action.ReturnValues || conflict
-			v := kv.ReturnedValue{Exists: res.Existence}
-			if returned {
-				v.Value, v.ValueCommitTS = res.Value, res.ValueCommitTs
-			}
-			if err := action.recordLockVersion(c.txn.rowVersions, mutationsPb[0], v, returned); err != nil {
+		if versions := c.txn.rowVersions; versions != nil && res.Type != kvrpcpb.PessimisticLockKeyResultType_LockResultFailed {
+			returned := action.ReturnValues || res.Type == kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict
+			v := kv.ReturnedValue{Exists: res.Existence, ValueCommitTS: res.ValueCommitTs}
+			if err := action.recordLockVersion(versions, mutationsPb[0], v, returned); err != nil {
 				return true, err
 			}
-			if returned || action.CheckExistence {
+		}
+		switch res.Type {
+		case kvrpcpb.PessimisticLockKeyResultType_LockResultNormal:
+			if action.ReturnValues {
 				action.ValuesLock.Lock()
-				if conflict {
-					if action.Values == nil {
-						action.Values = make(map[string]kv.ReturnedValue, 1)
-					}
-					v.LockedWithConflictTS = res.LockedWithConflictTs
-					action.MaxLockedWithConflictTS = max(action.MaxLockedWithConflictTS, res.LockedWithConflictTs)
+				action.Values[string(mutationsPb[0].Key)] = kv.ReturnedValue{
+					Value:         res.Value,
+					ValueCommitTS: res.ValueCommitTs,
+					Exists:        res.Existence,
 				}
-				action.Values[string(mutationsPb[0].Key)] = v
+				action.ValuesLock.Unlock()
+			} else if action.CheckExistence {
+				action.ValuesLock.Lock()
+				action.Values[string(mutationsPb[0].Key)] = kv.ReturnedValue{
+					Exists: res.Existence,
+				}
 				action.ValuesLock.Unlock()
 			}
+		case kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict:
+			action.ValuesLock.Lock()
+			if action.Values == nil {
+				action.Values = make(map[string]kv.ReturnedValue, 1)
+			}
+			action.Values[string(mutationsPb[0].Key)] = kv.ReturnedValue{
+				Value:                res.Value,
+				ValueCommitTS:        res.ValueCommitTs,
+				Exists:               res.Existence,
+				LockedWithConflictTS: res.LockedWithConflictTs,
+			}
+			if res.LockedWithConflictTs > action.MaxLockedWithConflictTS {
+				action.MaxLockedWithConflictTS = res.LockedWithConflictTs
+			}
+			action.ValuesLock.Unlock()
 		case kvrpcpb.PessimisticLockKeyResultType_LockResultFailed:
 			isMutationFailed = true
 		default:
 			panic("unreachable")
 		}
-		if !isMutationFailed && action.Stats != nil {
-			action.Stats.MergeReqDetails(diagCtx.reqDuration, batch.region.GetID(),
-				diagCtx.sender.GetStoreAddr(), lockResp.ExecDetailsV2)
+	}
+
+	if len(lockResp.Results) > 0 && !isMutationFailed {
+		if action.Stats != nil {
+			action.Stats.MergeReqDetails(
+				diagCtx.reqDuration,
+				batch.region.GetID(),
+				diagCtx.sender.GetStoreAddr(),
+				lockResp.ExecDetailsV2,
+			)
 		}
 	}
 
