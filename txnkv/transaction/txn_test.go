@@ -1744,16 +1744,24 @@ func TestRowVersionRetry(t *testing.T) {
 }
 
 func TestPipelinedRowVersions(t *testing.T) {
+	t.Run("buffer first", func(t *testing.T) { testPipelinedRowVersions(t, true) })
+	t.Run("versions first", func(t *testing.T) { testPipelinedRowVersions(t, false) })
+}
+
+func testPipelinedRowVersions(t *testing.T, bufferFirst bool) {
 	txn := newTestTxnWithOptions(t, 120, &TxnOptions{
-		PipelinedTxn: PipelinedTxnOptions{Enable: true, FlushConcurrency: 1, ResolveLockConcurrency: 1},
+		PipelinedTxn: PipelinedTxnOptions{Enable: bufferFirst, FlushConcurrency: 1, ResolveLockConcurrency: 1},
 	})
 	t.Cleanup(txn.store.cache.Close)
-	defer txn.pipelinedCancel()
-	defer txn.committer.close()
 	r := new(RowVersions)
 	txn.SetRowVersions(r, nil)
 	var tracked uint64
 	txn.SetMemoryFootprintChangeHook(func(mem uint64) { tracked = mem })
+	if !bufferFirst {
+		require.NoError(t, txn.InitPipelinedMemDB())
+	}
+	defer txn.pipelinedCancel()
+	defer txn.committer.close()
 	buf := txn.GetMemBuffer()
 	a, b := []byte("a"), []byte("b")
 	// b is read ahead. Its absence must survive the first flush.
@@ -1858,7 +1866,14 @@ func TestLockValueCommitTSOptIn(t *testing.T) {
 		m := newSharedPrimaryMock(t)
 		key := []byte("k")
 		var tracked uint64
-		m.txn.SetMemoryFootprintChangeHook(func(mem uint64) { tracked = mem })
+		var reportedUnderLock bool
+		m.txn.SetMemoryFootprintChangeHook(func(mem uint64) {
+			tracked = mem
+			reportedUnderLock = !m.txn.mu.TryLock()
+			if !reportedUnderLock {
+				m.txn.mu.Unlock()
+			}
+		})
 		if enabled {
 			m.txn.SetRowVersions(new(RowVersions), nil)
 		}
@@ -1886,6 +1901,7 @@ func TestLockValueCommitTSOptIn(t *testing.T) {
 			ts := lock.Values["k"].ValueCommitTS
 			if enabled {
 				require.Equal(t, uint64(90), ts)
+				require.True(t, reportedUnderLock, "LockKeys must report memory before releasing txn.mu")
 				require.Equal(t, m.txn.Mem(), tracked)
 				require.NoError(t, m.txn.rowVersions.Observe(key, ts))
 				require.Equal(t, lock == shared, m.txn.rowVersions.expectedRowVersion(key, true).SkipIfLocked)

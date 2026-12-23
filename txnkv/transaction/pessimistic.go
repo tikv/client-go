@@ -200,7 +200,9 @@ func (action actionPessimisticLock) handleSingleBatch(
 
 	m := batch.mutations
 	mutations := convertMutationsToPb(m)
-	// Force Lock also returns a value on conflict, even without ReturnValues.
+	// ExpectedRowVersion covers a row read before locking. When SQL reads
+	// the row through this lock request, it needs the commit TS with the value.
+	// Force Lock can return a value in LockedWithConflict even if ReturnValues is false.
 	mayReturnValue := action.ReturnValues || action.wakeUpMode == kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeForceLock
 	req := tikvrpc.NewRequest(
 		tikvrpc.CmdPessimisticLock, &kvrpcpb.PessimisticLockRequest{

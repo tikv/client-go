@@ -781,6 +781,7 @@ func (txn *KVTxn) InitPipelinedMemDB() error {
 	txn.committer.resourceGroupTagger = txn.resourceGroupTagger
 	txn.committer.resourceGroupName = txn.resourceGroupName
 	txn.us = unionstore.NewUnionStore(pipelinedMemDB, txn.snapshot)
+	txn.bindMemBufferHooks()
 	return nil
 }
 
@@ -1792,11 +1793,6 @@ func (txn *KVTxn) checkSharedLockBuffer(ctx context.Context, key []byte, flags t
 }
 
 func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func(), keysInput ...[]byte) error {
-	// Region workers update the lock history concurrently. Publish its size
-	// on the caller goroutine after they have returned.
-	if txn.rowVersions != nil {
-		defer txn.notifyMemoryChange()
-	}
 	if txn.interceptor != nil {
 		// User has called txn.SetRPCInterceptor() to explicitly set an interceptor, we
 		// need to bind it to ctx so that the internal client can perceive and execute
@@ -1811,6 +1807,11 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 	startTime := time.Now()
 	txn.mu.Lock()
 	defer txn.mu.Unlock()
+	// Report the lock history after the Region workers finish, while txn.mu
+	// still prevents another LockKeys call from growing the buffer.
+	if txn.rowVersions != nil {
+		defer txn.notifyMemoryChange()
+	}
 	if fn != nil {
 		defer fn()
 	}
@@ -2679,6 +2680,7 @@ func (txn *KVTxn) GetClusterID() uint64 {
 }
 
 // SetMemoryFootprintChangeHook reports the combined buffer and row version footprint.
+// The hook can run under txn.mu and must not call LockKeys on this transaction.
 func (txn *KVTxn) SetMemoryFootprintChangeHook(hook func(uint64)) {
 	txn.memHook = hook
 	buf := txn.us.GetMemBuffer()

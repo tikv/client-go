@@ -251,12 +251,14 @@ func (r *RowVersions) countFlushInput(key []byte) {
 	}
 }
 
-// switchFlushBuffer runs after the previous worker has finished. When every
-// input was used, release the previous map without scanning its keys.
+// Pipelined DML can write the same key in the next batch while a Flush is
+// still in flight. Move versions with the buffer so retries use the original inputs.
 func (r *RowVersions) switchFlushBuffer(db *unionstore.MemDB) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	f := &r.flushing
+	// Once the worker finishes, unused entries may belong to rows SQL read
+	// ahead for a later batch. Skip the scan if this batch used every version.
 	if f.pending != nil && f.unused > 0 {
 		f.restoreReadAhead()
 	}
@@ -365,10 +367,15 @@ func (txn *KVTxn) SetRowVersions(r *RowVersions, isRowKey func([]byte) bool) {
 	r.isRowKey = isRowKey
 	txn.rowVersions = r
 	r.onChange = txn.notifyMemoryChange
+	txn.bindMemBufferHooks()
+}
+
+// Row versions can be enabled before or after InitPipelinedMemDB replaces the buffer.
+func (txn *KVTxn) bindMemBufferHooks() {
 	if txn.memHook != nil {
 		txn.SetMemoryFootprintChangeHook(txn.memHook)
 	}
-	if db, ok := txn.us.GetMemBuffer().(*unionstore.PipelinedMemDB); ok {
-		db.SetFlushBufferHook(r.switchFlushBuffer)
+	if db, ok := txn.us.GetMemBuffer().(*unionstore.PipelinedMemDB); ok && txn.rowVersions != nil {
+		db.SetFlushBufferHook(txn.rowVersions.switchFlushBuffer)
 	}
 }
