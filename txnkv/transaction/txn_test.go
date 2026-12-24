@@ -1741,6 +1741,16 @@ func TestRowVersionRetry(t *testing.T) {
 	require.Equal(t, size, tracked)
 	r.Restore(initial)
 	require.Equal(t, lockMem, tracked)
+
+	require.NoError(t, r.Observe(a, 90))
+	r.FinishStatement(true, nil)
+	size = tracked
+	r.ReleaseSavepoints()
+	require.Less(t, tracked, size)
+	require.True(t, r.expectedRowVersion(a, true).SkipIfLocked)
+	require.NoError(t, r.Observe(b, 110))
+	r.FinishStatement(true, nil)
+	require.Nil(t, r.undo)
 }
 
 func TestPipelinedRowVersions(t *testing.T) {

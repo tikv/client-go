@@ -214,6 +214,14 @@ func (r *RowVersions) Savepoint() int {
 	return len(r.undo)
 }
 
+// ReleaseSavepoints discards rollback history once no saved position is live.
+// Committed inputs and lock attempts still belong to the transaction.
+func (r *RowVersions) ReleaseSavepoints() {
+	r.mu.Lock()
+	r.undo = nil
+	r.unlockAndNotify()
+}
+
 // Restore discards later inputs without forgetting lock attempts.
 func (r *RowVersions) Restore(pos int) {
 	r.mu.Lock()
