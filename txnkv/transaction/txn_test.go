@@ -1701,15 +1701,17 @@ func TestRowVersionRetry(t *testing.T) {
 	a, b, c := []byte("ra"), []byte("rb"), []byte("rc")
 	batch := []*kvrpcpb.Mutation{{Key: []byte("index")}, {Key: a}, {Key: b}, {Key: c}}
 	lockMem := txn.Mem() + 3*uint64(len(a)+lockEntryBytes)
-	r.recordLockAttempt(batch[:1], false)
+	r.recordLockAttempt(batch[:2], false)
+	r.recordLockResult(a, 0, false)
 	require.Nil(t, r.locks)
 	r.recordLockAttempt(batch[1:3], false)
 	r.recordLockAttempt(batch[3:], true) // c was retried inside SendReq.
+	r.recordLockResult(c, 0, false)
 	require.Equal(t, lockMem, txn.Mem())
 
 	for _, key := range [][]byte{a, b, c} {
 		require.NoError(t, r.Observe(key, 90))
-		r.recordLockedVersion(key, 90)
+		r.recordLockResult(key, 90, true)
 		require.Equal(t, !bytes.Equal(key, c), r.expectedRowVersion(key, true).SkipIfLocked)
 	}
 	require.False(t, r.expectedRowVersion(a, false).SkipIfLocked)
@@ -1725,7 +1727,7 @@ func TestRowVersionRetry(t *testing.T) {
 	for _, ts := range []uint64{110, 90} {
 		if ts == 90 {
 			r.recordLockAttempt(batch[2:3], false)
-			r.recordLockedVersion(b, 90)
+			r.recordLockResult(b, 90, true)
 		}
 		require.NoError(t, r.Observe(b, ts))
 		r.FinishStatement(true, nil)

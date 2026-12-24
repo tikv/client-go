@@ -359,14 +359,24 @@ func (r *RowVersions) recordLockAttempt(muts []*kvrpcpb.Mutation, ambiguous bool
 	}
 }
 
-// recordLockedVersion records the version returned with a value, or the
+// recordLockResult records the version returned with a value, or the
 // expected version checked by a successful lock-only request. The latter
 // requires every TiKV to support row version checks before enabling them.
-func (r *RowVersions) recordLockedVersion(key []byte, ts uint64) {
+func (r *RowVersions) recordLockResult(key []byte, ts uint64, locked bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if lock, ok := r.locks[string(key)]; ok && lock.state == lockSent {
+	if lock, ok := r.locks[string(key)]; !ok || lock.state != lockSent {
+		return
+	}
+	if locked {
 		r.locks[string(key)] = rowLockAttempt{state: lockVersionKnown, commitTS: ts}
+		return
+	}
+	// A first LockOnlyIfExists miss left no lock to recheck.
+	delete(r.locks, string(key))
+	r.lockBytes -= uint64(len(key) + lockEntryBytes)
+	if len(r.locks) == 0 {
+		r.locks = nil
 	}
 }
 

@@ -400,16 +400,16 @@ func missingLockVersion() error {
 }
 
 func (action actionPessimisticLock) recordLockVersion(versions *RowVersions, m *kvrpcpb.Mutation, v kv.ReturnedValue, hasValueResult bool) error {
-	if versions == nil || (action.LockOnlyIfExists && !v.Exists) {
+	if versions == nil {
 		return nil
 	}
 	if hasValueResult {
 		if v.Exists && v.ValueCommitTS == 0 {
 			return missingLockVersion()
 		}
-		versions.recordLockedVersion(m.Key, v.ValueCommitTS)
+		versions.recordLockResult(m.Key, v.ValueCommitTS, !action.LockOnlyIfExists || v.Exists)
 	} else if m.ExpectedRowVersion != nil {
-		versions.recordLockedVersion(m.Key, m.ExpectedRowVersion.CommitTs)
+		versions.recordLockResult(m.Key, m.ExpectedRowVersion.CommitTs, true)
 	}
 	return nil
 }
