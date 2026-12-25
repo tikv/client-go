@@ -399,6 +399,8 @@ func missingLockVersion() error {
 	return errors.New("pessimistic lock response missing row version")
 }
 
+// recordLockVersion tracks what TiKV locked. SQL may have read an earlier
+// version, so only Observe selects the input that prewrite must validate.
 func (action actionPessimisticLock) recordLockVersion(versions *RowVersions, m *kvrpcpb.Mutation, v kv.ReturnedValue, hasValueResult bool) error {
 	if versions == nil {
 		return nil

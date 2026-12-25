@@ -286,6 +286,7 @@ func (p *PipelinedMemDB) DeleteWithFlags(key []byte, ops ...kv.FlagsOp) error {
 
 // SetFlushBufferHook registers a foreground callback for switching the immutable
 // buffer. The previous flush, including retries, has finished before it runs.
+// A nil buffer tells the callback to release the previous batch without starting a new one.
 func (p *PipelinedMemDB) SetFlushBufferHook(hook func(*MemDB)) {
 	p.flushBufferHook = hook
 }

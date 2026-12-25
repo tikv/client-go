@@ -26,8 +26,10 @@ import (
 	"github.com/tikv/client-go/v2/metrics"
 )
 
-// RowVersions binds mutations to the committed table rows consumed by SQL.
-// Statement rollback and savepoints restore inputs. They cannot undo an RPC.
+// RowVersions tracks the row versions SQL used to compute mutations.
+// The statement map holds inputs for the current attempt. The committed map
+// holds inputs from successful statements for later statements and prewrite.
+// A pipelined flush owns the inputs for its batch across RPC retries.
 type RowVersions struct {
 	startTS              uint64
 	mu                   sync.Mutex
@@ -53,8 +55,8 @@ type versionMap struct {
 	bytes   uint64
 }
 
-// When a whole map moves with the buffer, pending receives any read-ahead
-// inputs after the flush worker finishes counting the keys in this batch.
+// When a flush takes the whole version map, pending points to the map that
+// should receive inputs SQL read ahead for a later batch.
 type flushVersions struct {
 	versionMap
 	db      *unionstore.MemDB
@@ -122,6 +124,7 @@ const (
 	lockAmbiguous
 )
 
+// Lock attempts survive SQL rollback because TiKV may still hold the lock.
 type rowLockAttempt struct {
 	state    rowLockState
 	commitTS uint64
@@ -141,7 +144,8 @@ func (r *RowVersions) lookup(key []byte) (uint64, bool) {
 	return ts, ok
 }
 
-// Observe records a committed input, including an explicitly observed absence (zero).
+// Observe records the version read by SQL. A missing entry requests no check.
+// An entry with timestamp zero requires the row to be absent.
 func (r *RowVersions) Observe(key []byte, ts uint64) error {
 	r.mu.Lock()
 	if prev, ok := r.lookup(key); ok {
@@ -163,6 +167,8 @@ func (r *RowVersions) Observe(key []byte, ts uint64) error {
 func (r *RowVersions) FinishStatement(commit bool, participates func([]byte) bool) {
 	r.mu.Lock()
 	if f := &r.flushing; f.pending == &r.statement {
+		// A flush that finishes later must not restore read-ahead inputs
+		// into r.statement after the next statement has reused it.
 		switch {
 		case !commit:
 			f.pending = nil
@@ -280,6 +286,8 @@ func (r *RowVersions) switchFlushBuffer(db *unionstore.MemDB) {
 		if n == 0 {
 			continue
 		}
+		// Moving a single map avoids a copy. Limit its size to the buffer's
+		// key count so a small flush cannot trigger a scan of a large read-ahead set.
 		if n == total && n <= db.Len() {
 			*f = flushVersions{versionMap: *src, db: db, pending: src, unused: n}
 			*src = versionMap{}
@@ -311,8 +319,8 @@ func (r *RowVersions) expectedFlushRowVersion(key []byte) *kvrpcpb.ExpectedRowVe
 	return nil
 }
 
-// expectedRowVersion preserves the SQL input even when a later lock returned
-// a different version. Only a pessimistic prewrite can reuse a lock result.
+// expectedRowVersion uses the SQL input even if locking returned a newer row.
+// With SkipIfLocked set, TiKV still needs that version if the lock is missing.
 func (r *RowVersions) expectedRowVersion(key []byte, allowSkip bool) *kvrpcpb.ExpectedRowVersion {
 	if r == nil {
 		return nil
