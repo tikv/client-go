@@ -589,44 +589,38 @@ func (action actionPessimisticLock) handlePessimisticLockResponseForceLockMode(
 
 	if len(lockResp.Results) > 0 {
 		res := lockResp.Results[0]
-		if versions := c.txn.rowVersions; versions != nil && res.Type != kvrpcpb.PessimisticLockKeyResultType_LockResultFailed {
-			returned := action.ReturnValues || res.Type == kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict
-			v := kv.ReturnedValue{Exists: res.Existence, ValueCommitTS: res.ValueCommitTs}
-			if err := action.recordLockVersion(versions, mutationsPb[0], v, returned); err != nil {
-				return true, err
-			}
-		}
 		switch res.Type {
 		case kvrpcpb.PessimisticLockKeyResultType_LockResultNormal:
+			v := kv.ReturnedValue{Exists: res.Existence}
 			if action.ReturnValues {
+				v.Value, v.ValueCommitTS = res.Value, res.ValueCommitTs
+			}
+			if err := action.recordLockVersion(c.txn.rowVersions, mutationsPb[0], v, action.ReturnValues); err != nil {
+				return true, err
+			}
+			if action.ReturnValues || action.CheckExistence {
 				action.ValuesLock.Lock()
-				action.Values[string(mutationsPb[0].Key)] = kv.ReturnedValue{
-					Value:         res.Value,
-					ValueCommitTS: res.ValueCommitTs,
-					Exists:        res.Existence,
-				}
-				action.ValuesLock.Unlock()
-			} else if action.CheckExistence {
-				action.ValuesLock.Lock()
-				action.Values[string(mutationsPb[0].Key)] = kv.ReturnedValue{
-					Exists: res.Existence,
-				}
+				action.Values[string(mutationsPb[0].Key)] = v
 				action.ValuesLock.Unlock()
 			}
 		case kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict:
-			action.ValuesLock.Lock()
-			if action.Values == nil {
-				action.Values = make(map[string]kv.ReturnedValue, 1)
-			}
-			action.Values[string(mutationsPb[0].Key)] = kv.ReturnedValue{
+			v := kv.ReturnedValue{
 				Value:                res.Value,
 				ValueCommitTS:        res.ValueCommitTs,
 				Exists:               res.Existence,
 				LockedWithConflictTS: res.LockedWithConflictTs,
 			}
-			if res.LockedWithConflictTs > action.MaxLockedWithConflictTS {
-				action.MaxLockedWithConflictTS = res.LockedWithConflictTs
+			action.ValuesLock.Lock()
+			// Rollback needs the actual lock timestamp even if the value fails validation.
+			action.MaxLockedWithConflictTS = max(action.MaxLockedWithConflictTS, res.LockedWithConflictTs)
+			if err := action.recordLockVersion(c.txn.rowVersions, mutationsPb[0], v, true); err != nil {
+				action.ValuesLock.Unlock()
+				return true, err
 			}
+			if action.Values == nil {
+				action.Values = make(map[string]kv.ReturnedValue, 1)
+			}
+			action.Values[string(mutationsPb[0].Key)] = v
 			action.ValuesLock.Unlock()
 		case kvrpcpb.PessimisticLockKeyResultType_LockResultFailed:
 			isMutationFailed = true

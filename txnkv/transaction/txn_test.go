@@ -1866,10 +1866,13 @@ func TestMissingLockVersion(t *testing.T) {
 	// Force Lock returns a value on conflict even without ReturnValues.
 	action.ReturnValues = false
 	resp.Resp = &kvrpcpb.PessimisticLockResponse{Results: []*kvrpcpb.PessimisticLockKeyResult{{
-		Type: kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict, Existence: true, Value: []byte("v"),
+		Type: kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict, LockedWithConflictTs: 150,
+		Existence: true, Value: []byte("v"),
 	}}}
 	_, err = action.handlePessimisticLockResponseForceLockMode(c, nil, batch, mutations, resp, nil)
 	require.ErrorContains(t, err, "missing row version")
+	require.Equal(t, uint64(150), action.MaxLockedWithConflictTS)
+	require.Empty(t, action.Values["k"].Value)
 	require.Equal(t, before+3, rowVersionErrorCount(t, "missing_lock_version"))
 }
 
