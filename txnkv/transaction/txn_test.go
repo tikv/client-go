@@ -1682,3 +1682,248 @@ func TestSharedPrimaryCommitsWithOrdinary2PC(t *testing.T) {
 		})
 	}
 }
+
+func rowVersionErrorCount(t *testing.T, reason string) float64 {
+	t.Helper()
+	var metric dto.Metric
+	require.NoError(t, metrics.TiKVTxnRowVersionErrorCounter.WithLabelValues(reason).Write(&metric))
+	return metric.GetCounter().GetValue()
+}
+
+func TestRowVersionRetry(t *testing.T) {
+	txn := newTestTxn(t, 120)
+	t.Cleanup(txn.store.cache.Close)
+	var tracked uint64
+	txn.SetMemoryFootprintChangeHook(func(mem uint64) { tracked = mem })
+	r := new(RowVersions)
+	txn.SetRowVersions(r, func(key []byte) bool { return key[0] == 'r' })
+	initial := r.Savepoint()
+	a, b, c := []byte("ra"), []byte("rb"), []byte("rc")
+	batch := []*kvrpcpb.Mutation{{Key: []byte("index")}, {Key: a}, {Key: b}, {Key: c}}
+	lockMem := txn.Mem() + 3*uint64(len(a)+lockEntryBytes)
+	r.recordLockAttempt(batch[:2], false)
+	r.recordLockResult(a, 0, false)
+	require.Nil(t, r.locks)
+	r.recordLockAttempt(batch[1:3], false)
+	r.recordLockAttempt(batch[3:], true) // c was retried inside SendReq.
+	r.recordLockResult(c, 0, false)
+	require.Equal(t, lockMem, txn.Mem())
+
+	for _, key := range [][]byte{a, b, c} {
+		require.NoError(t, r.Observe(key, 90))
+		r.recordLockResult(key, 90, true)
+		require.Equal(t, !bytes.Equal(key, c), r.expectedRowVersion(key, true).SkipIfLocked)
+	}
+	require.False(t, r.expectedRowVersion(a, false).SkipIfLocked)
+	r.FinishStatement(true, func(k []byte) bool { return bytes.Equal(k, a) })
+	saved, size := r.Savepoint(), txn.Mem()
+	before := rowVersionErrorCount(t, "local_mismatch")
+	require.NoError(t, r.Observe(a, 90))
+	require.Error(t, r.Observe(a, 110))
+	require.Equal(t, before+1, rowVersionErrorCount(t, "local_mismatch"))
+
+	// The lock for b survived statement cleanup. A different version or
+	// a second dispatch with the same version must both force a recheck.
+	for _, ts := range []uint64{110, 90} {
+		if ts == 90 {
+			r.recordLockAttempt(batch[2:3], false)
+			r.recordLockResult(b, 90, true)
+		}
+		require.NoError(t, r.Observe(b, ts))
+		r.FinishStatement(true, nil)
+		require.Equal(t, &kvrpcpb.ExpectedRowVersion{CommitTs: ts}, r.expectedRowVersion(b, true))
+		r.Restore(saved)
+		require.Nil(t, r.expectedRowVersion(b, true))
+		require.True(t, r.expectedRowVersion(a, true).SkipIfLocked)
+		require.Equal(t, size, tracked)
+	}
+	require.NoError(t, r.Observe(b, 0))
+	require.Greater(t, tracked, size)
+	r.FinishStatement(false, nil)
+	require.Equal(t, size, tracked)
+	r.Restore(initial)
+	require.Equal(t, lockMem, tracked)
+
+	require.NoError(t, r.Observe(a, 90))
+	r.FinishStatement(true, nil)
+	size = tracked
+	r.ReleaseSavepoints()
+	require.Less(t, tracked, size)
+	require.True(t, r.expectedRowVersion(a, true).SkipIfLocked)
+	require.NoError(t, r.Observe(b, 110))
+	r.FinishStatement(true, nil)
+	require.Nil(t, r.undo)
+}
+
+func TestPipelinedRowVersions(t *testing.T) {
+	t.Run("buffer first", func(t *testing.T) { testPipelinedRowVersions(t, true) })
+	t.Run("versions first", func(t *testing.T) { testPipelinedRowVersions(t, false) })
+}
+
+func testPipelinedRowVersions(t *testing.T, bufferFirst bool) {
+	txn := newTestTxnWithOptions(t, 120, &TxnOptions{
+		PipelinedTxn: PipelinedTxnOptions{Enable: bufferFirst, FlushConcurrency: 1, ResolveLockConcurrency: 1},
+	})
+	t.Cleanup(txn.store.cache.Close)
+	r := new(RowVersions)
+	txn.SetRowVersions(r, nil)
+	var tracked uint64
+	txn.SetMemoryFootprintChangeHook(func(mem uint64) { tracked = mem })
+	if !bufferFirst {
+		require.NoError(t, txn.InitPipelinedMemDB())
+	}
+	defer txn.pipelinedCancel()
+	defer txn.committer.close()
+	buf := txn.GetMemBuffer()
+	a, b := []byte("a"), []byte("b")
+	// b is read ahead. Its absence must survive the first flush.
+	require.NoError(t, r.Observe(a, 90))
+	require.NoError(t, r.Observe(b, 0))
+	require.NoError(t, buf.Set(a, []byte("first")))
+	require.NoError(t, buf.Set([]byte("index"), []byte("value")))
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	var requests []*kvrpcpb.FlushRequest
+	txn.store.client.onSend = func(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+		requests = append(requests, req.Req.(*kvrpcpb.FlushRequest))
+		if len(requests) == 1 {
+			<-resume
+			return &tikvrpc.Response{Resp: &kvrpcpb.FlushResponse{
+				RegionError: &errorpb.Error{EpochNotMatch: &errorpb.EpochNotMatch{}},
+			}}, nil
+		}
+		return &tikvrpc.Response{Resp: &kvrpcpb.FlushResponse{}}, nil
+	}
+	flush := func() {
+		ok, err := buf.Flush(true)
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	flush()
+	// Flush switches buffers synchronously. Hold its first response until
+	// SQL has recorded a new input that the retry must not see.
+	require.Error(t, r.Observe(b, 100))
+	require.NoError(t, r.Observe(a, 110))
+	require.NoError(t, buf.Set(a, []byte("second")))
+	require.NoError(t, buf.Set(b, []byte("insert")))
+	r.FinishStatement(true, nil)
+	release()
+	require.NoError(t, buf.FlushWait())
+	require.Len(t, requests, 2)
+	require.Equal(t, requests[0].Generation, requests[1].Generation)
+	for _, req := range requests {
+		require.Equal(t, &kvrpcpb.ExpectedRowVersion{CommitTs: 90}, req.Mutations[0].ExpectedRowVersion)
+		require.Nil(t, req.Mutations[1].ExpectedRowVersion)
+	}
+	require.Greater(t, txn.Mem(), buf.Mem())
+	require.Equal(t, txn.Mem(), tracked)
+	flush()
+	require.NoError(t, buf.FlushWait())
+	require.Len(t, requests, 3)
+	second := requests[2]
+	require.Len(t, second.Mutations, 2)
+	require.Equal(t, &kvrpcpb.ExpectedRowVersion{CommitTs: 110}, second.Mutations[0].ExpectedRowVersion)
+	require.Equal(t, &kvrpcpb.ExpectedRowVersion{}, second.Mutations[1].ExpectedRowVersion)
+	require.Empty(t, r.committed.entries)
+	require.Zero(t, txn.Mem())
+	require.Zero(t, tracked)
+
+	// FlushWait must not restore inputs discarded by rollback or filtering.
+	for _, commit := range []bool{false, true} {
+		require.NoError(t, r.Observe(b, 0))
+		require.NoError(t, buf.Delete(a))
+		flush()
+		r.FinishStatement(commit, func(key []byte) bool { return bytes.Equal(key, a) })
+		require.NoError(t, buf.FlushWait())
+		require.Zero(t, txn.Mem())
+	}
+}
+
+func TestMissingLockVersion(t *testing.T) {
+	txn := newTestTxn(t, 120)
+	t.Cleanup(txn.store.cache.Close)
+	txn.SetRowVersions(new(RowVersions), nil)
+	c := &twoPhaseCommitter{txn: txn.KVTxn}
+	mutations := []*kvrpcpb.Mutation{{Key: []byte("k")}}
+	action := actionPessimisticLock{LockCtx: kv.NewLockCtx(120, kv.LockNoWait, time.Now())}
+	action.InitReturnValues(1)
+	before := rowVersionErrorCount(t, "missing_lock_version")
+	batch := &batchMutations{}
+	normal := &kvrpcpb.PessimisticLockResponse{Values: [][]byte{[]byte("v")}, NotFounds: []bool{false}}
+	resp := &tikvrpc.Response{Resp: normal}
+	for _, versions := range [][]uint64{nil, {0}} {
+		normal.ValueCommitTs = versions
+		_, err := action.handlePessimisticLockResponseNormalMode(c, nil, batch, mutations, resp, nil)
+		require.ErrorContains(t, err, "missing row version")
+	}
+	// Zero is a valid version when the key was absent.
+	normal.NotFounds[0], normal.Values[0] = true, nil
+	_, err := action.handlePessimisticLockResponseNormalMode(c, nil, batch, mutations, resp, nil)
+	require.NoError(t, err)
+	require.Equal(t, before+2, rowVersionErrorCount(t, "missing_lock_version"))
+
+	// Force Lock returns a value on conflict even without ReturnValues.
+	action.ReturnValues = false
+	resp.Resp = &kvrpcpb.PessimisticLockResponse{Results: []*kvrpcpb.PessimisticLockKeyResult{{
+		Type: kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict, LockedWithConflictTs: 150,
+		Existence: true, Value: []byte("v"),
+	}}}
+	_, err = action.handlePessimisticLockResponseForceLockMode(c, nil, batch, mutations, resp, nil)
+	require.ErrorContains(t, err, "missing row version")
+	require.Equal(t, uint64(150), action.MaxLockedWithConflictTS)
+	require.Empty(t, action.Values["k"].Value)
+	require.Equal(t, before+3, rowVersionErrorCount(t, "missing_lock_version"))
+}
+
+func TestLockValueCommitTSOptIn(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		m := newSharedPrimaryMock(t)
+		key := []byte("k")
+		var tracked uint64
+		var reportedUnderLock bool
+		m.txn.SetMemoryFootprintChangeHook(func(mem uint64) {
+			tracked = mem
+			reportedUnderLock = !m.txn.mu.TryLock()
+			if !reportedUnderLock {
+				m.txn.mu.Unlock()
+			}
+		})
+		if enabled {
+			m.txn.SetRowVersions(new(RowVersions), nil)
+		}
+		m.onLock = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+			lock := req.PessimisticLock()
+			require.Equal(t, enabled, lock.ReturnValueCommitTs)
+			require.Equal(t, m.lockCalls.Load() == 2, lock.IsSharedLockUpgrade)
+			if enabled && lock.IsSharedLockUpgrade {
+				require.Equal(t, &kvrpcpb.ExpectedRowVersion{CommitTs: 90}, lock.Mutations[0].ExpectedRowVersion)
+			} else {
+				require.Nil(t, lock.Mutations[0].ExpectedRowVersion)
+			}
+			res := &kvrpcpb.PessimisticLockResponse{Values: [][]byte{[]byte("v")}, NotFounds: []bool{false}}
+			if enabled {
+				res.ValueCommitTs = []uint64{90}
+			}
+			return lockResp(res), nil
+		}
+		shared := sharedReadCtx(m.txn.StartTS() + 1)
+		upgrade := xLockCtx(m.txn.StartTS()+2, kv.LockNoWait)
+		upgrade.AllowSharedLockUpgrade = true
+		for _, lock := range []*kv.LockCtx{shared, upgrade} {
+			lock.InitReturnValues(1)
+			require.NoError(t, m.txn.LockKeys(context.Background(), lock, key))
+			ts := lock.Values["k"].ValueCommitTS
+			if enabled {
+				require.Equal(t, uint64(90), ts)
+				require.True(t, reportedUnderLock, "LockKeys must report memory before releasing txn.mu")
+				require.Equal(t, m.txn.Mem(), tracked)
+				require.NoError(t, m.txn.rowVersions.Observe(key, ts))
+				require.Equal(t, lock == shared, m.txn.rowVersions.expectedRowVersion(key, true).SkipIfLocked)
+			} else {
+				require.Zero(t, ts)
+				require.Equal(t, m.txn.GetMemBuffer().Mem(), m.txn.Mem())
+			}
+		}
+	}
+}
