@@ -1106,8 +1106,8 @@ github.com/envoyproxy/protoc-gen-validate v1.0.1/go.mod h1:0vj8bNkYbSTNS2PIyH87K
 github.com/envoyproxy/protoc-gen-validate v1.0.2/go.mod h1:GpiZQP3dDbg4JouG/NNS7QWXpgx6x8QiMKdmN72jogE=
 github.com/envoyproxy/protoc-gen-validate v1.3.3 h1:MVQghNeW+LZcmXe7SY1V36Z+WFMDjpqGAGacLe2T0ds=
 github.com/envoyproxy/protoc-gen-validate v1.3.3/go.mod h1:TsndJ/ngyIdQRhMcVVGDDHINPLWB7C82oDArY51KfB0=
-github.com/exit-code-1/kvproto v0.0.0-20261224171743-7c12e0e7ce17 h1:JQhyz+bRv0goeh52D9YzFHIULRR4qSNWM0fgKxDFN7c=
-github.com/exit-code-1/kvproto v0.0.0-20261224171743-7c12e0e7ce17/go.mod h1:qG7j7SYAf4RELZLKRljP02ivjFhr0gJL7ii1t13Js+k=
+github.com/exit-code-1/kvproto v0.0.0-20261225054805-e9c5b580287c h1:1J0sfBxPifVn3ucUd4S4DNuKCpzaoZ8T7B30QyUNhns=
+github.com/exit-code-1/kvproto v0.0.0-20261225054805-e9c5b580287c/go.mod h1:qG7j7SYAf4RELZLKRljP02ivjFhr0gJL7ii1t13Js+k=
 github.com/fatih/color v1.10.0/go.mod h1:ELkj/draVOlAH/xkhN6mQ50Qd0MPOk5AAr3maGEBuJM=
 github.com/fatih/color v1.18.0 h1:S8gINlzdQ840/4pfAwic/ZE0djQEH3wM94VfqLTZcOM=
 github.com/fatih/color v1.18.0/go.mod h1:4FelSpRwEGDpQ12mAdzqdOukCy4u8WUtOY6lkT/6HfU=
