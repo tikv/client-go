@@ -68,6 +68,24 @@ func (suite *testCodecV2Suite) TestEncodeRequest() {
 	re.Equal(append(keyspacePrefix, []byte("key")...), r.RawGet().Key)
 }
 
+func (suite *testCodecV2Suite) TestEncodePessimisticLockUpgrade() {
+	re := suite.Require()
+	req := &tikvrpc.Request{
+		Type: tikvrpc.CmdPessimisticLock,
+		Req: &kvrpcpb.PessimisticLockRequest{
+			IsSharedLockUpgrade: true,
+			PrimaryLock:         []byte("primary"),
+			Mutations:           []*kvrpcpb.Mutation{{Op: kvrpcpb.Op_PessimisticLock, Key: []byte("secondary")}},
+		},
+	}
+	encoded, err := suite.codec.EncodeRequest(req)
+	re.NoError(err)
+	lock := encoded.PessimisticLock()
+	re.True(lock.IsSharedLockUpgrade)
+	re.Equal(append(keyspacePrefix, []byte("primary")...), lock.PrimaryLock)
+	re.Equal([]*kvrpcpb.Mutation{{Op: kvrpcpb.Op_PessimisticLock, Key: append(keyspacePrefix, []byte("secondary")...)}}, lock.Mutations)
+}
+
 func (suite *testCodecV2Suite) TestEncodeV2KeyRanges() {
 	re := suite.Require()
 	keyRanges := []*kvrpcpb.KeyRange{
@@ -567,4 +585,105 @@ func (suite *testCodecV2Suite) TestDecodeResponseMalformedBucketKeys() {
 	re.Error(err)
 	re.True(IsDecodeError(err))
 	re.Nil(decoded)
+}
+
+func (suite *testCodecV2Suite) TestDecodeSharedLockErrors() {
+	cases := []struct {
+		name     string
+		err      *kvrpcpb.KeyError
+		validate func(*require.Assertions, *kvrpcpb.KeyError)
+	}{
+		{
+			name: "LockedSharedLockInfos",
+			err: &kvrpcpb.KeyError{
+				Locked: &kvrpcpb.LockInfo{
+					// CSE's SharedLocks::into_lock_info leaves the wrapper's
+					// primary and lock version empty: it represents multiple transactions.
+					Key:      append(keyspacePrefix, []byte("shared-key")...),
+					LockType: kvrpcpb.Op_SharedLock,
+					SharedLockInfos: []*kvrpcpb.LockInfo{
+						{
+							Key:         append(keyspacePrefix, []byte("shared-key")...),
+							PrimaryLock: append(keyspacePrefix, []byte("primary-1")...),
+							LockVersion: 101,
+							LockTtl:     3000,
+							Secondaries: [][]byte{
+								append(keyspacePrefix, []byte("inner-secondary")...),
+							},
+							LockType: kvrpcpb.Op_Lock,
+						},
+						{
+							Key:             append(keyspacePrefix, []byte("shared-key")...),
+							PrimaryLock:     append(keyspacePrefix, []byte("primary-2")...),
+							LockVersion:     202,
+							LockTtl:         5000,
+							LockType:        kvrpcpb.Op_PessimisticLock,
+							LockForUpdateTs: 203,
+						},
+					},
+				},
+			},
+			validate: func(re *require.Assertions, decoded *kvrpcpb.KeyError) {
+				re.Equal(&kvrpcpb.LockInfo{
+					Key:      []byte("shared-key"),
+					LockType: kvrpcpb.Op_SharedLock,
+					SharedLockInfos: []*kvrpcpb.LockInfo{
+						{
+							Key:         []byte("shared-key"),
+							PrimaryLock: []byte("primary-1"),
+							LockVersion: 101,
+							LockTtl:     3000,
+							Secondaries: [][]byte{[]byte("inner-secondary")},
+							LockType:    kvrpcpb.Op_Lock,
+						},
+						{
+							Key:             []byte("shared-key"),
+							PrimaryLock:     []byte("primary-2"),
+							LockVersion:     202,
+							LockTtl:         5000,
+							LockType:        kvrpcpb.Op_PessimisticLock,
+							LockForUpdateTs: 203,
+						},
+					},
+				}, decoded.Locked)
+			},
+		},
+		{
+			name: "SharedLockLost",
+			err: &kvrpcpb.KeyError{
+				SharedLockLost: &kvrpcpb.SharedLockLost{
+					Key:     append(keyspacePrefix, []byte("key1")...),
+					StartTs: 11,
+				},
+			},
+			validate: func(re *require.Assertions, decoded *kvrpcpb.KeyError) {
+				re.Equal([]byte("key1"), decoded.SharedLockLost.Key)
+				re.Equal(uint64(11), decoded.SharedLockLost.StartTs)
+			},
+		},
+		{
+			name: "LockUpgradeConflict",
+			err: &kvrpcpb.KeyError{
+				LockUpgradeConflict: &kvrpcpb.LockUpgradeConflict{
+					Key:          append(keyspacePrefix, []byte("key1")...),
+					StartTs:      11,
+					OwnerStartTs: 22,
+					Reason:       kvrpcpb.LockUpgradeConflict_DuplicateInFlight,
+				},
+			},
+			validate: func(re *require.Assertions, decoded *kvrpcpb.KeyError) {
+				re.Equal([]byte("key1"), decoded.LockUpgradeConflict.Key)
+				re.Equal(uint64(11), decoded.LockUpgradeConflict.StartTs)
+				re.Equal(uint64(22), decoded.LockUpgradeConflict.OwnerStartTs)
+				re.Equal(kvrpcpb.LockUpgradeConflict_DuplicateInFlight, decoded.LockUpgradeConflict.Reason)
+			},
+		},
+	}
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			decoded, err := suite.codec.decodeKeyError(tc.err)
+			suite.Require().NoError(err)
+			tc.validate(suite.Require(), decoded)
+		})
+	}
 }

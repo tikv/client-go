@@ -59,17 +59,23 @@ func defaultLockWaitTime() *lockWaitTimeInMs {
 
 // LockCtx contains information for LockKeys method.
 type LockCtx struct {
-	Killed                  *uint32
-	ForUpdateTS             uint64
-	lockWaitTime            *lockWaitTimeInMs
-	WaitStartTime           time.Time
-	PessimisticLockWaited   *int32
-	LockKeysDuration        *int64
-	LockKeysCount           *int32
-	ReturnValues            bool
-	CheckExistence          bool
-	LockOnlyIfExists        bool
-	InShareMode             bool
+	Killed                *uint32
+	ForUpdateTS           uint64
+	lockWaitTime          *lockWaitTimeInMs
+	WaitStartTime         time.Time
+	PessimisticLockWaited *int32
+	LockKeysDuration      *int64
+	LockKeysCount         *int32
+	ReturnValues          bool
+	CheckExistence        bool
+	LockOnlyIfExists      bool
+	InShareMode           bool
+	// AllowSharedLockUpgrade allows LockKeys to upgrade pessimistic shared
+	// locks already held by the transaction to exclusive locks.
+	AllowSharedLockUpgrade bool
+	// AllowSharedLockPrimary enables the shared-primary protocol for a pessimistic
+	// shared locking read. The transaction keeps these semantics after taking S.
+	AllowSharedLockPrimary  bool
 	Values                  map[string]ReturnedValue
 	MaxLockedWithConflictTS uint64
 	ValuesLock              sync.Mutex
