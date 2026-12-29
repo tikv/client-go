@@ -1606,8 +1606,8 @@ func TestOnSendFailRPCErrorCounter(t *testing.T) {
 		{"context-canceled", []error{errors.WithStack(context.Canceled)}},
 		{"context deadline exceeded", []error{errors.WithMessage(context.DeadlineExceeded, "wait sendLoop")}},
 		{"unknown", []error{
-			errors.New("batchConn closed"),
-			errors.New("no available connections"),
+			errors.New("xxxx"),
+			errors.New("yyyy"),
 			status.Error(codes.Unknown, "unknown failure"),
 			&client.ErrConn{Err: testGRPCStatusError{}},
 			&client.ErrConn{Err: testGRPCStatusError{st: &status.Status{}}},
