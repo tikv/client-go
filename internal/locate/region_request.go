@@ -50,6 +50,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/opentracing/opentracing-go"
+	pingcaperrors "github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/kvproto/pkg/errorpb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
@@ -213,6 +214,27 @@ func getErrMsg(err error) string {
 		return causeErr.Error()
 	}
 	return err.Error()
+}
+
+// rpcErrorToLabel uses stable error codes because messages can contain per-request details.
+func rpcErrorToLabel(err error) string {
+	var e *pingcaperrors.Error
+	if errors.As(err, &e) {
+		if e == nil {
+			return "unknown"
+		}
+		return string(e.RFCCode())
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "context deadline exceeded"
+	}
+	code := status.Code(errors.Cause(err))
+	// status.Code returns codes.Unknown for both non-gRPC errors and gRPC
+	// Unknown errors, so both share the "unknown" label.
+	if code != codes.OK && code != codes.Unknown {
+		return "grpc-" + code.String()
+	}
+	return "unknown"
 }
 
 // String implements fmt.Stringer interface.
@@ -1868,24 +1890,33 @@ func (s *RegionRequestSender) onSendFail(bo *retry.Backoffer, ctx *RPCContext, r
 			}
 		}
 	}
-	if errStr := getErrMsg(err); len(errStr) > 0 {
-		metrics.TiKVRPCErrorCounter.WithLabelValues(getErrMsg(err), storeLabel).Inc()
-	} else {
-		metrics.TiKVRPCErrorCounter.WithLabelValues("unknown", storeLabel).Inc()
-	}
 
-	// don't need to retry for ResourceGroup error
+	// Don't retry resource group errors.
 	if errors.Is(err, errs.ErrClientResourceGroupThrottled) {
+		metrics.TiKVRPCErrorCounter.WithLabelValues(string(errs.ErrClientResourceGroupThrottled.RFCCode()), storeLabel).Inc()
 		return err
 	}
 	if errors.Is(err, errs.ErrClientResourceGroupConfigUnavailable) {
+		metrics.TiKVRPCErrorCounter.WithLabelValues(string(errs.ErrClientResourceGroupConfigUnavailable.RFCCode()), storeLabel).Inc()
 		return err
 	}
 	var errGetResourceGroup *errs.ErrClientGetResourceGroup
 	if errors.As(err, &errGetResourceGroup) {
+		metrics.TiKVRPCErrorCounter.WithLabelValues("PD:client:ErrClientGetResourceGroup", storeLabel).Inc()
 		return err
 	}
 
+<<<<<<< HEAD
+=======
+	// TLS certificate errors are permanent configuration issues; retrying will not help.
+	if isTLSAuthError(err) {
+		metrics.TiKVRPCErrorCounter.WithLabelValues("tls-auth-error", storeLabel).Inc()
+		return errors.WithStack(err)
+	}
+
+	metrics.TiKVRPCErrorCounter.WithLabelValues(rpcErrorToLabel(err), storeLabel).Inc()
+
+>>>>>>> 4d99c58a (locate: bound RPC error metric cardinality (#2226))
 	if ctx.Store != nil && ctx.Store.StoreType() == tikvrpc.TiFlashCompute {
 		s.regionCache.InvalidateTiFlashComputeStoresIfGRPCError(err)
 	} else if ctx.Meta != nil {
