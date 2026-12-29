@@ -1561,6 +1561,20 @@ func TestOnSendFailRPCErrorCounter(t *testing.T) {
 		require.ErrorIs(t, sender.onSendFail(bo, ctx, &tikvrpc.Request{}, err), err)
 		checkCounter(t, "grpc-canceled", 1)
 	})
+	t.Run("resource group errors without a store", func(t *testing.T) {
+		for _, err := range []*pingcaperrors.Error{
+			pderr.ErrClientResourceGroupThrottled,
+			pderr.ErrClientResourceGroupConfigUnavailable,
+		} {
+			c := counter.WithLabelValues(string(err.RFCCode()), "nil")
+			var before, after dto.Metric
+			require.NoError(t, c.Write(&before))
+			bo := retry.NewNoopBackoff(context.Background())
+			require.Same(t, err, sender.onSendFail(bo, &RPCContext{}, &tikvrpc.Request{}, err))
+			require.NoError(t, c.Write(&after))
+			require.Equal(t, before.GetCounter().GetValue()+1, after.GetCounter().GetValue())
+		}
+	})
 	t.Run("read-timeout-100ms", func(t *testing.T) {
 		s := &RegionRequestSender{replicaSelector: &replicaSelector{}}
 		req := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{})
@@ -1595,18 +1609,21 @@ func TestOnSendFailRPCErrorCounter(t *testing.T) {
 			errors.New("batchConn closed"),
 			errors.New("no available connections"),
 			status.Error(codes.Unknown, "unknown failure"),
-			&client.ErrConn{Err: zeroGRPCStatusError{}},
+			&client.ErrConn{Err: testGRPCStatusError{}},
+			&client.ErrConn{Err: testGRPCStatusError{st: &status.Status{}}},
 			fmt.Errorf("send: %w", (*pingcaperrors.Error)(nil)),
 		}},
 		{"PD:client:ErrClientListResourceGroup", []error{
 			pderr.ErrClientListResourceGroup.FastGenByArgs("PD unavailable"),
 		}},
 		{"PD:client:ErrClientResourceGroupThrottled", []error{
-			pderr.ErrClientResourceGroupThrottled.FastGenByArgs(31*time.Second, 1000.0, -20.0),
-			pderr.ErrClientResourceGroupThrottled.FastGenByArgs(31*time.Second+time.Nanosecond, 500.0, -42.5),
+			pderr.ErrClientResourceGroupThrottled.FastGenByArgs(31*time.Second, 1000.0, -31000.0),
+			errors.WithStack(pderr.ErrClientResourceGroupThrottled.FastGenByArgs(31*time.Second+time.Nanosecond, 1000.0, -31000.000001)),
 			&pderr.ErrClientGetResourceGroup{ResourceGroupName: "e", Err: pderr.ErrClientResourceGroupThrottled},
 		}},
 		{"PD:client:ErrClientResourceGroupConfigUnavailable", []error{
+			// Prometheus rejects invalid UTF-8 in labels. Only the RFC code should reach it.
+			pderr.ErrClientResourceGroupConfigUnavailable.FastGenByArgs("invalid config \xff"),
 			errors.WithStack(pderr.ErrClientResourceGroupConfigUnavailable.FastGenByArgs("not configured")),
 			&pderr.ErrClientGetResourceGroup{ResourceGroupName: "d", Err: pderr.ErrClientResourceGroupConfigUnavailable},
 		}},
@@ -1632,10 +1649,12 @@ func TestOnSendFailRPCErrorCounter(t *testing.T) {
 	}
 }
 
-type zeroGRPCStatusError struct{}
+type testGRPCStatusError struct {
+	st *status.Status
+}
 
-func (zeroGRPCStatusError) Error() string              { return "uninitialized status" }
-func (zeroGRPCStatusError) GRPCStatus() *status.Status { return &status.Status{} }
+func (testGRPCStatusError) Error() string                { return "uninitialized status" }
+func (e testGRPCStatusError) GRPCStatus() *status.Status { return e.st }
 
 func TestRPCErrorToLabel(t *testing.T) {
 	for _, tc := range []struct {
@@ -1657,6 +1676,9 @@ func TestRPCErrorToLabel(t *testing.T) {
 		{"unknown", []error{
 			nil,
 			(*pingcaperrors.Error)(nil),
+			noCauseError{error: errors.New("no cause")},
+			testGRPCStatusError{},
+			testGRPCStatusError{st: &status.Status{}},
 			errors.New("no available connections"),
 			status.Error(codes.Unknown, "unknown failure"),
 			status.Error(codes.Code(1234), "non-standard code"),
