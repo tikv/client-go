@@ -1207,6 +1207,7 @@ func (c *twoPhaseCommitter) useTxnFile(ctx context.Context) (bool, error) {
 	}
 	if c.txn.isPessimistic ||
 		c.txn.isPipelined ||
+		c.txn.rowVersions != nil || // Txn-file chunks cannot carry expected row versions.
 		c.hasSharedLocks ||
 		len(conf.TiKVClient.TxnChunkWriterAddr) == 0 ||
 		uint64(c.txn.GetMemBuffer().Size()) < minMutationSize ||

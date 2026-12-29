@@ -54,8 +54,9 @@ type PipelinedMemDB struct {
 	//   None -> not found
 	//   Some([...]) -> put
 	//   Some([]) -> delete
-	batchGetCache map[string]util.Option[[]byte]
-	memChangeHook func(uint64)
+	batchGetCache   map[string]util.Option[[]byte]
+	memChangeHook   func(uint64)
+	flushBufferHook func(*MemDB)
 
 	// metrics
 	flushWaitDuration time.Duration
@@ -283,6 +284,20 @@ func (p *PipelinedMemDB) DeleteWithFlags(key []byte, ops ...kv.FlagsOp) error {
 	return err
 }
 
+// SetFlushBufferHook registers a foreground callback for switching the immutable
+// buffer. The previous flush, including retries, has finished before it runs.
+// A nil buffer tells the callback to release the previous batch without starting a new one.
+func (p *PipelinedMemDB) SetFlushBufferHook(hook func(*MemDB)) {
+	p.flushBufferHook = hook
+}
+
+func (p *PipelinedMemDB) setFlushingMemDB(db *MemDB) {
+	p.flushingMemDB = db
+	if p.flushBufferHook != nil {
+		p.flushBufferHook(db)
+	}
+}
+
 // Flush is called during execution of a transaction, it does flush when there are enough keys and the ongoing flushingMemDB is done.
 // The first returned value indicates whether the flush is triggered.
 // The second returned value is the error if there is a failure, txn should abort when there is an error.
@@ -308,12 +323,13 @@ func (p *PipelinedMemDB) Flush(force bool) (bool, error) {
 		p.flushWaitDuration += time.Since(waitStartTime)
 		if err != nil {
 			err = p.handleAlreadyExistErr(err)
-			p.flushingMemDB = nil
+			p.setFlushingMemDB(nil)
+			p.onMemChange()
 			return false, err
 		}
 	}
 	p.onFlushing.Store(true)
-	p.flushingMemDB = p.memDB
+	p.setFlushingMemDB(p.memDB)
 	p.len += p.flushingMemDB.Len()
 	p.size += p.flushingMemDB.Size()
 	p.missCount += p.memDB.GetCacheMissCount()
@@ -381,7 +397,8 @@ func (p *PipelinedMemDB) FlushWait() error {
 			err = p.handleAlreadyExistErr(err)
 		}
 		// cleanup the flushingMemDB so the next call of FlushWait will not wait for the error channel.
-		p.flushingMemDB = nil
+		p.setFlushingMemDB(nil)
+		p.onMemChange()
 		p.flushWaitDuration += time.Since(now)
 		return err
 	}

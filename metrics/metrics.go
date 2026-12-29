@@ -147,6 +147,7 @@ var (
 	TiKVStaleBucketFromPDCounter                   prometheus.Counter
 	TiKVPipelinedFlushThrottleSecondsHistogram     prometheus.Histogram
 	TiKVTxnWriteConflictCounter                    prometheus.Counter
+	TiKVTxnRowVersionErrorCounter                  *prometheus.CounterVec
 	TiKVAsyncSendReqCounter                        *prometheus.CounterVec
 	TiKVAsyncBatchGetCounter                       *prometheus.CounterVec
 	TiKVReadRequestBytes                           *prometheus.SummaryVec
@@ -1066,6 +1067,15 @@ func initMetrics(namespace, subsystem string, constLabels prometheus.Labels) {
 			ConstLabels: constLabels,
 		})
 
+	TiKVTxnRowVersionErrorCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace:   namespace,
+			Subsystem:   subsystem,
+			Name:        "txn_row_version_error_total",
+			Help:        "Number of row version errors detected by the client.",
+			ConstLabels: constLabels,
+		}, []string{"reason"})
+
 	TiKVAsyncSendReqCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace:   namespace,
@@ -1270,6 +1280,7 @@ func RegisterMetrics() {
 	prometheus.MustRegister(TiKVBucketClampedCounter)
 	prometheus.MustRegister(TiKVPipelinedFlushThrottleSecondsHistogram)
 	prometheus.MustRegister(TiKVTxnWriteConflictCounter)
+	prometheus.MustRegister(TiKVTxnRowVersionErrorCounter)
 	prometheus.MustRegister(TiKVAsyncSendReqCounter)
 	prometheus.MustRegister(TiKVAsyncBatchGetCounter)
 	prometheus.MustRegister(TiKVReadRequestBytes)

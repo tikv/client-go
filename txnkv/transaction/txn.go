@@ -169,6 +169,9 @@ type KVTxn struct {
 	// including when all shared locks are subsequently upgraded to exclusive.
 	usesSharedLockPrimary bool
 
+	rowVersions *RowVersions
+	memHook     func(uint64)
+
 	valid bool
 
 	// schemaVer is the infoSchema fetched at startTS.
@@ -704,6 +707,9 @@ func (txn *KVTxn) InitPipelinedMemDB() error {
 				return err
 			}
 			flags := it.Flags()
+			if r := txn.rowVersions; r != nil && r.flushing.unused > 0 && (it.HasValue() || flags.HasLocked()) {
+				r.countFlushInput(it.Key())
+			}
 			var value []byte
 			var op kvrpcpb.Op
 
@@ -775,6 +781,7 @@ func (txn *KVTxn) InitPipelinedMemDB() error {
 	txn.committer.resourceGroupTagger = txn.resourceGroupTagger
 	txn.committer.resourceGroupName = txn.resourceGroupName
 	txn.us = unionstore.NewUnionStore(pipelinedMemDB, txn.snapshot)
+	txn.bindMemBufferHooks()
 	return nil
 }
 
@@ -1800,6 +1807,11 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 	startTime := time.Now()
 	txn.mu.Lock()
 	defer txn.mu.Unlock()
+	// Report the lock history after the Region workers finish, while txn.mu
+	// still prevents another LockKeys call from growing the buffer.
+	if txn.rowVersions != nil {
+		defer txn.notifyMemoryChange()
+	}
 	if fn != nil {
 		defer fn()
 	}
@@ -2667,14 +2679,28 @@ func (txn *KVTxn) GetClusterID() uint64 {
 	return txn.store.GetClusterID()
 }
 
-// SetMemoryFootprintChangeHook sets the hook function that is triggered when memdb grows
+// SetMemoryFootprintChangeHook registers a callback that receives the combined
+// size in bytes when the MemDB grows or the row version footprint changes.
+// The hook can run under txn.mu and must not call LockKeys on this transaction.
 func (txn *KVTxn) SetMemoryFootprintChangeHook(hook func(uint64)) {
-	txn.us.GetMemBuffer().SetMemoryFootprintChangeHook(hook)
+	txn.memHook = hook
+	buf := txn.us.GetMemBuffer()
+	if r := txn.rowVersions; r != nil && hook != nil {
+		buf.SetMemoryFootprintChangeHook(func(mem uint64) { hook(mem + r.mem()) })
+	} else {
+		buf.SetMemoryFootprintChangeHook(hook)
+	}
+}
+
+func (txn *KVTxn) notifyMemoryChange() {
+	if txn.memHook != nil {
+		txn.memHook(txn.Mem())
+	}
 }
 
 // Mem returns the current memory footprint
 func (txn *KVTxn) Mem() uint64 {
-	return txn.us.GetMemBuffer().Mem()
+	return txn.us.GetMemBuffer().Mem() + txn.rowVersions.mem()
 }
 
 // SetRequestSourceInternal sets the scope of the request source.

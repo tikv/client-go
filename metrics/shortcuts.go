@@ -163,6 +163,9 @@ var (
 	BatchRecvHistogramOK    prometheus.Observer
 	BatchRecvHistogramError prometheus.Observer
 
+	RowVersionLocalMismatch      prometheus.Counter
+	RowVersionMissingLockVersion prometheus.Counter
+
 	PrewriteAssertionUsageCounterNone     prometheus.Counter
 	PrewriteAssertionUsageCounterExist    prometheus.Counter
 	PrewriteAssertionUsageCounterNotExist prometheus.Counter
@@ -337,6 +340,9 @@ func initShortcuts() {
 	OnePCTxnCounterOk = TiKVOnePCTxnCounter.WithLabelValues("ok")
 	OnePCTxnCounterError = TiKVOnePCTxnCounter.WithLabelValues("err")
 	OnePCTxnCounterFallback = TiKVOnePCTxnCounter.WithLabelValues("fallback")
+
+	RowVersionLocalMismatch = TiKVTxnRowVersionErrorCounter.WithLabelValues("local_mismatch")
+	RowVersionMissingLockVersion = TiKVTxnRowVersionErrorCounter.WithLabelValues("missing_lock_version")
 
 	PrewriteAssertionUsageCounterNone = TiKVPrewriteAssertionUsageCounter.WithLabelValues("none")
 	PrewriteAssertionUsageCounterExist = TiKVPrewriteAssertionUsageCounter.WithLabelValues("exist")

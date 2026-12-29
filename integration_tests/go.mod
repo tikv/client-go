@@ -7,7 +7,7 @@ require (
 	github.com/ninedraft/israce v0.0.3
 	github.com/pingcap/errors v0.11.5-0.20260508054701-306e305bcf41
 	github.com/pingcap/failpoint v0.0.0-20240528011301-b51a646c7c86
-	github.com/pingcap/kvproto v0.0.0-20261210054847-a97a75c2105a
+	github.com/pingcap/kvproto v0.0.0-20261225054805-e9c5b580287c
 	github.com/pingcap/tidb v1.1.0-beta.0.20261022132800-69d1aac23d4c
 	github.com/pkg/errors v0.9.1
 	github.com/prometheus/client_golang v1.23.0
@@ -194,5 +194,6 @@ require (
 
 replace (
 	github.com/go-ldap/ldap/v3 => github.com/YangKeao/ldap/v3 v3.4.5-0.20230421065457-369a3bab1117
+	github.com/pingcap/kvproto v0.0.0-20261225054805-e9c5b580287c => github.com/exit-code-1/kvproto v0.0.0-20261225054805-e9c5b580287c
 	github.com/tikv/client-go/v2 => ../
 )
