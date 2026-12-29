@@ -228,14 +228,18 @@ func getErrMsg(err error) string {
 // rpcErrorToLabel uses stable error codes because messages can contain per-request details.
 func rpcErrorToLabel(err error) string {
 	var e *pingcaperrors.Error
-	if errors.As(err, &e) && e != nil {
+	if errors.As(err, &e) {
+		if e == nil {
+			return "unknown"
+		}
 		return string(e.RFCCode())
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "context deadline exceeded"
 	}
-	if st, ok := status.FromError(err); ok && st.Code() != codes.OK && st.Code() <= codes.Unauthenticated {
-		return "grpc-" + st.Code().String()
+	code := status.Code(errors.Cause(err))
+	if code != codes.OK && code != codes.Unknown && code <= codes.Unauthenticated {
+		return "grpc-" + code.String()
 	}
 	return "unknown"
 }

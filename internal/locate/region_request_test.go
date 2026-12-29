@@ -1594,6 +1594,8 @@ func TestOnSendFailRPCErrorCounter(t *testing.T) {
 		{"unknown", []error{
 			errors.New("batchConn closed"),
 			errors.New("no available connections"),
+			status.Error(codes.Unknown, "unknown failure"),
+			&client.ErrConn{Err: zeroGRPCStatusError{}},
 			fmt.Errorf("send: %w", (*pingcaperrors.Error)(nil)),
 		}},
 		{"PD:client:ErrClientListResourceGroup", []error{
@@ -1630,6 +1632,11 @@ func TestOnSendFailRPCErrorCounter(t *testing.T) {
 	}
 }
 
+type zeroGRPCStatusError struct{}
+
+func (zeroGRPCStatusError) Error() string              { return "uninitialized status" }
+func (zeroGRPCStatusError) GRPCStatus() *status.Status { return &status.Status{} }
+
 func TestRPCErrorToLabel(t *testing.T) {
 	for _, tc := range []struct {
 		label string
@@ -1649,7 +1656,9 @@ func TestRPCErrorToLabel(t *testing.T) {
 		{"grpc-Unauthenticated", []error{status.Error(codes.Unauthenticated, "invalid credentials")}},
 		{"unknown", []error{
 			nil,
+			(*pingcaperrors.Error)(nil),
 			errors.New("no available connections"),
+			status.Error(codes.Unknown, "unknown failure"),
 			status.Error(codes.Code(1234), "non-standard code"),
 		}},
 	} {
