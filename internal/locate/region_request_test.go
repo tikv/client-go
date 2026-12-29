@@ -48,6 +48,7 @@ import (
 	"time"
 	"unsafe"
 
+	pingcaperrors "github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/kvproto/pkg/disaggregated"
@@ -1590,7 +1591,11 @@ func TestOnSendFailRPCErrorCounter(t *testing.T) {
 	}{
 		{"context-canceled", []error{errors.WithStack(context.Canceled)}},
 		{"context deadline exceeded", []error{errors.WithMessage(context.DeadlineExceeded, "wait sendLoop")}},
-		{"unknown", []error{errors.New("batchConn closed"), errors.New("no available connections")}},
+		{"unknown", []error{
+			errors.New("batchConn closed"),
+			errors.New("no available connections"),
+			fmt.Errorf("send: %w", (*pingcaperrors.Error)(nil)),
+		}},
 		{"PD:client:ErrClientListResourceGroup", []error{
 			pderr.ErrClientListResourceGroup.FastGenByArgs("PD unavailable"),
 		}},
