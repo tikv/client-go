@@ -1673,6 +1673,7 @@ func TestRPCErrorToLabel(t *testing.T) {
 		}},
 		{"grpc-DeadlineExceeded", []error{status.Error(codes.DeadlineExceeded, "timeout")}},
 		{"grpc-Unauthenticated", []error{status.Error(codes.Unauthenticated, "invalid credentials")}},
+		{"grpc-Code(1234)", []error{status.Error(codes.Code(1234), "non-standard code")}},
 		{"unknown", []error{
 			nil,
 			(*pingcaperrors.Error)(nil),
@@ -1681,7 +1682,6 @@ func TestRPCErrorToLabel(t *testing.T) {
 			testGRPCStatusError{st: &status.Status{}},
 			errors.New("no available connections"),
 			status.Error(codes.Unknown, "unknown failure"),
-			status.Error(codes.Code(1234), "non-standard code"),
 		}},
 	} {
 		t.Run(tc.label, func(t *testing.T) {

@@ -238,7 +238,9 @@ func rpcErrorToLabel(err error) string {
 		return "context deadline exceeded"
 	}
 	code := status.Code(errors.Cause(err))
-	if code != codes.OK && code != codes.Unknown && code <= codes.Unauthenticated {
+	// status.Code returns codes.Unknown for both non-gRPC errors and gRPC
+	// Unknown errors, so both share the "unknown" label.
+	if code != codes.OK && code != codes.Unknown {
 		return "grpc-" + code.String()
 	}
 	return "unknown"
