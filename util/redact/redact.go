@@ -77,6 +77,16 @@ func RedactKeyErrIfNecessary(err *kvrpcpb.KeyError) {
 	}
 	redactMarker := []byte{'?'}
 	redactLockInfo(err.Locked, redactMarker)
+	if e := err.SharedLockLost; e != nil {
+		if len(e.Key) > 0 {
+			e.Key = redactMarker
+		}
+	}
+	if e := err.LockUpgradeConflict; e != nil {
+		if len(e.Key) > 0 {
+			e.Key = redactMarker
+		}
+	}
 	if e := err.Conflict; e != nil {
 		if len(e.Key) > 0 {
 			e.Key = redactMarker
@@ -120,11 +130,6 @@ func RedactKeyErrIfNecessary(err *kvrpcpb.KeyError) {
 	}
 	if mismatchErr := err.PrimaryMismatch; mismatchErr != nil {
 		redactLockInfo(mismatchErr.LockInfo, redactMarker)
-	}
-	if e := err.TxnLockNotFound; e != nil {
-		if len(e.Key) > 0 {
-			e.Key = redactMarker
-		}
 	}
 }
 

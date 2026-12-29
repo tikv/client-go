@@ -300,16 +300,6 @@ func (action actionPessimisticLock) handleSingleBatch(
 func (action actionPessimisticLock) handleRegionError(
 	c *twoPhaseCommitter, bo *retry.Backoffer, batch *batchMutations, regionErr *errorpb.Error, dispatched bool,
 ) (finished bool, err error) {
-<<<<<<< HEAD
-	// For other region error and the fake region error, backoff because
-	// there's something wrong.
-	// For the real EpochNotMatch error, don't backoff.
-	if regionErr.GetEpochNotMatch() == nil || locate.IsFakeRegionError(regionErr) {
-		err = bo.Backoff(retry.BoRegionMiss, errors.New(regionErr.String()))
-		if err != nil {
-			return true, err
-		}
-=======
 	if busy := regionErr.GetServerIsBusy(); busy != nil && busy.GetReason() == locate.SharedLockWaitQueueFullReason {
 		if done, err := action.checkLockWaitBudget(); done {
 			return true, err
@@ -327,9 +317,14 @@ func (action actionPessimisticLock) handleRegionError(
 	if dispatched {
 		action.tracker.markAmbiguous()
 	}
-	if err := retry.MayBackoffForRegionError(regionErr, bo); err != nil {
-		return true, err
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
+	// For other region error and the fake region error, backoff because
+	// there's something wrong.
+	// For the real EpochNotMatch error, don't backoff.
+	if regionErr.GetEpochNotMatch() == nil || locate.IsFakeRegionError(regionErr) {
+		err = bo.Backoff(retry.BoRegionMiss, errors.New(regionErr.String()))
+		if err != nil {
+			return true, err
+		}
 	}
 	same, err := batch.relocate(bo, c.store.GetRegionCache())
 	if err != nil {
@@ -501,30 +496,8 @@ func (action actionPessimisticLock) resolveLocksAndCheckBudget(
 
 	// If msBeforeTxnExpired is not zero, it means there are still locks blocking us acquiring
 	// the pessimistic lock. We should return acquire fail with nowait set or timeout error if necessary.
-<<<<<<< HEAD
-	if resolveLockRes.TTL > 0 {
-		// Check max_execution_time deadline first
-		if err := checkMaxExecutionTimeExceeded(action.LockCtx, time.Now()); err != nil {
-			return true, err
-		}
-
-		if action.LockWaitTime() == kv.LockNoWait {
-			return true, errors.WithStack(tikverr.ErrLockAcquireFailAndNoWaitSet)
-		} else if action.LockWaitTime() == kv.LockAlwaysWait {
-			// do nothing but keep wait
-		} else {
-			// the lockWaitTime is set, we should return wait timeout if we are still blocked by a lock
-			if time.Since(action.WaitStartTime).Milliseconds() >= action.LockWaitTime() {
-				return true, errors.WithStack(tikverr.ErrLockWaitTimeout)
-			}
-		}
-		if action.PessimisticLockWaited != nil {
-			atomic.StoreInt32(action.PessimisticLockWaited, 1)
-		}
-=======
 	if skippedLive || resolveLockRes.TTL > 0 {
 		return action.checkLockWaitBudget()
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 	}
 	return false, nil
 }
@@ -540,6 +513,9 @@ func (action actionPessimisticLock) checkLockWaitBudget() (bool, error) {
 	}
 	if budget != kv.LockAlwaysWait && (budget == 0 || now.Sub(action.WaitStartTime).Milliseconds() >= budget) {
 		return true, errors.WithStack(tikverr.ErrLockWaitTimeout)
+	}
+	if action.PessimisticLockWaited != nil {
+		atomic.StoreInt32(action.PessimisticLockWaited, 1)
 	}
 	return false, nil
 }
@@ -640,64 +616,7 @@ func (action actionPessimisticLock) handlePessimisticLockResponseForceLockMode(
 	}
 
 	if isMutationFailed {
-<<<<<<< HEAD
-		if len(locks) > 0 {
-			if err := checkMaxExecutionTimeExceeded(action.LockCtx, time.Now()); err != nil {
-				return true, err
-			}
-
-			// Because we already waited on tikv, no need to Backoff here.
-			// tikv default will wait 3s(also the maximum wait value) when lock error occurs
-			if diagCtx.resolvingRecordToken == nil {
-				token := c.store.GetLockResolver().RecordResolvingLocks(locks, c.startTS)
-				diagCtx.resolvingRecordToken = &token
-			} else {
-				c.store.GetLockResolver().UpdateResolvingLocks(locks, c.startTS, *diagCtx.resolvingRecordToken)
-			}
-			resolveLockOpts := txnlock.ResolveLocksOptions{
-				CallerStartTS:            0,
-				Locks:                    locks,
-				PessimisticRegionResolve: true,
-			}
-			if action.Stats != nil {
-				resolveLockOpts.Detail = &action.Stats.ResolveLock
-			}
-			resolveLockRes, err := c.store.GetLockResolver().ResolveLocksWithOpts(bo, resolveLockOpts)
-			if err != nil {
-				return true, err
-			}
-
-			// If msBeforeTxnExpired is not zero, it means there are still locks blocking us acquiring
-			// the pessimistic lock. We should return acquire fail with nowait set or timeout error if necessary.
-			if resolveLockRes.TTL > 0 {
-				// Check max_execution_time deadline first
-				if err := checkMaxExecutionTimeExceeded(action.LockCtx, time.Now()); err != nil {
-					return true, err
-				}
-
-				if action.LockWaitTime() == kv.LockNoWait {
-					return true, errors.WithStack(tikverr.ErrLockAcquireFailAndNoWaitSet)
-				} else if action.LockWaitTime() == kv.LockAlwaysWait {
-					// do nothing but keep wait
-				} else {
-					// the lockWaitTime is set, we should return wait timeout if we are still blocked by a lock
-					if time.Since(action.WaitStartTime).Milliseconds() >= action.LockWaitTime() {
-						return true, errors.WithStack(tikverr.ErrLockWaitTimeout)
-					}
-				}
-				if action.PessimisticLockWaited != nil {
-					atomic.StoreInt32(action.PessimisticLockWaited, 1)
-				}
-			}
-			return false, nil
-		}
-
-		// This can be the situation where KeyIsLocked errors are generated by timeout,
-		// and we decide not to resolve them. Instead, just retry
-		return false, nil
-=======
 		return action.resolveLocksAndCheckBudget(c, bo, locks, skippedLive)
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 	}
 
 	if len(locks) != 0 {
@@ -751,8 +670,6 @@ func (actionPessimisticRollback) handleSingleBatch(
 		}
 		return c.pessimisticRollbackMutations(bo, batch.mutations)
 	}
-<<<<<<< HEAD
-=======
 	if resp.Resp == nil {
 		return errors.WithStack(tikverr.ErrBodyMissing)
 	}
@@ -765,7 +682,6 @@ func (actionPessimisticRollback) handleSingleBatch(
 		zap.Uint64("regionID", batch.region.GetID()),
 		zap.Int("keyCount", batch.mutations.Len()),
 	)
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 	return nil
 }
 

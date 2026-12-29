@@ -488,7 +488,7 @@ func TestSharedLockBufferedWrites(t *testing.T) {
 
 	t.Run("filtered tombstone skips prewrite", func(t *testing.T) {
 		m := newSharedPrimaryMock(t)
-		m.txn.SetKVFilter(discardCommitMutations{})
+		m.txn.SetKVFilter(sharedReadKeyFilter(key))
 		require.NoError(t, m.txn.GetMemBuffer().DeleteWithFlags(key, kv.SetNewlyInserted))
 		require.ErrorContains(t, m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+1), key), "filtered")
 		require.Empty(t, m.recordedCalls())
@@ -506,7 +506,7 @@ func TestSharedLockBufferedWrites(t *testing.T) {
 		require.NoError(t, buf.SetWithFlags(deleted, value, kv.SetNewlyInserted))
 		require.NoError(t, m.txn.Delete(deleted))
 		require.NoError(t, m.txn.Set(filtered, value))
-		m.txn.SetKVFilter(filterTxnFileKey(filtered))
+		m.txn.SetKVFilter(sharedReadKeyFilter(filtered))
 		require.NoError(t, m.txn.LockKeys(ctx, sharedReadCtx(m.txn.StartTS()+2), key, flags, deleted, filtered))
 		locked, err := buf.GetFlags(key)
 		require.NoError(t, err)
@@ -1883,4 +1883,35 @@ func TestPipelinedFlushSharedLockHolders(t *testing.T) {
 	require.Equal(t, newerTS, conflict.ConflictTs)
 	require.Equal(t, kvrpcpb.WriteConflict_Optimistic, conflict.Reason)
 	require.Empty(t, checked)
+}
+
+type sharedReadKeyFilter []byte
+
+func (k sharedReadKeyFilter) IsUnnecessaryKeyValue(key, _ []byte, _ kv.KeyFlags) (bool, error) {
+	return bytes.Equal(key, k), nil
+}
+
+// A release-8.5 FK check can take one X lock and then lock the parent in shared mode.
+func TestLegacyFKSharedLockExitsFairLocking(t *testing.T) {
+	ctx := context.Background()
+	m := newSharedPrimaryMock(t)
+	m.onLock = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+		if req.PessimisticLock().WakeUpMode == kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeForceLock {
+			return normalLockResp(), nil
+		}
+		require.Equal(t, kvrpcpb.Op_SharedPessimisticLock, req.PessimisticLock().Mutations[0].Op)
+		return lockResp(&kvrpcpb.PessimisticLockResponse{}), nil
+	}
+	m.txn.StartAggressiveLocking()
+	ts := m.txn.StartTS() + 1
+	require.NoError(t, m.txn.LockKeys(ctx, xLockCtx(ts, kv.LockNoWait), []byte("child")))
+	require.True(t, m.txn.IsInAggressiveLockingMode())
+	lock := xLockCtx(ts, kv.LockNoWait)
+	lock.InShareMode = true
+	require.NoError(t, m.txn.LockKeys(ctx, lock, []byte("parent")))
+	require.False(t, m.txn.IsInAggressiveLockingMode())
+	require.False(t, m.txn.usesSharedLockPrimary)
+	require.Equal(t, []byte("child"), m.txn.committer.primaryKey)
+	require.Equal(t, []tikvrpc.CmdType{tikvrpc.CmdPessimisticLock, tikvrpc.CmdPessimisticLock}, m.recordedCalls())
+	require.NoError(t, m.txn.Rollback())
 }

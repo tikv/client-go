@@ -220,11 +220,7 @@ type KVTxn struct {
 		backoffCnt     int
 	}
 
-<<<<<<< HEAD
 	prewriteEncounterLockPolicy PrewriteEncounterLockPolicy
-=======
-	// disableTxnFile indicates this transaction should NOT use file-based txn.
-	disableTxnFile bool
 
 	// sharedLockAbortMu protects sharedLockAbortErr and must remain independent from mu:
 	// writers may already hold KVTxn.mu, while Commit reads without holding KVTxn.mu.
@@ -233,7 +229,6 @@ type KVTxn struct {
 	// subsequent lock and commit operations while direct Rollback remains available
 	// until Commit (which closes the transaction and cleans up held locks and TTL).
 	sharedLockAbortErr error
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 }
 
 // NewTiKVTxn creates a new KVTxn.
@@ -671,7 +666,9 @@ func (txn *KVTxn) InitPipelinedMemDB() error {
 			var value []byte
 			var op kvrpcpb.Op
 
-			// TODO(slock): pipelined DML do not prewrite shared lock even when flags.HasLockedInShareMode() is true.
+			if flags.HasLockedInShareMode() {
+				return errors.New("shared lock is not supported in pipelined transaction")
+			}
 			if !it.HasValue() {
 				if !flags.HasLocked() {
 					continue
@@ -756,8 +753,6 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 		return tikverr.ErrInvalidTxn
 	}
 	defer txn.close()
-<<<<<<< HEAD
-=======
 
 	if txn.committer == nil || txn.committer.getUndeterminedErr() == nil {
 		earlyErr := txn.getSharedLockAbortErr()
@@ -779,7 +774,6 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 			return earlyErr
 		}
 	}
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 
 	ctx = context.WithValue(ctx, util.RequestSourceKey, *txn.RequestSource)
 
@@ -830,13 +824,10 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 		}
 		txn.committer = committer
 	}
-<<<<<<< HEAD
-=======
 	defer committer.close()
 	if err := txn.getTxnStateErr(); err != nil {
 		return err
 	}
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 
 	committer.SetDiskFullOpt(txn.diskFullOpt)
 	committer.SetTxnSource(txn.txnSource)
@@ -1008,6 +999,15 @@ func (txn *KVTxn) Rollback() error {
 	return nil
 }
 
+func (txn *KVTxn) rollbackPessimisticLocksBeforePrewrite(ctx context.Context) {
+	if !txn.IsPessimistic() {
+		return
+	}
+	if err := txn.rollbackPessimisticLocks(); err != nil {
+		logutil.Logger(ctx).Warn("lock cleanup before prewrite failed", zap.Error(err))
+	}
+}
+
 func (txn *KVTxn) rollbackPessimisticLocks() error {
 	if txn.lockedCnt == 0 {
 		return nil
@@ -1088,6 +1088,13 @@ func (txn *KVTxn) onCommitted(err error) {
 // LockKeysWithWaitTime tries to lock the entries with the keys in KV store.
 // lockWaitTime in ms, 0 means nowait lock.
 func (txn *KVTxn) LockKeysWithWaitTime(ctx context.Context, lockWaitTime int64, keysInput ...[]byte) (err error) {
+	txn.mu.Lock()
+	err = txn.getTxnStateErr()
+	txn.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
 	forUpdateTs := txn.startTS
 	if txn.IsPessimistic() {
 		bo := retry.NewBackofferWithVars(context.Background(), TsoMaxBackoff, nil)
@@ -1096,9 +1103,7 @@ func (txn *KVTxn) LockKeysWithWaitTime(ctx context.Context, lockWaitTime int64, 
 			return err
 		}
 	}
-	lockCtx := tikv.NewLockCtx(forUpdateTs, lockWaitTime, time.Now())
-
-	return txn.LockKeys(ctx, lockCtx, keysInput...)
+	return txn.LockKeys(ctx, tikv.NewLockCtx(forUpdateTs, lockWaitTime, time.Now()), keysInput...)
 }
 
 // StartAggressiveLocking makes the transaction enters aggressive locking state.
@@ -1359,27 +1364,15 @@ func (txn *KVTxn) collectAggressiveLockingStats(lockCtx *tikv.LockCtx, keys int,
 }
 
 func (txn *KVTxn) exitAggressiveLockingIfInapplicable(ctx context.Context, lockCtx *tikv.LockCtx, keys [][]byte) error {
-<<<<<<< HEAD
-	if (len(keys) > 1 || lockCtx.InShareMode) && txn.IsInAggressiveLockingMode() {
-		// Only allow fair locking if it only needs to lock one key. Considering that it's possible that a
-		// statement causes multiple calls to `LockKeys` (which means some keys may have been locked in fair
-		// locking mode), here we exit fair locking mode by calling DoneFairLocking instead of cancelling.
-		// Then the previously-locked keys during execution in this statement (if any) will be turned into the state
-		// as if they were locked in normal way.
-		// Note that the issue https://github.com/pingcap/tidb/issues/35682 also exists here.
-=======
 	if !txn.IsInAggressiveLockingMode() {
 		return nil
-	}
-	if lockCtx.InShareMode && !lockCtx.AllowSharedLockPrimary {
-		return errors.New("shared lock is not supported in aggressive/fair locking mode")
 	}
 	if lockCtx.InShareMode || len(keys) > 1 {
 		// ForceLock supports one exclusive key. Transfer X locks already
 		// acquired in this attempt to the membuffer before switching modes.
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 		txn.DoneAggressiveLocking(ctx)
-		if lockCtx.InShareMode {
+		// Legacy FK checks exit fair locking for this attempt only.
+		if lockCtx.InShareMode && lockCtx.AllowSharedLockPrimary {
 			txn.aggressiveLockingDisabled = true
 		}
 	}
@@ -1399,8 +1392,6 @@ func (txn *KVTxn) LockKeysFunc(ctx context.Context, lockCtx *tikv.LockCtx, fn fu
 	return txn.lockKeys(ctx, lockCtx, fn, keysInput...)
 }
 
-<<<<<<< HEAD
-=======
 func (txn *KVTxn) recordSharedLockAbort(err error) {
 	if err == nil {
 		return
@@ -1689,7 +1680,6 @@ func (txn *KVTxn) checkSharedLockBuffer(ctx context.Context, key []byte, flags t
 	return nil
 }
 
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func(), keysInput ...[]byte) error {
 	if txn.interceptor != nil {
 		// User has called txn.SetRPCInterceptor() to explicitly set an interceptor, we
@@ -1709,10 +1699,6 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 		defer fn()
 	}
 
-<<<<<<< HEAD
-	err = txn.exitAggressiveLockingIfInapplicable(ctx, lockCtx, keysInput)
-	if err != nil {
-=======
 	if err := txn.getTxnStateErr(); err != nil {
 		return err
 	}
@@ -1730,7 +1716,6 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 		return err
 	}
 	if err := txn.waitForPendingRollbacks(ctx, lockCtx, keysInput, nativeSharedRead); err != nil {
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 		return err
 	}
 
@@ -1769,16 +1754,6 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 			}
 		}
 	}()
-<<<<<<< HEAD
-	if fn != nil {
-		defer fn()
-	}
-
-	if !txn.IsPessimistic() && txn.IsInAggressiveLockingMode() {
-		return errors.New("trying to perform aggressive locking in optimistic transaction")
-	}
-=======
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 
 	if lockCtx.InShareMode {
 		// create shared lock span in tracing.
@@ -1787,25 +1762,14 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 			defer span1.Finish()
 			ctx = opentracing.ContextWithSpan(ctx, span1)
 		}
-<<<<<<< HEAD
-
-		// Shared lock in aggressive locking mode is not supported.
-		if txn.IsInAggressiveLockingMode() {
-			txn.DoneAggressiveLocking(ctx)
-		}
-=======
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 	}
 
 	memBuf := txn.us.GetMemBuffer()
 	// Avoid data race with concurrent updates to the memBuf
 	memBuf.RLock()
-<<<<<<< HEAD
-=======
 	upgradeKeys := make([][]byte, 0, len(keysInput))
 	enableSharedLockPrimary := false
 	hadPriorLock := false
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 	for _, key := range keysInput {
 		// The value of lockedMap is only used by pessimistic transactions.
 		var valueExist, locked, lockedInShareMode, checkKeyExists bool
@@ -1822,11 +1786,6 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 			}
 		}
 
-<<<<<<< HEAD
-		if lockedInShareMode && !lockCtx.InShareMode {
-			memBuf.RUnlock()
-			return errors.New("upgrading a shared lock to an exclusive lock is not supported")
-=======
 		if lockedInShareMode && nativeSharedRead {
 			enableSharedLockPrimary = true
 		}
@@ -1840,7 +1799,6 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 				memBuf.RUnlock()
 				return errors.New("shared lock upgrade is not supported in aggressive/fair locking mode")
 			}
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 		}
 
 		// If the key is locked in the current aggressive locking stage, override the information in memBuf.
@@ -1858,7 +1816,9 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 			}
 		}
 
-		if !locked || isInLastAggressiveLockingStage {
+		if upgradeCandidate {
+			upgradeKeys = append(upgradeKeys, key)
+		} else if !locked || isInLastAggressiveLockingStage {
 			// Locks acquired in the previous aggressive locking stage might need to be updated later in
 			// `filterAggressiveLockedKeys`.
 			keys = append(keys, key)
@@ -1871,7 +1831,7 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 				return txn.committer.extractKeyExistsErr(e)
 			}
 		}
-		if lockCtx.ReturnValues && locked {
+		if lockCtx.ReturnValues && locked && !upgradeCandidate {
 			keyStr := string(key)
 			// An already locked key can not return values, we add an entry to let the caller get the value
 			// in other ways.
@@ -1880,34 +1840,46 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 	}
 	memBuf.RUnlock()
 
-<<<<<<< HEAD
-	if len(keys) == 0 {
-=======
 	if len(keys) == 0 && len(upgradeKeys) == 0 {
 		if enableSharedLockPrimary {
 			txn.usesSharedLockPrimary = true
 		}
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 		return nil
 	}
+	if len(upgradeKeys) > 0 && lockCtx.ForUpdateTS == 0 {
+		return errors.New("shared lock upgrade requires ForUpdateTS to be greater than zero")
+	}
 	if lockCtx.LockOnlyIfExists {
+		var lockKey []byte
+		if len(keys) > 0 {
+			lockKey = keys[0]
+		} else {
+			lockKey = upgradeKeys[0]
+		}
 		if !lockCtx.ReturnValues {
 			return &tikverr.ErrLockOnlyIfExistsNoReturnValue{
 				StartTS:     txn.startTS,
 				ForUpdateTs: lockCtx.ForUpdateTS,
-				LockKey:     keys[0],
+				LockKey:     lockKey,
 			}
 		}
 		// It can't transform LockOnlyIfExists mode to normal mode. If so, it can add a lock to a key
 		// which doesn't exist in tikv. TiDB should ensure that primary key must be set when it sends
 		// a LockOnlyIfExists pessimistic lock request.
-		if (txn.committer == nil || txn.committer.primaryKey == nil) && len(keys) > 1 {
+		if (txn.committer == nil || txn.committer.primaryKey == nil) && len(keys)+len(upgradeKeys) > 1 {
 			return &tikverr.ErrLockOnlyIfExistsNoPrimaryKey{
 				StartTS:     txn.startTS,
 				ForUpdateTs: lockCtx.ForUpdateTS,
-				LockKey:     keys[0],
+				LockKey:     lockKey,
 			}
 		}
+	}
+	if len(upgradeKeys) > 0 {
+		if len(keys) > 0 {
+			keys = deduplicateKeys(keys)
+		}
+		upgradeKeys = deduplicateKeys(upgradeKeys)
+		return txn.lockKeysWithSharedLockUpgrade(ctx, lockCtx, keys, upgradeKeys)
 	}
 	keys = deduplicateKeys(keys)
 	checkedExistence := false

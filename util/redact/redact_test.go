@@ -12,8 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-<<<<<<< HEAD
-=======
 func TestRedactKeyErrSharedLockLostAndLockUpgradeConflict(t *testing.T) {
 	originalMode := errors.RedactLogEnabled.Load()
 	t.Cleanup(func() { errors.RedactLogEnabled.Store(originalMode) })
@@ -46,7 +44,6 @@ func TestRedactKeyErrSharedLockInfos(t *testing.T) {
 		"member1-primary", "member1-key", "member1-sec-a", "member1-sec-b",
 		"mismatch-wrapper-primary", "mismatch-wrapper-key",
 		"mismatch-member-primary", "mismatch-member-key", "mismatch-member-sec",
-		"lock-not-found-key",
 	}
 	makeLock := func(prefix string, ver uint64, typ kvrpcpb.Op, secs []string, shared ...*kvrpcpb.LockInfo) *kvrpcpb.LockInfo {
 		lock := &kvrpcpb.LockInfo{
@@ -72,7 +69,6 @@ func TestRedactKeyErrSharedLockInfos(t *testing.T) {
 					makeLock("mismatch-member", 404, 0, []string{"sec"}),
 				),
 			},
-			TxnLockNotFound: &kvrpcpb.TxnLockNotFound{Key: []byte("lock-not-found-key")},
 		}
 	}
 
@@ -103,7 +99,6 @@ func TestRedactKeyErrSharedLockInfos(t *testing.T) {
 	})
 }
 
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 const (
 	secretStart = "secret-start-key"
 	secretEnd   = "secret-end-key"

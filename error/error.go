@@ -38,6 +38,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/log"
@@ -131,8 +132,6 @@ func (d *ErrDeadlock) Error() string {
 	return d.String()
 }
 
-<<<<<<< HEAD
-=======
 // String redacts a copy so deadlock callbacks and history retain the original keys.
 func (d *ErrDeadlock) String() string {
 	if d == nil || d.Deadlock == nil {
@@ -165,7 +164,6 @@ func (e *ErrSharedLockLost) Error() string {
 	return fmt.Sprintf("shared lock lost { %s }", e.String())
 }
 
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 // PDError wraps *pdpb.Error to implement the error interface.
 type PDError struct {
 	Err *pdpb.Error
@@ -345,6 +343,13 @@ func ExtractKeyErr(keyErr *kvrpcpb.KeyError) error {
 	}
 
 	redact.RedactKeyErrIfNecessary(keyErr)
+	if keyErr.SharedLockLost != nil {
+		return errors.WithStack(&ErrSharedLockLost{SharedLockLost: keyErr.SharedLockLost})
+	}
+
+	if keyErr.LockUpgradeConflict != nil {
+		return errors.WithStack(&ErrLockUpgradeConflict{LockUpgradeConflict: keyErr.LockUpgradeConflict})
+	}
 
 	if keyErr.Conflict != nil {
 		return errors.WithStack(&ErrWriteConflict{WriteConflict: keyErr.GetConflict()})

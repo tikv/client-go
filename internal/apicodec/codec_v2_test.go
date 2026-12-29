@@ -51,161 +51,10 @@ func (suite *testCodecV2Suite) SetupSuite() {
 
 func (suite *testCodecV2Suite) TestEncodeRequest() {
 	re := suite.Require()
-<<<<<<< HEAD
 	req := &tikvrpc.Request{
 		Type: tikvrpc.CmdRawGet,
 		Req: &kvrpcpb.RawGetRequest{
 			Key: []byte("key"),
-=======
-	requests := []struct {
-		name     string
-		req      *tikvrpc.Request
-		validate func(*tikvrpc.Request)
-	}{
-		{
-			name: "CmdRawGet",
-			req: &tikvrpc.Request{
-				Type: tikvrpc.CmdRawGet,
-				Req: &kvrpcpb.RawGetRequest{
-					Key: []byte("key"),
-				},
-			},
-			validate: func(encoded *tikvrpc.Request) {
-				re.Equal(append(keyspacePrefix, []byte("key")...), encoded.RawGet().Key)
-			},
-		},
-		{
-			name: "CmdPessimisticLockUpgrade",
-			req: &tikvrpc.Request{
-				Type: tikvrpc.CmdPessimisticLock,
-				Req: &kvrpcpb.PessimisticLockRequest{
-					IsSharedLockUpgrade: true,
-					PrimaryLock:         []byte("primary"),
-					Mutations:           []*kvrpcpb.Mutation{{Op: kvrpcpb.Op_PessimisticLock, Key: []byte("secondary")}},
-				},
-			},
-			validate: func(encoded *tikvrpc.Request) {
-				lock := encoded.PessimisticLock()
-				re.True(lock.IsSharedLockUpgrade)
-				re.Equal(append(keyspacePrefix, []byte("primary")...), lock.PrimaryLock)
-				re.Equal([]*kvrpcpb.Mutation{{Op: kvrpcpb.Op_PessimisticLock, Key: append(keyspacePrefix, []byte("secondary")...)}}, lock.Mutations)
-			},
-		},
-		{
-			name: "CmdCommitWithOutPrimaryKey",
-			req: &tikvrpc.Request{
-				Type: tikvrpc.CmdCommit,
-				Req: &kvrpcpb.CommitRequest{
-					Keys: [][]byte{[]byte("key1"), []byte("key2")},
-				},
-			},
-			validate: func(encoded *tikvrpc.Request) {
-				re.Equal([][]byte{
-					append(keyspacePrefix, []byte("key1")...),
-					append(keyspacePrefix, []byte("key2")...),
-				}, encoded.Commit().Keys)
-				re.Empty(encoded.Commit().PrimaryKey)
-			},
-		},
-		{
-			name: "CmdCommitWithPrimaryKey",
-			req: &tikvrpc.Request{
-				Type: tikvrpc.CmdCommit,
-				Req: &kvrpcpb.CommitRequest{
-					Keys:       [][]byte{[]byte("key1"), []byte("key2")},
-					PrimaryKey: []byte("key1"),
-				},
-			},
-			validate: func(encoded *tikvrpc.Request) {
-				re.Equal([][]byte{
-					append(keyspacePrefix, []byte("key1")...),
-					append(keyspacePrefix, []byte("key2")...),
-				}, encoded.Commit().Keys)
-				re.Equal(append(keyspacePrefix, []byte("key1")...), encoded.Commit().PrimaryKey)
-			},
-		},
-		{
-			name: "CmdFlush",
-			req: &tikvrpc.Request{
-				Type: tikvrpc.CmdFlush,
-				Req: &kvrpcpb.FlushRequest{
-					Mutations: []*kvrpcpb.Mutation{
-						{
-							Op:  kvrpcpb.Op_Put,
-							Key: []byte("key1"),
-						},
-						{
-							Op:  kvrpcpb.Op_Del,
-							Key: []byte("key2"),
-						},
-					},
-					PrimaryKey: []byte("primary"),
-				},
-			},
-			validate: func(encoded *tikvrpc.Request) {
-				re.Len(encoded.Flush().Mutations, 2)
-				re.Equal(append(keyspacePrefix, []byte("key1")...), encoded.Flush().Mutations[0].Key)
-				re.Equal(append(keyspacePrefix, []byte("key2")...), encoded.Flush().Mutations[1].Key)
-				re.Equal(append(keyspacePrefix, []byte("primary")...), encoded.Flush().PrimaryKey)
-			},
-		},
-		{
-			name: "CmdBufferBatchGet",
-			req: &tikvrpc.Request{
-				Type: tikvrpc.CmdBufferBatchGet,
-				Req: &kvrpcpb.BufferBatchGetRequest{
-					Keys: [][]byte{[]byte("key1"), []byte("key2")},
-				},
-			},
-			validate: func(encoded *tikvrpc.Request) {
-				re.Equal([][]byte{
-					append(keyspacePrefix, []byte("key1")...),
-					append(keyspacePrefix, []byte("key2")...),
-				}, encoded.BufferBatchGet().Keys)
-			},
-		},
-		{
-			name: "CmdFlashbackToVersion",
-			req: &tikvrpc.Request{
-				Type: tikvrpc.CmdFlashbackToVersion,
-				Req: &kvrpcpb.FlashbackToVersionRequest{
-					StartKey: []byte("start"),
-				},
-			},
-			validate: func(encoded *tikvrpc.Request) {
-				re.Equal(append(keyspacePrefix, []byte("start")...), encoded.FlashbackToVersion().StartKey)
-				re.Equal(keyspaceEndKey, encoded.FlashbackToVersion().EndKey)
-			},
-		},
-		{
-			name: "CmdPrepareFlashbackToVersion",
-			req: &tikvrpc.Request{
-				Type: tikvrpc.CmdPrepareFlashbackToVersion,
-				Req: &kvrpcpb.PrepareFlashbackToVersionRequest{
-					StartKey: []byte("prepare-start"),
-				},
-			},
-			validate: func(encoded *tikvrpc.Request) {
-				re.Equal(append(keyspacePrefix, []byte("prepare-start")...), encoded.PrepareFlashbackToVersion().StartKey)
-				re.Equal(keyspaceEndKey, encoded.PrepareFlashbackToVersion().EndKey)
-			},
-		},
-		{
-			name: "CmdCompact",
-			req: &tikvrpc.Request{
-				Type: tikvrpc.CmdCompact,
-				Req: &kvrpcpb.CompactRequest{
-					StartKey: []byte("compact-start"),
-				},
-			},
-			validate: func(encoded *tikvrpc.Request) {
-				// Compact cursors are TiFlash RowKeyValue cursors, not API v2 storage keys.
-				// TiFlash carries API v2 context separately through ApiVersion and KeyspaceId.
-				re.Equal([]byte("compact-start"), encoded.Compact().StartKey)
-				re.Equal(kvrpcpb.APIVersion_V2, encoded.Compact().ApiVersion)
-				re.Equal(testKeyspaceID, encoded.Compact().GetKeyspaceId())
-			},
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 		},
 	}
 	req.ApiVersion = kvrpcpb.APIVersion_V2
@@ -217,6 +66,24 @@ func (suite *testCodecV2Suite) TestEncodeRequest() {
 	r, err = suite.codec.EncodeRequest(req)
 	re.NoError(err)
 	re.Equal(append(keyspacePrefix, []byte("key")...), r.RawGet().Key)
+}
+
+func (suite *testCodecV2Suite) TestEncodePessimisticLockUpgrade() {
+	re := suite.Require()
+	req := &tikvrpc.Request{
+		Type: tikvrpc.CmdPessimisticLock,
+		Req: &kvrpcpb.PessimisticLockRequest{
+			IsSharedLockUpgrade: true,
+			PrimaryLock:         []byte("primary"),
+			Mutations:           []*kvrpcpb.Mutation{{Op: kvrpcpb.Op_PessimisticLock, Key: []byte("secondary")}},
+		},
+	}
+	encoded, err := suite.codec.EncodeRequest(req)
+	re.NoError(err)
+	lock := encoded.PessimisticLock()
+	re.True(lock.IsSharedLockUpgrade)
+	re.Equal(append(keyspacePrefix, []byte("primary")...), lock.PrimaryLock)
+	re.Equal([]*kvrpcpb.Mutation{{Op: kvrpcpb.Op_PessimisticLock, Key: append(keyspacePrefix, []byte("secondary")...)}}, lock.Mutations)
 }
 
 func (suite *testCodecV2Suite) TestEncodeV2KeyRanges() {
@@ -718,4 +585,105 @@ func (suite *testCodecV2Suite) TestDecodeResponseMalformedBucketKeys() {
 	re.Error(err)
 	re.True(IsDecodeError(err))
 	re.Nil(decoded)
+}
+
+func (suite *testCodecV2Suite) TestDecodeSharedLockErrors() {
+	cases := []struct {
+		name     string
+		err      *kvrpcpb.KeyError
+		validate func(*require.Assertions, *kvrpcpb.KeyError)
+	}{
+		{
+			name: "LockedSharedLockInfos",
+			err: &kvrpcpb.KeyError{
+				Locked: &kvrpcpb.LockInfo{
+					// CSE's SharedLocks::into_lock_info leaves the wrapper's
+					// primary and lock version empty: it represents multiple transactions.
+					Key:      append(keyspacePrefix, []byte("shared-key")...),
+					LockType: kvrpcpb.Op_SharedLock,
+					SharedLockInfos: []*kvrpcpb.LockInfo{
+						{
+							Key:         append(keyspacePrefix, []byte("shared-key")...),
+							PrimaryLock: append(keyspacePrefix, []byte("primary-1")...),
+							LockVersion: 101,
+							LockTtl:     3000,
+							Secondaries: [][]byte{
+								append(keyspacePrefix, []byte("inner-secondary")...),
+							},
+							LockType: kvrpcpb.Op_Lock,
+						},
+						{
+							Key:             append(keyspacePrefix, []byte("shared-key")...),
+							PrimaryLock:     append(keyspacePrefix, []byte("primary-2")...),
+							LockVersion:     202,
+							LockTtl:         5000,
+							LockType:        kvrpcpb.Op_PessimisticLock,
+							LockForUpdateTs: 203,
+						},
+					},
+				},
+			},
+			validate: func(re *require.Assertions, decoded *kvrpcpb.KeyError) {
+				re.Equal(&kvrpcpb.LockInfo{
+					Key:      []byte("shared-key"),
+					LockType: kvrpcpb.Op_SharedLock,
+					SharedLockInfos: []*kvrpcpb.LockInfo{
+						{
+							Key:         []byte("shared-key"),
+							PrimaryLock: []byte("primary-1"),
+							LockVersion: 101,
+							LockTtl:     3000,
+							Secondaries: [][]byte{[]byte("inner-secondary")},
+							LockType:    kvrpcpb.Op_Lock,
+						},
+						{
+							Key:             []byte("shared-key"),
+							PrimaryLock:     []byte("primary-2"),
+							LockVersion:     202,
+							LockTtl:         5000,
+							LockType:        kvrpcpb.Op_PessimisticLock,
+							LockForUpdateTs: 203,
+						},
+					},
+				}, decoded.Locked)
+			},
+		},
+		{
+			name: "SharedLockLost",
+			err: &kvrpcpb.KeyError{
+				SharedLockLost: &kvrpcpb.SharedLockLost{
+					Key:     append(keyspacePrefix, []byte("key1")...),
+					StartTs: 11,
+				},
+			},
+			validate: func(re *require.Assertions, decoded *kvrpcpb.KeyError) {
+				re.Equal([]byte("key1"), decoded.SharedLockLost.Key)
+				re.Equal(uint64(11), decoded.SharedLockLost.StartTs)
+			},
+		},
+		{
+			name: "LockUpgradeConflict",
+			err: &kvrpcpb.KeyError{
+				LockUpgradeConflict: &kvrpcpb.LockUpgradeConflict{
+					Key:          append(keyspacePrefix, []byte("key1")...),
+					StartTs:      11,
+					OwnerStartTs: 22,
+					Reason:       kvrpcpb.LockUpgradeConflict_DuplicateInFlight,
+				},
+			},
+			validate: func(re *require.Assertions, decoded *kvrpcpb.KeyError) {
+				re.Equal([]byte("key1"), decoded.LockUpgradeConflict.Key)
+				re.Equal(uint64(11), decoded.LockUpgradeConflict.StartTs)
+				re.Equal(uint64(22), decoded.LockUpgradeConflict.OwnerStartTs)
+				re.Equal(kvrpcpb.LockUpgradeConflict_DuplicateInFlight, decoded.LockUpgradeConflict.Reason)
+			},
+		},
+	}
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			decoded, err := suite.codec.decodeKeyError(tc.err)
+			suite.Require().NoError(err)
+			tc.validate(suite.Require(), decoded)
+		})
+	}
 }

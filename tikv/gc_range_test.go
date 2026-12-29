@@ -32,7 +32,7 @@ type pagedLockResolver struct {
 
 func (*pagedLockResolver) Identifier() string { return "paged-test" }
 
-func (r *pagedLockResolver) ScanLocksInOneRegion(_ *Backoffer, start, _ []byte, _ uint64, _ uint32) ([]*txnlock.Lock, *KeyLocation, error) {
+func (r *pagedLockResolver) ScanLocksInOneRegion(_ *Backoffer, start []byte, _ uint64, _ uint32) ([]*txnlock.Lock, *KeyLocation, error) {
 	r.scanned = append(r.scanned, start)
 	page := r.pages[0]
 	r.pages = r.pages[1:]

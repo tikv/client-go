@@ -25,14 +25,12 @@ import (
 	"github.com/pingcap/kvproto/pkg/errorpb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/stretchr/testify/suite"
+	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
-<<<<<<< HEAD
-=======
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/tikvrpc/interceptor"
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 	"github.com/tikv/client-go/v2/txnkv/transaction"
 	"github.com/tikv/client-go/v2/txnkv/txnlock"
 	"github.com/tikv/client-go/v2/util/codec"
@@ -76,13 +74,10 @@ func (s *testSharedLockSuite) TearDownTest() {
 	s.store.Close()
 }
 
-<<<<<<< HEAD
-=======
 func (s *testSharedLockSuite) key(name string) []byte {
 	return encodeKey(sharedLockTestPrefix, name)
 }
 
->>>>>>> 2acc03cd (txnkv, tikv: support Classic shared-read primaries, explicit upgrades, and lock pagination (#2184))
 func (s *testSharedLockSuite) begin() transaction.TxnProbe {
 	txn, err := s.store.Begin()
 	s.Require().Nil(err)
@@ -105,16 +100,36 @@ func (s *testSharedLockSuite) scanLocks(key []byte, maxTS uint64) []*txnlock.Loc
 	return locks
 }
 
+func (s *testSharedLockSuite) rollbackPessimisticKey(startTS, forUpdateTS uint64, key []byte) {
+	bo := tikv.NewBackofferWithVars(context.Background(), getMaxBackoff, nil)
+	req := tikvrpc.NewRequest(tikvrpc.CmdPessimisticRollback, &kvrpcpb.PessimisticRollbackRequest{
+		StartVersion: startTS,
+		ForUpdateTs:  forUpdateTS,
+		Keys:         [][]byte{key},
+	})
+	loc, err := s.store.GetRegionCache().LocateKey(bo, key)
+	s.Require().NoError(err)
+	resp, err := s.store.SendReq(bo, req, loc.Region, tikv.ReadTimeoutShort)
+	s.Require().NoError(err)
+	regionErr, err := resp.GetRegionError()
+	s.Require().NoError(err)
+	s.Require().Nil(regionErr)
+	s.Require().NotNil(resp.Resp)
+	rollbackResp, ok := resp.Resp.(*kvrpcpb.PessimisticRollbackResponse)
+	s.Require().True(ok)
+	s.Empty(rollbackResp.GetErrors())
+}
+
 func (s *testSharedLockSuite) TestSharedLockBlockExclusiveLock() {
 	for _, commit := range []bool{true, false} {
 		txn1 := s.begin()
 		txn2 := s.begin()
 		txn3 := s.begin()
 
-		pk1 := []byte("TestSharedLockBlockExclusiveLock_pk1")
-		pk2 := []byte("TestSharedLockBlockExclusiveLock_pk2")
-		pk3 := []byte("TestSharedLockBlockExclusiveLock_pk3")
-		key := []byte("TestSharedLockBlockExclusiveLock_shared_key")
+		pk1 := s.key("TestSharedLockBlockExclusiveLock_pk1")
+		pk2 := s.key("TestSharedLockBlockExclusiveLock_pk2")
+		pk3 := s.key("TestSharedLockBlockExclusiveLock_pk3")
+		key := s.key("TestSharedLockBlockExclusiveLock_shared_key")
 
 		s.Nil(txn1.LockKeys(context.Background(), kv.NewLockCtx(s.getTS(), 1000, time.Now()), pk1))
 		s.Equal(txn1.GetCommitter().GetPrimaryKey(), pk1)
@@ -163,10 +178,10 @@ func (s *testSharedLockSuite) TestExclusiveLockBlockSharedLock() {
 		txn2 := s.begin()
 		txn3 := s.begin()
 
-		pk1 := []byte("TestExclusiveLockBlockSharedLock_pk1")
-		pk2 := []byte("TestExclusiveLockBlockSharedLock_pk2")
-		pk3 := []byte("TestExclusiveLockBlockSharedLock_pk3")
-		key := []byte("TestExclusiveLockBlockSharedLock_shared_key")
+		pk1 := s.key("TestExclusiveLockBlockSharedLock_pk1")
+		pk2 := s.key("TestExclusiveLockBlockSharedLock_pk2")
+		pk3 := s.key("TestExclusiveLockBlockSharedLock_pk3")
+		key := s.key("TestExclusiveLockBlockSharedLock_shared_key")
 
 		s.Nil(txn1.LockKeys(context.Background(), kv.NewLockCtx(s.getTS(), 1000, time.Now()), pk1))
 		s.Equal(txn1.GetCommitter().GetPrimaryKey(), pk1)
@@ -213,8 +228,8 @@ func (s *testSharedLockSuite) TestExclusiveLockBlockSharedLock() {
 func (s *testSharedLockSuite) TestResolveSharedLock() {
 	txn1 := s.begin()
 
-	pk := []byte("TestResolveSharedLock_pk")
-	key := []byte("TestResolveSharedLock_shared_key")
+	pk := s.key("TestResolveSharedLock_pk")
+	key := s.key("TestResolveSharedLock_shared_key")
 	_, err := s.store.SplitRegions(context.Background(), [][]byte{pk, key}, false, nil)
 	s.Nil(err)
 
@@ -257,10 +272,10 @@ func (s *testSharedLockSuite) TestResolveSharedLock() {
 }
 
 func (s *testSharedLockSuite) TestScanSharedLock() {
-	pk1 := []byte("TestScanSharedLock_pk_1")
-	pk2 := []byte("TestScanSharedLock_pk_2")
-	pk3 := []byte("TestScanSharedLock_pk_3")
-	sharedKey := []byte("TestScanSharedLock_shared_key")
+	pk1 := s.key("TestScanSharedLock_pk_1")
+	pk2 := s.key("TestScanSharedLock_pk_2")
+	pk3 := s.key("TestScanSharedLock_pk_3")
+	sharedKey := s.key("TestScanSharedLock_shared_key")
 	txn1 := s.begin()
 	txn2 := s.begin()
 	txn3 := s.begin()
@@ -307,10 +322,10 @@ func (s *testSharedLockSuite) TestGCSharedLock() {
 	txn1 := s.begin()
 	txn2 := s.begin()
 	txn3 := s.begin()
-	pk1 := []byte("TestGCSharedLock_pk1")
-	pk2 := []byte("TestGCSharedLock_pk2")
-	pk3 := []byte("TestGCSharedLock_pk3")
-	sharedKey := []byte("TestGCSharedLock_shared_key")
+	pk1 := s.key("TestGCSharedLock_pk1")
+	pk2 := s.key("TestGCSharedLock_pk2")
+	pk3 := s.key("TestGCSharedLock_pk3")
+	sharedKey := s.key("TestGCSharedLock_shared_key")
 
 	pks := [][]byte{pk1, pk2, pk3}
 	txns := []transaction.TxnProbe{txn1, txn2, txn3}
@@ -366,10 +381,10 @@ func (s *testSharedLockSuite) TestSharedLockCommitAndRollback() {
 		txn2 := s.begin()
 		txn3 := s.begin()
 
-		pk1 := []byte("TestSharedLockCommitAndRollback_pk1")
-		pk2 := []byte("TestSharedLockCommitAndRollback_pk2")
-		pk3 := []byte("TestSharedLockCommitAndRollback_pk3")
-		key := []byte("TestSharedLockCommitAndRollback_shared_key")
+		pk1 := s.key("TestSharedLockCommitAndRollback_pk1")
+		pk2 := s.key("TestSharedLockCommitAndRollback_pk2")
+		pk3 := s.key("TestSharedLockCommitAndRollback_pk3")
+		key := s.key("TestSharedLockCommitAndRollback_shared_key")
 
 		s.Nil(txn1.LockKeys(context.Background(), kv.NewLockCtx(s.getTS(), 1000, time.Now()), pk1))
 		s.Equal(txn1.GetCommitter().GetPrimaryKey(), pk1)
@@ -424,8 +439,8 @@ func (s *testSharedLockSuite) TestPrewriteResolveExpiredSharedLock() {
 	atomic.StoreUint64(&transaction.ManagedLockTTL, 500) // 500ms, increased for test stability
 	defer atomic.StoreUint64(&transaction.ManagedLockTTL, originManagedLockTTL)
 
-	pk := []byte("TestPrewriteResolveExpiredSharedLock_pk")
-	key := []byte("TestPrewriteResolveExpiredSharedLock_key")
+	pk := s.key("TestPrewriteResolveExpiredSharedLock_pk")
+	key := s.key("TestPrewriteResolveExpiredSharedLock_key")
 
 	// Step 1: Create a pessimistic transaction with shared lock
 	txn1 := s.begin()
@@ -479,9 +494,9 @@ func (s *testSharedLockSuite) TestPrewriteResolveExpiredSharedLock() {
 }
 
 func (s *testSharedLockSuite) TestForceLockRetryOnSharedLock() {
-	pk1 := []byte("TestForceLockRetryOnSharedLock_pk1")
-	pk2 := []byte("TestForceLockRetryOnSharedLock_pk2")
-	key := []byte("TestForceLockRetryOnSharedLock_key")
+	pk1 := s.key("TestForceLockRetryOnSharedLock_pk1")
+	pk2 := s.key("TestForceLockRetryOnSharedLock_pk2")
+	key := s.key("TestForceLockRetryOnSharedLock_key")
 
 	// Step 1: txn1 acquires a shared lock on key
 	txn1 := s.begin()
@@ -534,9 +549,6 @@ func (s *testSharedLockSuite) TestForceLockRetryOnSharedLock() {
 // Replay from the normal region retry loop after the store has already applied
 // the lock. SQL relies on the SDK to return the same RC value on this path.
 func (s *testSharedLockSuite) TestClassicSharedPrimaryReplayReturnsValue() {
-	if config.NextGen {
-		s.T().Skip("Classic shared-primary protocol")
-	}
 	ctx := context.Background()
 	key := s.key("classic_shared_primary_replay")
 	seed, err := s.store.Begin()
@@ -608,9 +620,6 @@ func (s *testSharedLockSuite) TestClassicSharedPrimaryReplayReturnsValue() {
 // Both prewrite and upgrade require the original shared holder even when no
 // writer acquired the key after its removal.
 func (s *testSharedLockSuite) TestClassicSharedPrimaryRejectsMissingSharedLock() {
-	if config.NextGen {
-		s.T().Skip("Classic shared-primary protocol")
-	}
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name    string
@@ -733,9 +742,6 @@ func (c *traceSharedWriteClient) SendRequest(ctx context.Context, addr string, r
 }
 
 func (s *testSharedLockSuite) TestOrdinaryWriteProtocolsWaitForSharedHolders() {
-	if config.NextGen {
-		s.T().Skip("Classic shared-primary protocol")
-	}
 	for _, mode := range []string{"2pc", "1pc", "async", "flush"} {
 		s.Run(mode, func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -755,7 +761,7 @@ func (s *testSharedLockSuite) TestOrdinaryWriteProtocolsWaitForSharedHolders() {
 			}
 			var opts []tikv.TxnOption
 			if mode == "flush" {
-				opts = append(opts, tikv.WithDefaultPipelinedTxn())
+				opts = append(opts, tikv.WithPipelinedMemDB())
 			}
 			writer, err := s.store.Begin(opts...)
 			s.Require().NoError(err)
@@ -838,7 +844,7 @@ func (s *testSharedLockSuite) TestOrdinaryWriteProtocolsWaitForSharedHolders() {
 			s.Require().Equal(mode, committed.mode)
 			s.Require().True(committed.optimized, "requested write protocol fell back")
 			s.T().Logf("%s write RPC: observed both shared holders, the last holder, then a successful write without fallback", committed.mode)
-			val, err := s.store.GetSnapshot(writer.CommitTS()).Get(ctx, key)
+			val, err := s.store.GetSnapshot(writer.GetCommitTS()).Get(ctx, key)
 			s.Require().NoError(err)
 			s.Equal([]byte(mode), val.Value)
 		})
