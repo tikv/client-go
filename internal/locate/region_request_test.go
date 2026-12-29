@@ -47,6 +47,7 @@ import (
 	"time"
 	"unsafe"
 
+	pingcaperrors "github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/kvproto/pkg/disaggregated"
@@ -56,6 +57,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/mpp"
 	"github.com/pingcap/kvproto/pkg/tikvpb"
 	"github.com/pkg/errors"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/tikv/client-go/v2/config"
@@ -66,6 +68,7 @@ import (
 	"github.com/tikv/client-go/v2/internal/client/mockserver"
 	"github.com/tikv/client-go/v2/internal/mockstore/mocktikv"
 	"github.com/tikv/client-go/v2/kv"
+	"github.com/tikv/client-go/v2/metrics"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/oracle/oracles"
 	"github.com/tikv/client-go/v2/tikvrpc"
@@ -1193,6 +1196,167 @@ func TestGetErrMsg(t *testing.T) {
 		_ = errors.Cause(err).Error()
 	}, "should panic")
 	require.Equal(t, "no cause err", getErrMsg(err))
+}
+
+func TestOnSendFailRPCErrorCounter(t *testing.T) {
+	sender := &RegionRequestSender{}
+	ctx := &RPCContext{Store: &Store{storeID: math.MaxUint64}}
+	storeLabel := storeIDLabel(ctx)
+	counter := metrics.TiKVRPCErrorCounter
+	checkCounter := func(t *testing.T, label string, want int) {
+		t.Helper()
+		var m dto.Metric
+		require.NoError(t, counter.WithLabelValues(label, storeLabel).Write(&m))
+		// The fallback path must not create a second series for the same failure.
+		require.Equal(t, 1, counter.DeletePartialMatch(map[string]string{metrics.LblStore: storeLabel}))
+		require.Equal(t, float64(want), m.GetCounter().GetValue())
+	}
+
+	t.Run("shutting-down", func(t *testing.T) {
+		defer StoreShuttingDown(LoadShuttingDown())
+		StoreShuttingDown(1)
+		bo := retry.NewNoopBackoff(context.Background())
+		err := sender.onSendFail(bo, ctx, &tikvrpc.Request{}, errors.New("connection closed"))
+		require.ErrorIs(t, err, tikverr.ErrTiDBShuttingDown)
+		checkCounter(t, "shutting-down", 1)
+	})
+	t.Run("grpc-canceled", func(t *testing.T) {
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		bo := retry.NewNoopBackoff(canceled)
+		err := status.Error(codes.Canceled, "request canceled")
+		require.ErrorIs(t, sender.onSendFail(bo, ctx, &tikvrpc.Request{}, err), err)
+		checkCounter(t, "grpc-canceled", 1)
+	})
+	t.Run("resource group errors without a store", func(t *testing.T) {
+		for _, err := range []*pingcaperrors.Error{
+			pderr.ErrClientResourceGroupThrottled,
+			pderr.ErrClientResourceGroupConfigUnavailable,
+		} {
+			c := counter.WithLabelValues(string(err.RFCCode()), "nil")
+			var before, after dto.Metric
+			require.NoError(t, c.Write(&before))
+			bo := retry.NewNoopBackoff(context.Background())
+			require.Same(t, err, sender.onSendFail(bo, &RPCContext{}, &tikvrpc.Request{}, err))
+			require.NoError(t, c.Write(&after))
+			require.Equal(t, before.GetCounter().GetValue()+1, after.GetCounter().GetValue())
+		}
+	})
+	t.Run("read-timeout-100ms", func(t *testing.T) {
+		s := &RegionRequestSender{replicaSelector: &replicaSelector{}}
+		req := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{})
+		req.MaxExecutionDurationMs = 100
+		bo := retry.NewNoopBackoff(context.Background())
+		require.NoError(t, s.onSendFail(bo, ctx, req, context.DeadlineExceeded))
+		checkCounter(t, "read-timeout-100ms", 1)
+	})
+	t.Run("read-timeout-noisy-tenant", func(t *testing.T) {
+		// Let the server-busy backoff complete in virtual time.
+		synctest.Test(t, func(t *testing.T) {
+			const group = "noisy"
+			store := &Store{storeID: ctx.Store.storeID}
+			store.noisyGroups.replace([]string{group}, time.Now())
+			s := &RegionRequestSender{replicaSelector: &replicaSelector{target: &replica{store: store}}}
+			req := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{})
+			req.MaxExecutionDurationMs = 100
+			req.ResourceControlContext = &kvrpcpb.ResourceControlContext{ResourceGroupName: group}
+			bo := retry.NewBackoffer(context.Background(), -1)
+			require.NoError(t, s.onSendFail(bo, &RPCContext{Store: store}, req, context.DeadlineExceeded))
+		})
+		checkCounter(t, "read-timeout-noisy-tenant", 1)
+	})
+
+	for _, tc := range []struct {
+		label string
+		errs  []error
+	}{
+		{"context-canceled", []error{errors.WithStack(context.Canceled)}},
+		{"context deadline exceeded", []error{errors.WithMessage(context.DeadlineExceeded, "wait sendLoop")}},
+		{"unknown", []error{
+			errors.New("xxxx"),
+			errors.New("yyyy"),
+			status.Error(codes.Unknown, "unknown failure"),
+			&client.ErrConn{Err: testGRPCStatusError{}},
+			&client.ErrConn{Err: testGRPCStatusError{st: &status.Status{}}},
+			fmt.Errorf("send: %w", (*pingcaperrors.Error)(nil)),
+		}},
+		{"PD:client:ErrClientListResourceGroup", []error{
+			pderr.ErrClientListResourceGroup.FastGenByArgs("PD unavailable"),
+		}},
+		{"PD:client:ErrClientResourceGroupThrottled", []error{
+			pderr.ErrClientResourceGroupThrottled.FastGenByArgs(31*time.Second, 1000.0, -31000.0),
+			errors.WithStack(pderr.ErrClientResourceGroupThrottled.FastGenByArgs(31*time.Second+time.Nanosecond, 1000.0, -31000.000001)),
+			&pderr.ErrClientGetResourceGroup{ResourceGroupName: "e", Err: pderr.ErrClientResourceGroupThrottled},
+		}},
+		{"PD:client:ErrClientResourceGroupConfigUnavailable", []error{
+			// Prometheus rejects invalid UTF-8 in labels. Only the RFC code should reach it.
+			pderr.ErrClientResourceGroupConfigUnavailable.FastGenByArgs("invalid config \xff"),
+			errors.WithStack(pderr.ErrClientResourceGroupConfigUnavailable.FastGenByArgs("not configured")),
+			&pderr.ErrClientGetResourceGroup{ResourceGroupName: "d", Err: pderr.ErrClientResourceGroupConfigUnavailable},
+		}},
+		{"PD:client:ErrClientGetResourceGroup", []error{
+			&pderr.ErrClientGetResourceGroup{ResourceGroupName: "a", Cause: "not found"},
+			&pderr.ErrClientGetResourceGroup{ResourceGroupName: "b", Err: context.DeadlineExceeded},
+			errors.WithStack(&pderr.ErrClientGetResourceGroup{ResourceGroupName: "c", Err: status.Error(codes.Unavailable, "PD unavailable")}),
+		}},
+		{"tls-auth-error", []error{
+			errors.New("x509: certificate signed by unknown authority"),
+			status.Error(codes.Unavailable, "authentication handshake failed"),
+		}},
+		{"grpc-Unavailable", []error{status.Error(codes.Unavailable, "transport is closing")}},
+		{"grpc-Canceled", []error{status.Error(codes.Canceled, "remote canceled")}},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			for _, err := range tc.errs {
+				bo := retry.NewNoopBackoff(context.Background())
+				require.Error(t, sender.onSendFail(bo, ctx, &tikvrpc.Request{}, err))
+			}
+			checkCounter(t, tc.label, len(tc.errs))
+		})
+	}
+}
+
+type testGRPCStatusError struct {
+	st *status.Status
+}
+
+func (testGRPCStatusError) Error() string                { return "uninitialized status" }
+func (e testGRPCStatusError) GRPCStatus() *status.Status { return e.st }
+
+func TestRPCErrorToLabel(t *testing.T) {
+	for _, tc := range []struct {
+		label string
+		errs  []error
+	}{
+		{"PD:client:ErrClientListResourceGroup", []error{
+			errors.WithStack(pderr.ErrClientListResourceGroup.FastGenByArgs("PD unavailable")),
+		}},
+		{"context deadline exceeded", []error{
+			errors.WithMessage(context.DeadlineExceeded, "wait sendLoop"),
+		}},
+		{"grpc-Unavailable", []error{
+			status.Error(codes.Unavailable, "transport is closing"),
+			&client.ErrConn{Addr: "tikv-1", Ver: 2, Err: status.Error(codes.Unavailable, "connection refused")},
+		}},
+		{"grpc-DeadlineExceeded", []error{status.Error(codes.DeadlineExceeded, "timeout")}},
+		{"grpc-Unauthenticated", []error{status.Error(codes.Unauthenticated, "invalid credentials")}},
+		{"grpc-Code(1234)", []error{status.Error(codes.Code(1234), "non-standard code")}},
+		{"unknown", []error{
+			nil,
+			(*pingcaperrors.Error)(nil),
+			noCauseError{error: errors.New("no cause")},
+			testGRPCStatusError{},
+			testGRPCStatusError{st: &status.Status{}},
+			errors.New("no available connections"),
+			status.Error(codes.Unknown, "unknown failure"),
+		}},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			for _, err := range tc.errs {
+				require.Equal(t, tc.label, rpcErrorToLabel(err), "error: %v", err)
+			}
+		})
+	}
 }
 
 func TestRPCContextString(t *testing.T) {
