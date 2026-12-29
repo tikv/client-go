@@ -1597,15 +1597,16 @@ func TestOnSendFailRPCErrorCounter(t *testing.T) {
 		{"PD:client:ErrClientResourceGroupThrottled", []error{
 			pderr.ErrClientResourceGroupThrottled.FastGenByArgs(31*time.Second, 1000.0, -20.0),
 			pderr.ErrClientResourceGroupThrottled.FastGenByArgs(31*time.Second+time.Nanosecond, 500.0, -42.5),
+			&pderr.ErrClientGetResourceGroup{ResourceGroupName: "e", Err: pderr.ErrClientResourceGroupThrottled},
 		}},
 		{"PD:client:ErrClientResourceGroupConfigUnavailable", []error{
 			errors.WithStack(pderr.ErrClientResourceGroupConfigUnavailable.FastGenByArgs("not configured")),
+			&pderr.ErrClientGetResourceGroup{ResourceGroupName: "d", Err: pderr.ErrClientResourceGroupConfigUnavailable},
 		}},
 		{"PD:client:ErrClientGetResourceGroup", []error{
 			&pderr.ErrClientGetResourceGroup{ResourceGroupName: "a", Cause: "not found"},
 			&pderr.ErrClientGetResourceGroup{ResourceGroupName: "b", Err: context.DeadlineExceeded},
 			errors.WithStack(&pderr.ErrClientGetResourceGroup{ResourceGroupName: "c", Err: status.Error(codes.Unavailable, "PD unavailable")}),
-			&pderr.ErrClientGetResourceGroup{ResourceGroupName: "d", Err: pderr.ErrClientResourceGroupConfigUnavailable},
 		}},
 		{"tls-auth-error", []error{
 			errors.New("x509: certificate signed by unknown authority"),

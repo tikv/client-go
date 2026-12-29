@@ -1912,18 +1912,18 @@ func (s *RegionRequestSender) onSendFail(bo *retry.Backoffer, ctx *RPCContext, r
 		}
 	}
 
-	// Don't retry resource group errors. Classify lookup failures before their underlying errors.
-	var errGetResourceGroup *errs.ErrClientGetResourceGroup
-	if errors.As(err, &errGetResourceGroup) {
-		metrics.TiKVRPCErrorCounter.WithLabelValues("PD:client:ErrClientGetResourceGroup", storeLabel).Inc()
-		return err
-	}
+	// Don't retry resource group errors.
 	if errors.Is(err, errs.ErrClientResourceGroupThrottled) {
 		metrics.TiKVRPCErrorCounter.WithLabelValues(string(errs.ErrClientResourceGroupThrottled.RFCCode()), storeLabel).Inc()
 		return err
 	}
 	if errors.Is(err, errs.ErrClientResourceGroupConfigUnavailable) {
 		metrics.TiKVRPCErrorCounter.WithLabelValues(string(errs.ErrClientResourceGroupConfigUnavailable.RFCCode()), storeLabel).Inc()
+		return err
+	}
+	var errGetResourceGroup *errs.ErrClientGetResourceGroup
+	if errors.As(err, &errGetResourceGroup) {
+		metrics.TiKVRPCErrorCounter.WithLabelValues("PD:client:ErrClientGetResourceGroup", storeLabel).Inc()
 		return err
 	}
 
