@@ -833,7 +833,11 @@ func (s *testRegionRequestToThreeStoresSuite) TestSendReqWithReplicaSelector() {
 	s.NotNil(regionStore)
 
 	reloadRegion := func() {
-		s.regionRequestSender.replicaSelector.invalidateRegion()
+		if s.regionRequestSender.replicaSelector != nil {
+			s.regionRequestSender.replicaSelector.invalidateRegion()
+		} else {
+			s.cache.InvalidateCachedRegion(region.Region)
+		}
 		region, _ = s.cache.LocateRegionByID(s.bo, s.regionID)
 		regionStore = s.cache.GetCachedRegionWithRLock(region.Region).getStore()
 	}
@@ -872,10 +876,12 @@ func (s *testRegionRequestToThreeStoresSuite) TestSendReqWithReplicaSelector() {
 	// Leader is updated because of send success, so no backoff.
 	reloadRegion()
 	bo = retry.NewBackoffer(context.Background(), -1)
-	resp, _, err = sender.SendReq(bo, req, region.Region, client.ReadTimeoutShort)
+	var rpcCtx *RPCContext
+	resp, rpcCtx, _, err = sender.SendReqCtx(bo, req, region.Region, client.ReadTimeoutShort, tikvrpc.TiKV)
 	s.Nil(err)
 	s.NotNil(resp)
-	s.Equal(sender.replicaSelector.target.peer.Id, s.peerIDs[1])
+	s.NotNil(rpcCtx)
+	s.Equal(rpcCtx.Peer.Id, s.peerIDs[1])
 	s.True(bo.GetTotalBackoffTimes() == 0)
 
 	// Switch to the next peer due to leader failure but the new leader is not elected.
@@ -2511,4 +2517,96 @@ func (s *testRegionRequestToThreeStoresSuite) TestNoisyTenantStaleRetryBacksOff(
 	s.NotNil(rpcCtx)
 	s.Equal(rpcCtx.Peer.Id, s.leaderPeer)
 	s.Equal(slept, bo.GetTotalSleep(), "no second backoff on the pinned retry")
+}
+
+func (s *testRegionRequestToThreeStoresSuite) TestFastLeaderPathAndLazySelectorMaterialization() {
+	regionLoc, err := s.cache.LocateKey(s.bo, []byte("a"))
+	s.Require().NoError(err)
+	region := s.cache.GetCachedRegionWithRLock(regionLoc.Region)
+	s.Require().NotNil(region)
+	leaderStore, leaderPeer, _, _ := region.WorkStorePeer(region.getStore())
+	leaderAddr, err := s.cache.getStoreAddr(s.bo, region, leaderStore)
+	s.Require().NoError(err)
+
+	var followerPeer *metapb.Peer
+	var followerAddr string
+	for _, peer := range region.GetMeta().Peers {
+		if peer.Id != leaderPeer.Id {
+			st, ok := s.cache.stores.get(peer.StoreId)
+			s.Require().True(ok)
+			followerPeer = peer
+			followerAddr = st.GetAddr()
+			break
+		}
+	}
+	s.Require().NotNil(followerPeer)
+
+	// Case 1: fast leader path bypasses replicaSelector on clean 1st-attempt leader read.
+	var gotAddr string
+	var gotReqSource string
+	sender := NewRegionRequestSender(s.cache, &fnClient{fn: func(_ context.Context, addr string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+		gotAddr = addr
+		gotReqSource = req.RequestSource
+		return &tikvrpc.Response{Resp: &kvrpcpb.GetResponse{Value: []byte("ok")}}, nil
+	}}, oracle.NoopReadTSValidator{})
+	sender.Stats = &RegionRequestRuntimeStats{}
+	req := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: []byte("a")}, kvrpcpb.Context{})
+	req.InputRequestSource = "external"
+	bo := retry.NewBackoffer(context.Background(), 5000)
+	resp, rpcCtx, retryTimes, err := sender.SendReqCtx(bo, req, regionLoc.Region, time.Second, tikvrpc.TiKV)
+	s.Require().NoError(err)
+	s.Require().Zero(retryTimes)
+	s.Require().NotNil(resp)
+	s.Require().Nil(sender.replicaSelector)
+	s.Equal(leaderAddr, gotAddr)
+	s.Equal(leaderPeer.Id, rpcCtx.Peer.Id)
+	s.Equal("leader", req.ReadType)
+	s.Equal("leader_external", gotReqSource)
+	s.Equal(uint32(1), sender.Stats.GetCmdRPCCount(tikvrpc.CmdGet))
+
+	// Case 2: NotLeader on attempt 1 lazily materializes replicaSelector and retries on hinted leader.
+	attempts := 0
+	var retryAddrs []string
+	var retrySources []string
+	sender2 := NewRegionRequestSender(s.cache, &fnClient{fn: func(_ context.Context, addr string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+		attempts++
+		retryAddrs = append(retryAddrs, addr)
+		retrySources = append(retrySources, req.RequestSource)
+		if attempts == 1 {
+			return &tikvrpc.Response{Resp: &kvrpcpb.GetResponse{
+				RegionError: &errorpb.Error{NotLeader: &errorpb.NotLeader{Leader: followerPeer}},
+			}}, nil
+		}
+		return &tikvrpc.Response{Resp: &kvrpcpb.GetResponse{Value: []byte("ok2")}}, nil
+	}}, oracle.NoopReadTSValidator{})
+	req2 := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: []byte("a")}, kvrpcpb.Context{})
+	req2.InputRequestSource = "external"
+	bo2 := retry.NewBackoffer(context.Background(), 5000)
+	resp2, rpcCtx2, retryTimes2, err := sender2.SendReqCtx(bo2, req2, regionLoc.Region, time.Second, tikvrpc.TiKV)
+	s.Require().NoError(err)
+	s.Require().Equal(1, retryTimes2)
+	s.Require().NotNil(resp2)
+	s.Require().NotNil(sender2.replicaSelector)
+	s.Equal([]string{leaderAddr, followerAddr}, retryAddrs)
+	s.Equal([]string{"leader_external", "retry_leader_leader_external"}, retrySources)
+	s.Equal(followerPeer.Id, rpcCtx2.Peer.Id)
+	// Restore cached leader so other suite tests see initial topology.
+	region.switchWorkLeaderToPeer(leaderPeer)
+
+	// Case 3: send error on attempt 1 lazily materializes replicaSelector before onSendFail.
+	attempts = 0
+	sender3 := NewRegionRequestSender(s.cache, &fnClient{fn: func(_ context.Context, _ string, _ *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, errors.New("mock send err")
+		}
+		return &tikvrpc.Response{Resp: &kvrpcpb.GetResponse{Value: []byte("ok3")}}, nil
+	}}, oracle.NoopReadTSValidator{})
+	req3 := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: []byte("a")}, kvrpcpb.Context{})
+	bo3 := retry.NewBackoffer(context.Background(), 5000)
+	resp3, _, retryTimes3, err := sender3.SendReqCtx(bo3, req3, regionLoc.Region, time.Second, tikvrpc.TiKV)
+	s.Require().NoError(err)
+	s.Require().Equal(1, retryTimes3)
+	s.Require().NotNil(resp3)
+	s.Require().NotNil(sender3.replicaSelector)
 }

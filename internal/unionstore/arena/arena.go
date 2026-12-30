@@ -37,6 +37,7 @@ package arena
 import (
 	"encoding/binary"
 	"math"
+	"unsafe"
 
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/kv"
@@ -49,8 +50,14 @@ const (
 
 	nullBlockOffset = math.MaxUint32
 	maxBlockSize    = 128 << 20
-	initBlockSize   = 4 * 1024
+	initBlockSize   = 512
 )
+
+// MemChangeCallback is a zero-allocation callback descriptor invoked when MemdbArena capacity changes.
+type MemChangeCallback struct {
+	Fn  func(unsafe.Pointer)
+	Arg unsafe.Pointer
+}
 
 var (
 	Tombstone          = []byte{}
@@ -101,6 +108,7 @@ type MemdbArena struct {
 	capacity uint64
 	// when it enlarges or shrinks, call this function with the current memory footprint (in bytes)
 	memChangeHook atomic.Pointer[func()]
+	memChangeCB   atomic.Pointer[MemChangeCallback]
 }
 
 func (a *MemdbArena) Alloc(size int, align bool) (MemdbArenaAddr, []byte) {
@@ -151,14 +159,23 @@ func (a *MemdbArena) SetMemChangeHook(hook func()) {
 	a.memChangeHook.Store(&hook)
 }
 
+// SetMemChangeCallback sets a zero-allocation callback invoked when the memory footprint changes.
+func (a *MemdbArena) SetMemChangeCallback(cb *MemChangeCallback) {
+	a.memChangeCB.Store(cb)
+}
+
 // MemHookSet returns whether the memory change hook is set.
 func (a *MemdbArena) MemHookSet() bool {
-	return a.memChangeHook.Load() != nil
+	return a.memChangeHook.Load() != nil || a.memChangeCB.Load() != nil
 }
 
 // OnMemChange should only be called right before exiting memdb.
 // This is because the hook can lead to a panic, and leave memdb in an inconsistent state.
 func (a *MemdbArena) OnMemChange() {
+	if cb := a.memChangeCB.Load(); cb != nil && cb.Fn != nil {
+		cb.Fn(cb.Arg)
+		return
+	}
 	hook := a.memChangeHook.Load()
 	if hook != nil {
 		(*hook)()

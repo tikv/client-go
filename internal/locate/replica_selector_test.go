@@ -3628,8 +3628,12 @@ func (ca *replicaSelectorAccessPathCase) run(s *testReplicaSelectorSuite) *Regio
 	s.NotNil(rc)
 	bo := retry.NewBackofferWithVars(context.Background(), 40000, nil)
 	resp, _, _, err := sender.SendReqCtx(bo, req, rc.VerID(), timeout, tikvrpc.TiKV, opts...)
-	ca.recordResult(s, bo, sender.replicaSelector.region, access, resp, err)
-	afterRun(ca, sender)
+	region := rc
+	if sender.replicaSelector != nil {
+		region = sender.replicaSelector.region
+	}
+	ca.recordResult(s, bo, region, access, resp, err)
+	afterRun(ca, sender, region)
 	return sender
 }
 
@@ -3641,11 +3645,13 @@ func beforeRun(s *testReplicaSelectorSuite, ca *replicaSelectorAccessPathCase) {
 	}
 }
 
-func afterRun(ca *replicaSelectorAccessPathCase, sender *RegionRequestSender) {
+func afterRun(ca *replicaSelectorAccessPathCase, sender *RegionRequestSender, region *Region) {
 	if ca.afterRun != nil {
 		ca.afterRun(sender.replicaSelector)
-	} else {
+	} else if sender.replicaSelector != nil {
 		sender.replicaSelector.invalidateRegion() // invalidate region to reload for next test case.
+	} else {
+		region.invalidate(Other) // invalidate region to reload for next test case.
 	}
 }
 
