@@ -44,6 +44,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	leveldb "github.com/pingcap/goleveldb/leveldb/memdb"
@@ -1630,4 +1631,44 @@ func TestBatchedSnapshotIterEdgeCase(t *testing.T) {
 		require.False(t, iter.Valid())
 		require.Error(t, iter.Next())
 	})
+}
+
+func TestArtDBWithContextConcurrentDirtyGetters(t *testing.T) {
+	db := newArtDBWithContext()
+	var key [10]byte
+	key[0] = 't'
+	key[1] = 0x80
+	key[8] = 7
+	key[9] = 1
+	require.NoError(t, db.Set(key[:], []byte("v1")))
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var ids []int64
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				_ = db.HasDirtyTablePrefix()
+				_ = db.MaybeHasTableID(7)
+				ids, _, _ = db.DirtyTableIDsExact(ids[:0])
+			}
+		}
+	}()
+
+	for i := 0; i < 64; i++ {
+		cp := db.Checkpoint()
+		key[9] = byte(i + 2)
+		require.NoError(t, db.Set(key[:], []byte("v")))
+		db.RevertToCheckpoint(cp)
+	}
+	db.DiscardValues()
+	db.Reset()
+	close(done)
+	wg.Wait()
+	require.False(t, db.HasDirtyTablePrefix())
 }
