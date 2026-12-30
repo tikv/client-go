@@ -310,9 +310,12 @@ type reconnectTest struct {
 
 func newReconnectTest(t *testing.T, connections uint, opts ...grpc.DialOption) *reconnectTest {
 	t.Helper()
-	// Keep all gRPC traffic inside synctest so the drain timer runs on its virtual clock.
+	return newReconnectTestWithServer(t, connections, grpc.NewServer(), opts...)
+}
+
+func newReconnectTestWithServer(t *testing.T, connections uint, srv *grpc.Server, opts ...grpc.DialOption) *reconnectTest {
+	t.Helper()
 	lis := bufconn.Listen(1 << 20)
-	srv := grpc.NewServer()
 	streams := make(chan *reconnectStream, 8)
 	tikvpb.RegisterTikvServer(srv, &reconnectServer{streams: streams})
 	go func() { _ = srv.Serve(lis) }()
@@ -518,6 +521,67 @@ func TestBatchGracefulReconnectCloseClient(t *testing.T) {
 		require.ErrorContains(t, awaitBatch(t, newPending), "batch client closed")
 		r.checkIdle(t, 0)
 	})
+}
+
+func TestBatchGracefulReconnectWaitsForSend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newReconnectTest(t, 1)
+		trigger := r.send("")
+		old := awaitBatch(t, r.streams)
+		id := old.recv(t)
+		var next *reconnectStream
+		r.pool.batchCommandsClients[0].withLock(func() {
+			old.reply(t, id, true)
+			next = awaitBatch(t, r.streams)
+		})
+		require.NoError(t, awaitBatch(t, trigger))
+		old.expectEOF(t)
+		old.finish <- nil
+		synctest.Sleep(batchStreamSwitchTimeout)
+		r.roundTrip(t, next, "", false)
+		r.checkIdle(t, 0)
+	})
+}
+
+func TestBatchGracefulReconnectStreamQuota(t *testing.T) {
+	// Use real time because waiting on a sync.Mutex stops the synctest clock.
+	srv := grpc.NewServer(grpc.MaxConcurrentStreams(2))
+	forwardOpening := make(chan struct{})
+	var opens atomic.Int32
+	r := newReconnectTestWithServer(t, 2, srv, grpc.WithStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc,
+		cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+		switch opens.Add(1) {
+		case 3:
+			// Hold the last slot until the sender takes the lock to open a forwarded stream.
+			stream, err := streamer(ctx, desc, cc, method, opts...)
+			select {
+			case <-forwardOpening:
+			case <-t.Context().Done():
+			}
+			return stream, err
+		case 4:
+			close(forwardOpening)
+		}
+		return streamer(ctx, desc, cc, method, opts...)
+	}))
+	trigger := r.send("")
+	old := awaitBatch(t, r.streams)
+	id := old.recv(t)
+	other := r.roundTrip(t, nil, "", false)
+	old.reply(t, id, true)
+	require.NoError(t, awaitBatch(t, trigger))
+	candidate := awaitBatch(t, r.streams)
+
+	forwardedDone := r.send("127.0.0.1:6666")
+	awaitBatch(t, forwardOpening)
+	otherDone := r.send("")
+	awaitBatch(t, candidate.Context().Done())
+	forwarded := awaitBatch(t, r.streams)
+	forwarded.reply(t, forwarded.recv(t), false)
+	other.reply(t, other.recv(t), false)
+	require.NoError(t, awaitBatch(t, forwardedDone))
+	require.NoError(t, awaitBatch(t, otherDone))
+	r.roundTrip(t, old, "", false)
 }
 
 func TestBatchGracefulReconnectTimeout(t *testing.T) {

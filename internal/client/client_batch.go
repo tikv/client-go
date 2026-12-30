@@ -549,6 +549,7 @@ const (
 	batchRequestInspectInterval = time.Minute
 	batchRequestSlowThreshold   = 30 * time.Second
 	batchRequestHangThreshold   = 90 * time.Second
+	batchStreamSwitchTimeout    = 200 * time.Millisecond
 	batchStreamDrainTimeout     = 2 * time.Minute
 )
 
@@ -1514,16 +1515,27 @@ func (c *batchCommandsClient) startBatchStream(stream *batchCommandsStream) {
 
 // trySwitchBatchStream installs next only if neither the stream nor its
 // underlying gRPC client was replaced while next was being opened.
-func (c *batchCommandsClient) trySwitchBatchStream(old, next *batchCommandsStream, client tikvpb.Tikv_BatchCommandsClient) bool {
+func (c *batchCommandsClient) trySwitchBatchStream(old, next *batchCommandsStream, client tikvpb.Tikv_BatchCommandsClient) (switched bool, reason string) {
+	// A sender may hold the lock while waiting for the last gRPC stream slot
+	// occupied by next. Cancel next to release the slot if the wait persists.
+	timer := time.AfterFunc(batchStreamSwitchTimeout, func() { next.cancel(nil) })
 	if !c.tryLockUnlessRecreating() {
-		return false
+		timer.Stop()
+		return false, "stream recreation in progress"
 	}
 	defer c.unlock()
-	if c.isStopped() || c.stream(old.forwardedHost) != old || old.Tikv_BatchCommandsClient != client {
-		return false
+	// Never publish next once the cancellation callback has started.
+	if !timer.Stop() {
+		return false, "timed out waiting for the send lock"
+	}
+	if c.isStopped() {
+		return false, "batch client stopped"
+	}
+	if c.stream(old.forwardedHost) != old || old.Tikv_BatchCommandsClient != client {
+		return false, "original stream already replaced"
 	}
 	c.startBatchStream(next)
-	return true
+	return true, ""
 }
 
 // gracefulRecreate is called by the stream's receive loop. Keep sending and
@@ -1546,7 +1558,8 @@ func (c *batchCommandsClient) gracefulRecreate(old *batchCommandsStream) {
 			logger.Warn("failed to open a replacement BatchCommands stream", zap.Error(err))
 			return
 		}
-		if c.trySwitchBatchStream(old, next, oldClient) {
+		switched, reason := c.trySwitchBatchStream(old, next, oldClient)
+		if switched {
 			logger.Info("switched to a new BatchCommands stream")
 			if err := oldClient.CloseSend(); err != nil {
 				logger.Info("failed to close the send side of the old BatchCommands stream", zap.Error(err))
@@ -1567,7 +1580,7 @@ func (c *batchCommandsClient) gracefulRecreate(old *batchCommandsStream) {
 			return
 		}
 		next.cancel(nil)
-		logger.Info("BatchCommands graceful reconnect aborted before switching streams")
+		logger.Info("BatchCommands graceful reconnect aborted before switching streams", zap.String("reason", reason))
 	}, func(r any) {
 		if r != nil {
 			metrics.TiKVPanicCounter.WithLabelValues(metrics.LabelBatchRecvLoop).Inc()
