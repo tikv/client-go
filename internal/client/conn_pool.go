@@ -182,6 +182,7 @@ func (a *connPool) Init(addr string, security config.Security, idleNotify *uint3
 				closed:           0,
 				tikvClientCfg:    cfg.TiKVClient,
 				tikvLoad:         &a.tikvTransportLayerLoad,
+				gracefulInFlight: &a.gracefulInFlight,
 				dialTimeout:      a.dialTimeout,
 				tryLock:          tryLock{sync.NewCond(new(sync.Mutex)), false},
 				eventListener:    eventListener,
