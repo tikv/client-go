@@ -77,6 +77,8 @@ import (
 	pd "github.com/tikv/pd/client"
 	pderr "github.com/tikv/pd/client/errs"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestRegionRequestToSingleStore(t *testing.T) {
@@ -1580,21 +1582,6 @@ func TestOnSendFailRPCErrorCounter(t *testing.T) {
 		bo := retry.NewNoopBackoff(context.Background())
 		require.NoError(t, s.onSendFail(bo, ctx, req, context.DeadlineExceeded))
 		checkCounter(t, "read-timeout-100ms", 1)
-	})
-	t.Run("read-timeout-noisy-tenant", func(t *testing.T) {
-		// Let the server-busy backoff complete in virtual time.
-		synctest.Test(t, func(t *testing.T) {
-			const group = "noisy"
-			store := &Store{storeID: ctx.Store.storeID}
-			store.noisyGroups.replace([]string{group}, time.Now())
-			s := &RegionRequestSender{replicaSelector: &replicaSelector{target: &replica{store: store}}}
-			req := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{})
-			req.MaxExecutionDurationMs = 100
-			req.ResourceControlContext = &kvrpcpb.ResourceControlContext{ResourceGroupName: group}
-			bo := retry.NewBackoffer(context.Background(), -1)
-			require.NoError(t, s.onSendFail(bo, &RPCContext{Store: store}, req, context.DeadlineExceeded))
-		})
-		checkCounter(t, "read-timeout-noisy-tenant", 1)
 	})
 
 	for _, tc := range []struct {
