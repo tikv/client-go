@@ -134,6 +134,9 @@ type traceIDKey struct{}
 
 // ContextWithTraceID returns a new context with the given trace ID attached.
 func ContextWithTraceID(ctx context.Context, traceID []byte) context.Context {
+	if len(traceID) == 0 && TraceIDFromContext(ctx) == nil {
+		return ctx
+	}
 	return context.WithValue(ctx, traceIDKey{}, traceID)
 }
 

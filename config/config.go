@@ -43,6 +43,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/oracle"
+	"github.com/tikv/client-go/v2/trace"
 	"github.com/tikv/client-go/v2/util"
 	"go.uber.org/zap"
 )
@@ -170,6 +171,7 @@ func GetGlobalConfig() *Config {
 // StoreGlobalConfig stores a new config to the globalConf. It mostly uses in the test to avoid some data races.
 func StoreGlobalConfig(config *Config) {
 	globalConf.Store(config)
+	trace.SetOpenTracingConfigEnabled(config != nil && config.OpenTracingEnable)
 }
 
 // UpdateGlobal updates the global config, and provide a restore function that can be used to restore to the original.

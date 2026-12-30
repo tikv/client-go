@@ -381,7 +381,7 @@ var codecV2RequestEncoders = [...]codecV2RequestEncoder{
 // NOTE: req is reused on retry. MUST encode on cloned request, other than overwrite the original.
 func (c *codecV2) EncodeRequest(req *tikvrpc.Request) (*tikvrpc.Request, error) {
 	r := c.reqPool.Get().(*tikvrpc.Request)
-	*r = *req
+	req.CopyIntoPooled(r)
 	setAPICtx(c, r)
 	if int(r.Type) < len(codecV2RequestEncoders) {
 		if encode := codecV2RequestEncoders[r.Type]; encode != nil {
@@ -393,7 +393,10 @@ func (c *codecV2) EncodeRequest(req *tikvrpc.Request) (*tikvrpc.Request, error) 
 
 // DecodeResponse decode the resp with the given codec.
 func (c *codecV2) DecodeResponse(req *tikvrpc.Request, resp *tikvrpc.Response) (*tikvrpc.Response, error) {
-	defer c.reqPool.Put(req)
+	defer func() {
+		req.ClearPooled()
+		c.reqPool.Put(req)
+	}()
 	var err error
 	// Decode response based on command type.
 	switch req.Type {

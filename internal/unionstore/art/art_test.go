@@ -262,3 +262,32 @@ func TestDiscardValues(t *testing.T) {
 		tree.Set([]byte{3}, []byte{4})
 	})
 }
+
+func TestMemoryHookZeroAllocAndSmallInitBlock(t *testing.T) {
+	tree := New()
+	var got uint64
+	hook := func(mem uint64) {
+		got = mem
+	}
+	noop := func(uint64) {}
+
+	var local ART
+	allocs := testing.AllocsPerRun(20, func() {
+		local = ART{}
+		local.Init()
+		local.SetMemoryFootprintChangeHook(hook)
+		local.SetMemoryFootprintChangeHook(noop)
+	})
+	require.Equal(t, float64(0), allocs)
+
+	tree.SetMemoryFootprintChangeHook(hook)
+	require.True(t, tree.MemHookSet())
+	require.NoError(t, tree.Set([]byte("k1"), []byte("v1")))
+	require.Equal(t, uint64(1024), tree.allocator.nodeAllocator.Capacity()+tree.allocator.vlogAllocator.Capacity())
+	tree.allocator.vlogAllocator.OnMemChange()
+	require.Equal(t, uint64(1024), got)
+
+	tree.SetMemoryFootprintChangeHook(noop)
+	tree.Reset()
+	require.Equal(t, uint64(1024), got)
+}

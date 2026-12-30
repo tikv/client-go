@@ -66,6 +66,7 @@ type ClientHelper struct {
 	resolveLite    bool
 	oracle         oracle.Oracle
 	Stats          *locate.RegionRequestRuntimeStats
+	statsStorage   locate.RegionRequestRuntimeStats
 }
 
 // NewClientHelper creates a helper instance.
