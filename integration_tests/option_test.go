@@ -50,7 +50,6 @@ import (
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/txnkv/transaction"
 	"github.com/tikv/client-go/v2/util"
-	"github.com/tikv/client-go/v2/util/intest"
 )
 
 type mockCommitTSOracle struct {
@@ -119,11 +118,6 @@ func (s *testOptionSuite) GetHistogramMetricSampleCount(m any) uint64 {
 }
 
 func (s *testOptionSuite) TestSetCommitWaitUntilTSO() {
-	origInTest := intest.InTest
-	defer func() {
-		intest.InTest = origInTest
-	}()
-	intest.InTest = true
 	doWithCollectHistSamplesInc := func(do func() error, metrics []any) ([]uint64, error) {
 		cnt := make([]uint64, len(metrics))
 		for i, metric := range metrics {
@@ -230,7 +224,10 @@ func (s *testOptionSuite) TestSetCommitWaitUntilTSO() {
 			inc, err := doWithCollectHistSamplesInc(func() error {
 				s.mockOracle.ResetMock(txn.StartTS(), tc.mockCommitTSO)
 				defer s.mockOracle.ResetMock(0, nil)
-				return txn.Commit(context.WithValue(context.Background(), util.CommitDetailCtxKey, &commitDetail))
+				ctx := context.WithValue(context.Background(), util.CommitDetailCtxKey, &commitDetail)
+				// Only timestamp requests carrying this transaction's marker use the mock sequence.
+				ctx = context.WithValue(ctx, transaction.CtxInGetTimestampForCommitKey, txn.StartTS())
+				return txn.Commit(ctx)
 			}, []any{
 				// ok metrics
 				metrics.LagCommitTSWaitHistogramWithOK,
