@@ -228,6 +228,12 @@ func rpcErrorToLabel(err error) string {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "context deadline exceeded"
 	}
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "x509:") || strings.Contains(msg, "authentication handshake failed") {
+			return "tls-auth-error"
+		}
+	}
 	code := status.Code(errors.Cause(err))
 	// status.Code returns codes.Unknown for both non-gRPC errors and gRPC
 	// Unknown errors, so both share the "unknown" label.
@@ -1830,17 +1836,8 @@ func (s *RegionRequestSender) onSendFail(bo *retry.Backoffer, ctx *RPCContext, r
 		return err
 	}
 
-<<<<<<< HEAD
-=======
-	// TLS certificate errors are permanent configuration issues; retrying will not help.
-	if isTLSAuthError(err) {
-		metrics.TiKVRPCErrorCounter.WithLabelValues("tls-auth-error", storeLabel).Inc()
-		return errors.WithStack(err)
-	}
-
 	metrics.TiKVRPCErrorCounter.WithLabelValues(rpcErrorToLabel(err), storeLabel).Inc()
 
->>>>>>> 4d99c58a (locate: bound RPC error metric cardinality (#2226))
 	if ctx.Store != nil && ctx.Store.StoreType() == tikvrpc.TiFlashCompute {
 		s.regionCache.InvalidateTiFlashComputeStoresIfGRPCError(err)
 	} else if ctx.Meta != nil {

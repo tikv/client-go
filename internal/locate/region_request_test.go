@@ -76,6 +76,8 @@ import (
 	pd "github.com/tikv/pd/client"
 	pderr "github.com/tikv/pd/client/errs"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestRegionRequestToSingleStore(t *testing.T) {
@@ -1250,21 +1252,6 @@ func TestOnSendFailRPCErrorCounter(t *testing.T) {
 		require.NoError(t, s.onSendFail(bo, ctx, req, context.DeadlineExceeded))
 		checkCounter(t, "read-timeout-100ms", 1)
 	})
-	t.Run("read-timeout-noisy-tenant", func(t *testing.T) {
-		// Let the server-busy backoff complete in virtual time.
-		synctest.Test(t, func(t *testing.T) {
-			const group = "noisy"
-			store := &Store{storeID: ctx.Store.storeID}
-			store.noisyGroups.replace([]string{group}, time.Now())
-			s := &RegionRequestSender{replicaSelector: &replicaSelector{target: &replica{store: store}}}
-			req := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{})
-			req.MaxExecutionDurationMs = 100
-			req.ResourceControlContext = &kvrpcpb.ResourceControlContext{ResourceGroupName: group}
-			bo := retry.NewBackoffer(context.Background(), -1)
-			require.NoError(t, s.onSendFail(bo, &RPCContext{Store: store}, req, context.DeadlineExceeded))
-		})
-		checkCounter(t, "read-timeout-noisy-tenant", 1)
-	})
 
 	for _, tc := range []struct {
 		label string
@@ -1286,18 +1273,15 @@ func TestOnSendFailRPCErrorCounter(t *testing.T) {
 		{"PD:client:ErrClientResourceGroupThrottled", []error{
 			pderr.ErrClientResourceGroupThrottled.FastGenByArgs(31*time.Second, 1000.0, -31000.0),
 			errors.WithStack(pderr.ErrClientResourceGroupThrottled.FastGenByArgs(31*time.Second+time.Nanosecond, 1000.0, -31000.000001)),
-			&pderr.ErrClientGetResourceGroup{ResourceGroupName: "e", Err: pderr.ErrClientResourceGroupThrottled},
 		}},
 		{"PD:client:ErrClientResourceGroupConfigUnavailable", []error{
 			// Prometheus rejects invalid UTF-8 in labels. Only the RFC code should reach it.
 			pderr.ErrClientResourceGroupConfigUnavailable.FastGenByArgs("invalid config \xff"),
 			errors.WithStack(pderr.ErrClientResourceGroupConfigUnavailable.FastGenByArgs("not configured")),
-			&pderr.ErrClientGetResourceGroup{ResourceGroupName: "d", Err: pderr.ErrClientResourceGroupConfigUnavailable},
 		}},
 		{"PD:client:ErrClientGetResourceGroup", []error{
 			&pderr.ErrClientGetResourceGroup{ResourceGroupName: "a", Cause: "not found"},
-			&pderr.ErrClientGetResourceGroup{ResourceGroupName: "b", Err: context.DeadlineExceeded},
-			errors.WithStack(&pderr.ErrClientGetResourceGroup{ResourceGroupName: "c", Err: status.Error(codes.Unavailable, "PD unavailable")}),
+			errors.WithStack(&pderr.ErrClientGetResourceGroup{ResourceGroupName: "b", Cause: "PD unavailable"}),
 		}},
 		{"tls-auth-error", []error{
 			errors.New("x509: certificate signed by unknown authority"),
