@@ -1173,11 +1173,11 @@ func (rd *ResolveLockDetail) Merge(resolveLock *ResolveLockDetail) {
 
 // RUDetails contains RU detail info.
 type RUDetails struct {
-	readRU         *uatomic.Float64
-	writeRU        *uatomic.Float64
-	ruWaitDuration *uatomic.Duration
+	readRU         uatomic.Float64
+	writeRU        uatomic.Float64
+	ruWaitDuration uatomic.Duration
 	// tiflashRU stores RRU+WRU reported by TiFlash.
-	tiflashRU *uatomic.Float64
+	tiflashRU uatomic.Float64
 	// coprocessorResponseBytes stores the pending TiKV coprocessor response bytes
 	// for TiDB to drain incrementally into statement-level RU metrics.
 	coprocessorResponseBytes atomic.Uint64
@@ -1185,33 +1185,26 @@ type RUDetails struct {
 
 // NewRUDetails creates a new RUDetails.
 func NewRUDetails() *RUDetails {
-	return &RUDetails{
-		readRU:         uatomic.NewFloat64(0),
-		writeRU:        uatomic.NewFloat64(0),
-		ruWaitDuration: uatomic.NewDuration(0),
-		tiflashRU:      uatomic.NewFloat64(0),
-	}
+	return &RUDetails{}
 }
 
 // NewRUDetails creates a new RUDetails with specifical values.
 // This function is used in tidb's unit test.
 func NewRUDetailsWith(rru, wru float64, waitDur time.Duration) *RUDetails {
-	return &RUDetails{
-		readRU:         uatomic.NewFloat64(rru),
-		writeRU:        uatomic.NewFloat64(wru),
-		ruWaitDuration: uatomic.NewDuration(waitDur),
-		tiflashRU:      uatomic.NewFloat64(0),
-	}
+	rd := &RUDetails{}
+	rd.readRU.Store(rru)
+	rd.writeRU.Store(wru)
+	rd.ruWaitDuration.Store(waitDur)
+	return rd
 }
 
 // Clone implements the RuntimeStats interface.
 func (rd *RUDetails) Clone() *RUDetails {
-	cloned := &RUDetails{
-		readRU:         uatomic.NewFloat64(rd.readRU.Load()),
-		writeRU:        uatomic.NewFloat64(rd.writeRU.Load()),
-		ruWaitDuration: uatomic.NewDuration(rd.ruWaitDuration.Load()),
-		tiflashRU:      uatomic.NewFloat64(rd.tiflashRU.Load()),
-	}
+	cloned := &RUDetails{}
+	cloned.readRU.Store(rd.readRU.Load())
+	cloned.writeRU.Store(rd.writeRU.Load())
+	cloned.ruWaitDuration.Store(rd.ruWaitDuration.Load())
+	cloned.tiflashRU.Store(rd.tiflashRU.Load())
 	cloned.coprocessorResponseBytes.Store(rd.coprocessorResponseBytes.Load())
 	return cloned
 }

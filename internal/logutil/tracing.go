@@ -40,6 +40,7 @@ import (
 
 	"github.com/opentracing/opentracing-go"
 	"github.com/opentracing/opentracing-go/log"
+	"github.com/tikv/client-go/v2/trace"
 )
 
 // TraceEventKey presents the TraceEventKey in span log.
@@ -47,6 +48,9 @@ var TraceEventKey = "event"
 
 // Event records event in current tracing span.
 func Event(ctx context.Context, event string) {
+	if !trace.MayHaveOpenTracingSpan() {
+		return
+	}
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
 		span.LogFields(log.String(TraceEventKey, event))
 	}
@@ -54,6 +58,9 @@ func Event(ctx context.Context, event string) {
 
 // Eventf records event in current tracing span with format support.
 func Eventf(ctx context.Context, format string, args ...interface{}) {
+	if !trace.MayHaveOpenTracingSpan() {
+		return
+	}
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
 		span.LogFields(log.String(TraceEventKey, fmt.Sprintf(format, args...)))
 	}
@@ -61,6 +68,9 @@ func Eventf(ctx context.Context, format string, args ...interface{}) {
 
 // SetTag sets tag kv-pair in current tracing span
 func SetTag(ctx context.Context, key string, value interface{}) {
+	if !trace.MayHaveOpenTracingSpan() {
+		return
+	}
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
 		span.SetTag(key, value)
 	}

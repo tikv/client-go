@@ -31,14 +31,16 @@ type artDBWithContext struct {
 	// This RWMutex only used to ensure rbtSnapGetter.Get will not race with
 	// concurrent MemBuffer.Set, MemBuffer.SetWithFlags, MemBuffer.Delete and MemBuffer.UpdateFlags.
 	sync.RWMutex
-	*art.ART
+	art.ART
 
 	// when the ART is wrapper by upper RWMutex, we can skip the internal mutex.
 	skipMutex bool
 }
 
 func newArtDBWithContext() *artDBWithContext {
-	return &artDBWithContext{ART: art.New()}
+	db := &artDBWithContext{}
+	db.ART.Init()
+	return db
 }
 
 func (db *artDBWithContext) setSkipMutex(skip bool) {
