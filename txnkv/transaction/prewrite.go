@@ -306,7 +306,18 @@ func (c *twoPhaseCommitter) prewriteMutations(bo *retry.Backoffer, mutations Com
 	}
 
 	// `doActionOnMutations` will unset `useOnePC` if the mutations is splitted into multiple batches.
-	return c.doActionOnMutations(bo, actionPrewrite{isInternal: c.txn.isInternal()}, mutations)
+	err := c.doActionOnMutations(bo, actionPrewrite{isInternal: c.txn.isInternal()}, mutations)
+	// All batches have finished. A lost async prewrite response leaves the outcome
+	// unknown only if no other batch confirmed fallback to 2PC.
+	if err != nil {
+		c.mu.Lock()
+		if c.isAsyncCommit() && c.mu.undeterminedErr == nil {
+			c.mu.undeterminedErr = c.mu.asyncPrewriteErr
+		}
+		c.mu.asyncPrewriteErr = nil
+		c.mu.Unlock()
+	}
+	return err
 }
 
 // prewrite1BatchReqHandler is used to handle 1 singleBatch prewrite request.
@@ -347,15 +358,24 @@ func (action actionPrewrite) newSingleBatchPrewriteReqHandler(c *twoPhaseCommitt
 	}
 }
 
+// recordRPCError preserves uncertainty about a lost 1PC request even if a region
+// split disabled 1PC locally. Async-only uncertainty depends on the other batches.
+func (handler *prewrite1BatchReqHandler) recordRPCError(err error) {
+	req := handler.req.Prewrite()
+	if req.TryOnePc {
+		handler.committer.setUndeterminedErr(err)
+	} else if req.UseAsyncCommit {
+		handler.committer.mu.Lock()
+		handler.committer.mu.asyncPrewriteErr = err
+		handler.committer.mu.Unlock()
+	}
+}
+
 // drop is called when the prewrite request is finished. It checks the error and updates the commit details.
 func (handler *prewrite1BatchReqHandler) drop(err error) {
-	if err != nil {
-		// A lost async/1PC response can leave the result unknown. Ignore RPC errors caused
-		// by another failed batch's cancellation. A split can disable 1PC locally, whereas
-		// disabling async commit requires TiKV to confirm fallback.
-		if (handler.committer.isAsyncCommit() || handler.req.Prewrite().TryOnePc) && handler.sender.GetRPCError() != nil && atomic.LoadUint32(&handler.committer.prewriteCancelled) == 0 {
-			handler.committer.setUndeterminedErr(handler.sender.GetRPCError())
-		}
+	// Ignore RPC errors caused by another failed batch's cancellation.
+	if rpcErr := handler.sender.GetRPCError(); err != nil && rpcErr != nil && atomic.LoadUint32(&handler.committer.prewriteCancelled) == 0 {
+		handler.recordRPCError(rpcErr)
 	}
 	if handler.resolvingRecordToken != nil {
 		handler.committer.store.GetLockResolver().ResolveLocksDone(handler.committer.startTS, *handler.resolvingRecordToken)
@@ -474,8 +494,8 @@ func (handler *prewrite1BatchReqHandler) handleRegionErr(regionErr *errorpb.Erro
 	// Successful 2PC prewrites do not determine whether an earlier 1PC request
 	// committed. Preserve its uncertainty until the primary commit responds.
 	onePCFallback := handler.req.Prewrite().TryOnePc && !handler.committer.isOnePC() && !handler.committer.isAsyncCommit()
-	if rpcErr != nil && (err != nil || onePCFallback) && (handler.committer.isAsyncCommit() || handler.req.Prewrite().TryOnePc) {
-		handler.committer.setUndeterminedErr(rpcErr)
+	if rpcErr != nil && (err != nil || onePCFallback) {
+		handler.recordRPCError(rpcErr)
 	}
 	return false, err
 }

@@ -46,6 +46,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/config/retry"
 	"github.com/tikv/client-go/v2/kv"
+	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikvrpc"
 )
 
@@ -141,6 +142,56 @@ func TestCommitterCleanupIgnoresKillSignal(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestAsyncCommitFallbackAfterRPCError(t *testing.T) {
+	txn := newTestTxn(t, 1)
+	store := &cleanupTestStore{recorderStore: &recorderStore{mockStore: txn.store}, ctx: context.Background()}
+	txn.KVTxn.store = store
+	defer txn.store.cache.Close()
+	txn.SetScope(oracle.GlobalTxnScope)
+	txn.SetEnableAsyncCommit(true)
+	txn.SetCausalConsistency(true)
+	// Fill the first batch so both prewrites can be in flight.
+	require.NoError(t, txn.Set([]byte("a"), make([]byte, kv.DefTxnCommitBatchSize)))
+	require.NoError(t, txn.Set([]byte("z"), []byte("value")))
+	committer, err := newTwoPhaseCommitter(txn.KVTxn, 0)
+	require.NoError(t, err)
+	require.NoError(t, committer.initKeysAndMutations(context.Background()))
+
+	fallbackReady := make(chan struct{})
+	var rolledBack [][]byte
+	txn.store.client.onSend = func(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+		switch req.Type {
+		case tikvrpc.CmdPrewrite:
+			assert.True(t, req.Prewrite().UseAsyncCommit)
+			if string(req.Prewrite().Mutations[0].Key) == "a" {
+				close(fallbackReady)
+				// Hold the fallback response until the other batch's RPC error cancels this one.
+				<-ctx.Done()
+				return &tikvrpc.Response{Resp: &kvrpcpb.PrewriteResponse{}}, nil
+			}
+			select {
+			case <-fallbackReady:
+				return nil, context.Canceled
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		case tikvrpc.CmdBatchRollback:
+			rolledBack = append(rolledBack, req.BatchRollback().Keys...)
+			return &tikvrpc.Response{Resp: &kvrpcpb.BatchRollbackResponse{}}, nil
+		default:
+			return nil, fmt.Errorf("unexpected request %s", req.Type)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = committer.execute(ctx)
+	store.WaitGroup().Wait()
+	require.NoError(t, ctx.Err())
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.ElementsMatch(t, [][]byte{[]byte("a"), []byte("z")}, rolledBack)
 }
 
 func TestMinCommitTsManager(t *testing.T) {
