@@ -39,6 +39,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -2067,14 +2068,14 @@ func regionErrorToLabel(e *errorpb.Error) string {
 		return "peer_is_witness"
 	} else if isDeadlineExceeded(e) {
 		return "deadline_exceeded"
-	} else if e.GetMismatchPeerId() != nil {
-		return "mismatch_peer_id"
 	} else if e.GetBucketVersionNotMatch() != nil {
 		return "bucket_version_not_match"
 	} else if isInvalidMaxTsUpdate(e) {
 		return "invalid_max_ts_update"
 	} else if e.GetUndeterminedResult() != nil {
 		return "undetermined_result"
+	} else if getMismatchPeerID(e) != nil {
+		return "mismatch_peer_id"
 	}
 	return "unknown"
 }
@@ -2085,6 +2086,26 @@ func isDeadlineExceeded(e *errorpb.Error) bool {
 
 func isInvalidMaxTsUpdate(e *errorpb.Error) bool {
 	return strings.Contains(e.GetMessage(), "invalid max_ts update")
+}
+
+// mismatchPeerIDMessage matches the text of a mismatch peer id error, which servers may wrap with a source location,
+// e.g. "[components/raftstore/src/store/util.rs:428]: mismatch peer id 1 != 2".
+var mismatchPeerIDMessage = regexp.MustCompile(`\bmismatch peer id (\d+) != (\d+)\b`)
+
+// getMismatchPeerID returns the MismatchPeerId of the region error, or nil if it is another error.
+// TiKV before v7.4.0 and some next-gen servers don't set the structured field, so fall back to parsing the message.
+func getMismatchPeerID(e *errorpb.Error) *errorpb.MismatchPeerId {
+	if mismatch := e.GetMismatchPeerId(); mismatch != nil {
+		return mismatch
+	}
+	ids := mismatchPeerIDMessage.FindStringSubmatch(e.GetMessage())
+	if ids == nil {
+		return nil
+	}
+	// The IDs are only used for logging, so an out-of-range number needn't be handled.
+	reqPeerID, _ := strconv.ParseUint(ids[1], 10, 64)
+	storePeerID, _ := strconv.ParseUint(ids[2], 10, 64)
+	return &errorpb.MismatchPeerId{RequestPeerId: reqPeerID, StorePeerId: storePeerID}
 }
 
 func (s *RegionRequestSender) onRegionError(
@@ -2403,7 +2424,7 @@ func (s *RegionRequestSender) onRegionError(
 		}
 	}
 
-	if mismatch := regionErr.GetMismatchPeerId(); mismatch != nil {
+	if mismatch := getMismatchPeerID(regionErr); mismatch != nil {
 		logutil.Logger(bo.GetCtx()).Warn(
 			"tikv reports `MismatchPeerId`, invalidate region cache",
 			zap.Uint64("req peer id", mismatch.GetRequestPeerId()),
@@ -2411,6 +2432,8 @@ func (s *RegionRequestSender) onRegionError(
 		)
 		if s.replicaSelector != nil {
 			s.replicaSelector.invalidateRegion()
+		} else {
+			s.regionCache.InvalidateCachedRegion(ctx.Region)
 		}
 		return false, nil
 	}

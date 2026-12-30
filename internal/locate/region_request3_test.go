@@ -1899,6 +1899,87 @@ func (s *testRegionRequestToThreeStoresSuite) TestReplicaReadFallbackToLeaderReg
 	s.False(region.isValid())
 }
 
+func (s *testRegionRequestToThreeStoresSuite) TestMismatchPeerIDInvalidatesRegion() {
+	const (
+		rfstoreMsg   = "[components/rfstore/src/store/util.rs:165]: mismatch peer id 100 != 101"
+		raftstoreMsg = `"[components/raftstore/src/store/util.rs:428]: mismatch peer id 100 != 101"`
+	)
+	structured := &errorpb.MismatchPeerId{RequestPeerId: 100, StorePeerId: 101}
+	for _, tc := range []struct {
+		name  string
+		err   *errorpb.Error
+		label string
+	}{
+		{"structured", &errorpb.Error{MismatchPeerId: structured}, "mismatch_peer_id"},
+		{"structured with message", &errorpb.Error{Message: "mismatch peer id 100 != 101", MismatchPeerId: structured}, "mismatch_peer_id"},
+		{"rfstore message", &errorpb.Error{Message: rfstoreMsg}, "mismatch_peer_id"},
+		{"raftstore message", &errorpb.Error{Message: raftstoreMsg}, "mismatch_peer_id"},
+		{"other message", &errorpb.Error{Message: "[components/rfstore/src/store/util.rs:165]: something else"}, "unknown"},
+		{"similar message without ids", &errorpb.Error{Message: "failed to check mismatch peer id"}, "unknown"},
+		{"similar message", &errorpb.Error{Message: "mismatch peer 100 != 101"}, "unknown"},
+	} {
+		s.Run(tc.name, func() {
+			s.Equal(tc.label, regionErrorToLabel(tc.err))
+
+			loc, err := s.cache.LocateRegionByID(s.bo, s.regionID)
+			s.Require().NoError(err)
+			region := s.cache.GetCachedRegionWithRLock(loc.Region)
+			s.Require().True(region.isValid())
+
+			calls, validAfterFirstCall := 0, false
+			s.regionRequestSender.client = &fnClient{fn: func(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+				calls++
+				if calls == 2 {
+					validAfterFirstCall = region.isValid()
+				}
+				return &tikvrpc.Response{Resp: &kvrpcpb.GetResponse{RegionError: tc.err}}, nil
+			}}
+			req := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: []byte("key")})
+			resp, _, err := s.regionRequestSender.SendReq(retry.NewNoopBackoff(context.Background()), req, loc.Region, time.Second)
+			s.Require().NoError(err)
+			regionErr, err := resp.GetRegionError()
+			s.NoError(err)
+			s.NotNil(regionErr)
+			s.False(region.isValid())
+			if tc.label == "mismatch_peer_id" {
+				s.Equal(1, calls)
+			} else {
+				// Other errors keep retrying the cached replicas until they are exhausted.
+				s.GreaterOrEqual(calls, maxReplicaAttempt)
+				s.True(validAfterFirstCall)
+			}
+		})
+	}
+
+	// A structured error is never relabeled because of its message.
+	s.Equal("undetermined_result", regionErrorToLabel(&errorpb.Error{
+		Message:            rfstoreMsg,
+		UndeterminedResult: &errorpb.UndeterminedResult{},
+	}))
+}
+
+func (s *testRegionRequestToThreeStoresSuite) TestMismatchPeerIDInvalidatesRegionWithoutReplicaSelector() {
+	// Requests to TiFlash don't use the replica selector.
+	for _, regionErr := range []*errorpb.Error{
+		{MismatchPeerId: &errorpb.MismatchPeerId{RequestPeerId: 1, StorePeerId: 2}},
+		{Message: "mismatch peer id 1 != 2"},
+	} {
+		loc, err := s.cache.LocateRegionByID(s.bo, s.regionID)
+		s.Require().NoError(err)
+		region := s.cache.GetCachedRegionWithRLock(loc.Region)
+		s.Require().True(region.isValid())
+		rpcCtx, err := s.cache.GetTiKVRPCContext(s.bo, loc.Region, kv.ReplicaReadLeader, 0)
+		s.Require().NoError(err)
+
+		sender := NewRegionRequestSender(s.cache, nil, oracle.NoopReadTSValidator{})
+		s.Require().Nil(sender.replicaSelector)
+		shouldRetry, err := sender.onRegionError(s.bo, rpcCtx, nil, regionErr)
+		s.NoError(err)
+		s.False(shouldRetry)
+		s.False(region.isValid())
+	}
+}
+
 func (s *testRegionRequestToThreeStoresSuite) TestLogging() {
 	req := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{
 		Key: []byte("key"),
