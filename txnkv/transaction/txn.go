@@ -2555,6 +2555,8 @@ func (txn *KVTxn) startAsyncPessimisticRollback(
 			cancelCleanup()
 		}
 	}
+	// Read txn.vars here, not in the goroutine: the caller may return and change them before the goroutine runs.
+	rollbackBo := newCleanupBackoffer(cleanupCtx, pessimisticRollbackMaxBackoff, txn.vars)
 	txn.store.WaitGroup().Add(1)
 	go func() {
 		defer txn.store.WaitGroup().Done()
@@ -2590,7 +2592,7 @@ func (txn *KVTxn) startAsyncPessimisticRollback(
 			}
 		}
 
-		result.err = committer.pessimisticRollbackMutations(newCleanupBackoffer(cleanupCtx, pessimisticRollbackMaxBackoff, txn.vars), &PlainMutations{keys: rollbackKeys})
+		result.err = committer.pessimisticRollbackMutations(rollbackBo, &PlainMutations{keys: rollbackKeys})
 		if result.err != nil {
 			logutil.Logger(cleanupCtx).Warn("[kv] pessimisticRollback failed.", zap.Uint64("startTS", txn.startTS), zap.Error(result.err))
 		}
